@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark" style="color-scheme: only dark; background: #0a0a0a; color: #e7e9ea">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0a0a0a">
+  <meta name="color-scheme" content="dark">
+  <title>XPost · 推特解析</title>
+  <link rel="stylesheet" href="/style.css?v=__BUILD__">
+</head>
+<body>
+  <main class="home">
+    <section class="hero">
+      <div class="eyebrow">XPost</div>
+      <h1>把 x.com 链接<br><span class="dim">换成当前域名</span></h1>
+      <p class="muted">秒开解析 · 双语翻译 · 图片视频 · 渲染成图片</p>
+      <form id="go-form" class="go-form" autocomplete="off">
+        <input id="go-input" type="url" inputmode="url" placeholder="https://x.com/user/status/… 或 /i/article/…" required aria-label="推文或长文章链接">
+        <button class="btn btn-primary" type="submit">解析</button>
+      </form>
+      <p class="hint muted small">也可以直接把链接里的 x.com 替换成本站域名。</p>
+    </section>
+  </main>
+  <script>
+    document.getElementById('go-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      const value = document.getElementById('go-input').value.trim();
+      const status = /(?:x\.com|twitter\.com)\/([A-Za-z0-9_]{1,20})\/status\/(\d+)/.exec(value);
+      if (status) {
+        location.href = `/${status[1]}/status/${status[2]}`;
+        return;
+      }
+      const article = /(?:x\.com|twitter\.com)\/i\/article\/(\d+)/.exec(value);
+      if (article) location.href = `/i/article/${article[1]}`;
+    });
+  </script>
+</body>
+</html>

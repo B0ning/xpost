@@ -1,0 +1,27 @@
+{
+  "name": "xpost",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "XPost：推特帖子解析服务（正文/翻译/图片/视频/预览卡片）",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test test/xpost.test.js",
+    "deploy": "node scripts/deploy.mjs",
+    "test:e2e": "node test/export.e2e.mjs",
+    "test:all": "npm test && npm run test:e2e"
+  },
+  "dependencies": {
+    "fflate": "^0.8.3",
+    "qrcode-generator": "^2.0.4"
+  },
+  "devDependencies": {
+    "jsqr": "^1.4.0",
+    "playwright-core": "^1.65.0"
+  }
+}
