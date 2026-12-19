@@ -1,46 +1,80 @@
 # XPost
 
-把 x.com 链接换成你的域名即可解析推文：正文/翻译/图片/视频播放与下载、渲染成图片、Telegram/聊天工具预览卡片；支持 `x.com/i/article/…` 长文章链接，自动反查引用帖并渲染全文。导出图为 1620px 宽（3× 像素密度），多图使用两列网格，父子帖统一头像与「用户名 / @ID」上下排版，视频显示封面和播放角标。
+把 x.com 链接换成你的域名即可解析推文：正文/翻译/图片/视频、导出卡、聊天预览，以及 Telegram 富文本消息；支持 `x.com/i/article/…` 长文章。当前生产入口是 Go 服务（`go/`），旧 Node 实现（`server.js`、`lib/`）保留作行为参考。
 
-## 快速开始
+## 快速开始（Go）
 
 ```bash
-npm install
-npm start          # 默认 127.0.0.1:8787
+cd go
+go test ./...
+go build -o xpostd ./cmd/xpostd
+
+PORT=3099 \
+PUBLIC_DIR=../public \
+FONT_FILE=../assets/fonts/PingFangSC-Medium.ttf \
+FONT_FILE_SEMIBOLD=../assets/fonts/PingFangSC-Semibold.ttf \
+./xpostd
 ```
 
-打开首页粘贴 x.com 链接，或直接把链接里的 `x.com` 替换成本站域名。
+日志（Go 服务）：stdout 每行一条结构化日志。`LOG_LEVEL=debug|info|warn|error`（默认 `info`）
+控制级别，`LOG_FORMAT=json|text`（默认 `json`）控制格式。Telegram 解析相关日志带
+`trace_id`，与消息里 `via:` 下的 `#<追踪码>` 一致。用 `GET /api/trace/{id}` 查询时去掉 `#`。
+`summary.edit` 统计编辑尝试和结果，`summary.send` 统计新消息。按 `events` 中的 `bot.call` 配对请求和响应，可区分进度、最终结果和重试。记录保存在内存中，重启后清空。详见 [追踪接口](docs/http-api.md#apitraceid)。
+
+浏览器打开 `http://127.0.0.1:3099/`，或访问 `/用户名/status/ID`。生产环境必须同时提供两条 PingFang 字体路径；`/api/health` 的 `cardReady` 会校验字体。字体需自行确认分发许可。
+
+旧 Node 本地预览（非生产）：
+
+```bash
+npm install && npm start   # 127.0.0.1:8787
+```
+
+## 能力
+
+- 推文/长文章解析：FxTwitter → vxTwitter → 备用域；引用最多 3 层、父帖最多 6 层；回复帖会补齐被回复的父帖内容。
+- 导出卡：1080px 宽、动态高度（≤6000px）；PingFang Medium/Semibold 双字重 + 多语言兜底链（韩/阿/泰/天城/卡纳达/emoji，阿拉伯文按 RTL 重排）；原文与译文（带“翻译”标签和分隔线）；X 原始矢量图标，尾注 K/M/B 英文单位并与时间戳底部对齐；UTC+8 时间；所有头像共用一条垂直中轴（x=100），父帖头像 72px、主帖头像与二维码同为 128px 方框且下缘对齐，连线因此永远是竖线；透明反色二维码；引用/父帖的用户名与正文统一对齐到主帖用户名列（x=168），主帖正文保持 x=36。无父帖、无引用的普通图片帖，导出时按原顺序等比横排最多 3 张原图，图片间无填充、不裁切。纯图片超过 3 张时不在卡片中展示图片；有正文的独立图文帖保留正文和前 3 张图。
+- 浏览器导出：手动导出 1620px PNG 或 JPEG，沿用同一横排规则。网页的图片列表和原图查看器不受此上限影响。网页预览可经 `POST /api/card/:id` 缓存；`?cover=1` 返回顶部预览图（最大高度 566px）。
+- Telegram：解析过渡消息显示进度条，完成后更新为最终 Rich Message；过渡和结果的 `via` 链接与日志编号都使用相同的灰色小字 footer。选中 inline 候选后，机器人先移除临时「查看原帖」按钮，不重写进度正文。快速解析直接更新为结果，较慢的解析才继续更新进度条。相邻照片按原顺序放进同一个相册，受整条消息最多 50 个媒体的总预算限制。折叠正文按“最深引用 → 外层引用 → 主帖”排列，引用按层级显示 `⤷` 箭头，链接后的评价直接以引用块跟在折叠正文之后。
+  原图仍按原帖顺序放在折叠回复中。带父帖或引用的多图不在卡片里重复展示；独立帖按导出卡规则预览。纯图片帖超过 3 张时，卡片只提示点击折叠回复查看；无法保留折叠区图片时改为提示查看原帖。相邻的多个 GIF 也按原顺序放进同一个可播放相册，单个 GIF 和普通视频保持独立视频块。发送受阻时优先保留折叠区的照片而去掉卡片。
+- 卡片上传：同源校验 + 每 IP 5 次/分钟限流 + 尺寸校验；超出范围或跨站请求被拒绝。
+- 排版：断行按 UAX #14（`go-text/typesetting` 的 Unicode 段规则；浏览器侧用 `Intl.Segmenter` 词边界 + CJK 逐字断行 + 避头尾），拉丁词不被拆开、CJK 整行填满；中文与拉丁字母/数字之间按 pangu 规则插入空格（标点、URL、已有空白不动），导出卡、富文本、网页共用 `internal/textutil` 的同一套规则。
+- 长文章：导出卡与富文本都展示标题 + 开头摘要并附“全文”链接；富文本折叠内按原始块顺序最多约 400 字，不再把整篇 X Article 复制进来；主帖正文始终在折叠之外，只有父帖、引用和长文章进 `<details>`。
+- 文章页复用：同一帖子（含带 `-f`/`-s` 的变体）只发布一篇文章；内容变化（补评论、补译文）会 `editPage` 原地更新，不会新建页面。
+- 长文翻译：`-T`（与 `-t` 同义）先按预算翻译文章标题与正文，再渲染仅译文视图；长文章仍生成 inline teaser，完整原文由 x.com 文章链接承载。
+- 长评论：Telegram inline 输入框有 256 字符硬上限（含链接），客户端在发送前就截断，超出部分机器人永远收不到。因此在 256 处会返回“评论过长”的说明，并给出无损路径——私聊里先发帖子，再**回复**那条消息写评论，机器人把整段评论并入富文本（上限 3000 字），随后删除你的回复。inline 里的短评论仍按原逻辑立即生效。
+- 命令：私聊发链接或纯数字 ID 即解析；`/start`、`/help` 返回参数说明。
+- 仅译文：`-T`（大小写不敏感，`-t` 同义）只显示译文，不显示“原文”标签；无译文时明确显示“译文暂不可用”，中文原文保留。可和 `-f`/`-s` 合并为 `-ft`、`-st`、`-fst`。
+- 线程裁剪与视图参数：`-f`（father，不取父帖）、`-s`（son，不取引用子帖）、`-T`（translation，仅译文），不区分大小写；机器人里紧跟链接或纯 ID，页面里写成 `?f=1`/`?s=1`/`?t=1`/`?flags=fst`。HTTP 接口对应 `?noFather=1`/`?noSon=1`/`?translationOnly=1`。
+- 限流与重试：`/api/tweet`、`/api/card`、`/api/img`、`/api/video` 每 IP 60 桶/120 每分钟，超限返回 429 + `Retry-After`；上游镜像 5xx 自动重试一次（404 不重试）。
+- HTTP：`/api/tweet`（quick/full）、`/api/card`、`/api/img`、`/api/video`（Range/206）、`/api/hls`、机器人 OG 页、`/tg/webhook`。
+- 媒体代理仅允许配置的 HTTPS 主机，最多 4 次重定向；图片类型白名单；图片失败返回 502 且不缓存，不再返回暗色占位图。
 
 ## 结构
 
-- `server.js` — 单文件 HTTP 服务（路由/代理/缓存/页面）
-- `lib/twitter.js` — 推文抓取（FxTwitter + vxTwitter 兜底）与规范化
-- `lib/translate.js` — 翻译（Index-Translate-9B，术语保留，缓存与防回显）
-- `lib/page.js` — 机器人 OG / InstantView HTML
-- `public/` — 入口页、帖子页脚本、样式
-- `test/` — 测试（`npm test`）
-
-## 性能设计
-
-- 机器人请求 3.5s 内用基础数据直接出 OG 卡片；浏览器先渲染基础数据，译文/引用后台补全
-- FxTwitter 6s 超时 + vxTwitter 2.2s 兜底并行
-- 基础/完整数据各 10 分钟内存缓存；翻译 LRU 缓存（500 条）+ 并发去重
-- 图片资源强缓存；`tweet.js/style.css` 使用 `no-cache`，避免移动端长期持有旧脚本
-- 图片并行加载、照片优先 2048px 大图并在内存中去重；同一帖子对象的未分页 PNG 结果可复用，打开导出预览后确认导出不重复渲染
-- 浏览器访问无图帖后自动生成并缓存预览图（`/api/card/:id`）：预览卡片使用 1080px JPEG（约 240KB，抓取更快），手动导出保持 1620px PNG；引用帖内嵌图片按 contain 完整显示，不裁切
-- 纯文本帖无导出图时预览不等待：og:image 直接回退作者头像，卡片端点也零等待（无导出图即代理头像）；任何人打开页面生成导出图后，后续抓取自动升级为导出图，标题与描述文本不变
-- 长文章：解析 `article.content.blocks` 渲染标题、段落、引用与列表；正文中的链接可点击，`x.com/i/article/…` 链接通过 FxTwitter 搜索反查引用帖；引用标记只在聊天预览文字中使用 `➥  用户名`，解析页与导出图不显示箭头，二者的引用角标统一为蓝色 `#1d9bf0`
-- E2E 覆盖桌面与 390×844 移动端：悬浮按钮固定、预览放大、导出下载、1620px 高分辨率、二维码解码、JPEG 分页、预览卡片、长文章全文渲染；两端导出图逐像素一致
+- `go/cmd/xpostd` — HTTP 入口与优雅退出
+- `go/internal/app` — 路由、卡片缓存/上传/封面、媒体代理、OG 页、webhook
+- `go/internal/card` — Canvas 导出卡、字体、SVG 图标、二维码
+- `go/internal/service` — Base/Full/Card 缓存、引用链、父帖链
+- `go/internal/telegram` — inline/callback/chosen/私聊、Rich Message、进度动画
+- `go/internal/textutil` — CJK/Latin 空格与 UAX #14 断行（卡片、富文本、网页共用）
+- `go/internal/rich` — Telegram Rich HTML
+- `public/` — 解析页客户端、样式、浏览器导出
+- `server.js`、`lib/` — 旧 Node 实现（参考）
+- `scripts/deploy.mjs` — Cloady 打包、部署、webhook/build 校验和负责人日志
 
 ## 部署
 
 ```bash
-CLOADY_TOKEN=<token> npm run deploy              # git 来源：原地 redeploy；上传来源：提示加 --replace
-CLOADY_TOKEN=<token> npm run deploy -- --replace # 上传来源：删除并重建同名应用
+CLOADY_TOKEN=$(cat .cloady-token) \
+CLOADY_APP=xpost CLOADY_RUNTIME=go CLOADY_PORT=3000 CLOADY_REGION=usw1 \
+node scripts/deploy.mjs --replace
 ```
 
-部署脚本打包前计算源码 `build`（9 个运行时源文件 sha256 前 12 位），运行后请求 `/api/version` 核对线上 `build`，不一致直接失败。git 来源原地 redeploy，请先 push。`--replace` 仅用于上传来源：会删除并重建同名应用，保留变量、资源规格和自定义域名，但不会申请证书；上传在删除之前完成，重建失败时旧应用不可恢复。
+- `DEPLOY_NOTES.md` 只写**本次**部署的更新、修复和移除项；部署脚本把它作为 `DEPLOY_NOTES` 注入应用，并把已发送的条目记到 `.deploy-notes-sent`，发送前剔除重复条目，因此更新日志不会跨版本重复。应用启动后向 UID `946019147` 发送一次本次更新与部署信息（地址、build），并通过 `/api/health` 的 `deployLog` 暴露发送状态。
+- 部署脚本修复了旧 `BUILD` 变量覆盖新构建号的问题，并注入 `PUBLIC_DIR`、`FONT_FILE`、`FONT_FILE_SEMIBOLD`、`DEPLOY_LOG_CHAT`、`DEPLOY_NOTES`，不恢复已废弃的 Telegraph/Node 变量。
+- `--replace` 会删除并重建同名应用，保留 Bot token 和自定义域名，但不重新申请证书；新端点先作为 `PUBLIC_ASSET_BASE`/`TELEGRAM_PUBLIC_BASE`，重启后生效。
+- 部署后校验 `/api/version` 的 `build`；`fixx.cc.cd` 的 TLS 证书仍需单独恢复。
 
 ## 主题
 
-入口页、解析页与 OG/InstantView 直出页固定暗色（`color-scheme: only dark`），不跟随系统浅色模式；存图 Canvas 始终为黑底。
+入口页、解析页与 OG 直出页固定暗色（`color-scheme: only dark`），不跟随系统浅色模式；导出图始终为深色背景。

@@ -1,0 +1,191 @@
+package textutil
+
+import (
+	"net/url"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// LinkKey reduces a URL to the part two links must share to be considered the
+// same destination: scheme, host and path. Query and fragment are dropped
+// because X appends tracking parameters (t.co rewrites, ?sub_rt=share_pw) to the
+// same article link.
+func LinkKey(raw string) string {
+	parsed, err := parseHTTPURL(raw)
+	if err != nil {
+		return ""
+	}
+	key := strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host)
+	path := strings.TrimRight(parsed.Path, "/")
+	if path == "" {
+		return key
+	}
+	return key + path
+}
+
+// parseHTTPURL accepts only http(s) URLs with a host. Everything else (mailto,
+// javascript:, relative paths) is not a link card and must never reach an <a>.
+func parseHTTPURL(raw string) (*url.URL, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return nil, errNotHTTP
+	}
+	parsed, err := url.Parse(value)
+	if err != nil {
+		return nil, err
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return nil, errNotHTTP
+	}
+	if parsed.Host == "" {
+		return nil, errNotHTTP
+	}
+	return parsed, nil
+}
+
+type urlError string
+
+func (e urlError) Error() string { return string(e) }
+
+const errNotHTTP = urlError("not an http url")
+
+// ReplaceLinkCardURL replaces the first URL in text that points at cardURL with
+// domain, so the body does not repeat the link the card below already shows.
+// The returned text never keeps a partial URL: the whole token is swapped, and
+// a query-string difference between the body link and the card still counts as
+// the same destination (see LinkKey).
+func ReplaceLinkCardURL(text, cardURL, domain string) (string, bool) {
+	key := LinkKey(cardURL)
+	name := strings.TrimSpace(domain)
+	if key == "" || name == "" {
+		return text, false
+	}
+	var out strings.Builder
+	last := 0
+	replaced := false
+	for _, span := range findURLs(text) {
+		if replaced || LinkKey(text[span.start:span.end]) != key {
+			continue
+		}
+		out.WriteString(text[last:span.start])
+		out.WriteString(name)
+		last = span.end
+		replaced = true
+	}
+	if !replaced {
+		return text, false
+	}
+	out.WriteString(text[last:])
+	return out.String(), true
+}
+
+// StripURL deletes the first URL in text whose LinkKey equals target's and
+// reports whether it removed one. The whole token goes: a query-string
+// difference or a trailing slash still counts as the same destination. A line
+// that held only the URL, or only punctuation after its removal, is dropped so
+// no empty paragraph is left behind.
+func StripURL(text, target string) (string, bool) {
+	key := LinkKey(target)
+	if key == "" {
+		return text, false
+	}
+	value := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(value, "\n")
+	for index, line := range lines {
+		for _, span := range findURLs(line) {
+			if LinkKey(line[span.start:span.end]) != key {
+				continue
+			}
+			remaining := trimURLGap(line[:span.start] + line[span.end:])
+			if remaining == "" || punctuationOnly(remaining) {
+				lines = append(lines[:index], lines[index+1:]...)
+			} else {
+				lines[index] = remaining
+			}
+			return strings.Join(lines, "\n"), true
+		}
+	}
+	return text, false
+}
+
+// trimURLGap collapses the whitespace a deleted URL leaves behind: a link in
+// the middle of a sentence must not leave a double space or a trailing space.
+func trimURLGap(value string) string {
+	return strings.Join(strings.Fields(value), " ")
+}
+
+// punctuationOnly reports whether a line is empty after a URL removal in the
+// sense that only sentence punctuation remains ("。" after a trailing link).
+func punctuationOnly(value string) bool {
+	found := false
+	for _, r := range value {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		found = true
+		if !unicode.IsPunct(r) {
+			return false
+		}
+	}
+	return found
+}
+
+// urlSpan is the byte range of one URL inside a text value.
+type urlSpan struct {
+	start int
+	end   int
+}
+
+// findURLs lists the http(s) URLs in value, trailing punctuation excluded so
+// "see https://x.com/a." does not swallow the full stop. Japanese posts often
+// put a CJK stop right after the URL with no space, so the scan is rune-based.
+func findURLs(value string) []urlSpan {
+	var spans []urlSpan
+	for index := 0; index < len(value); index++ {
+		if !strings.HasPrefix(value[index:], "https://") && !strings.HasPrefix(value[index:], "http://") {
+			continue
+		}
+		end := index
+		for end < len(value) {
+			r, size := utf8.DecodeRuneInString(value[end:])
+			if isURLStop(r) {
+				break
+			}
+			end += size
+		}
+		for end > index {
+			r, size := utf8.DecodeLastRuneInString(value[index:end])
+			if !isURLPunctuation(r) {
+				break
+			}
+			end -= size
+		}
+		if end <= index {
+			continue
+		}
+		spans = append(spans, urlSpan{start: index, end: end})
+		index = end - 1
+	}
+	return spans
+}
+
+// isURLStop ends a URL token at whitespace, quote delimiters and CJK sentence
+// punctuation that Japanese and Chinese posts put directly after a link.
+func isURLStop(r rune) bool {
+	switch r {
+	case ' ', '\t', '\n', '\r', '<', '>', '"', '\'', '。', '，', '、', '；', '：', '！', '？', '）', '】', '》':
+		return true
+	}
+	return false
+}
+
+// isURLPunctuation reports trailing characters that belong to the sentence, not
+// the URL.
+func isURLPunctuation(r rune) bool {
+	switch r {
+	case '.', ',', ';', ':', '!', '?', ')', ']', '}', '。', '，', '、', '；', '：', '！', '？', '）', '】', '》':
+		return true
+	}
+	return false
+}

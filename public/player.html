@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark" style="color-scheme: only dark; background: #000000; color: #e7e9ea">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#000000">
+  <meta name="color-scheme" content="dark">
+  <title>视频播放</title>
+  <link rel="stylesheet" href="/style.css?v=__BUILD__">
+</head>
+<body class="player-page">
+  <main class="player-shell">
+    <video id="player" controls playsinline preload="auto"></video>
+    <p id="hint" class="player-hint" role="status">正在加载视频…</p>
+  </main>
+  <script>
+    (() => {
+      const video = document.getElementById('player');
+      const hint = document.getElementById('hint');
+      const source = new URLSearchParams(location.search).get('u');
+      if (!source) {
+        hint.textContent = '缺少视频地址参数 u。';
+        return;
+      }
+      video.addEventListener('loadeddata', () => { hint.textContent = '点击播放按钮即可播放。'; });
+      video.addEventListener('error', () => { hint.textContent = '视频加载失败，请检查源地址。'; });
+      video.addEventListener('click', () => {
+        if (video.paused) video.play().catch(() => {});
+      });
+      video.src = `/api/video?u=${encodeURIComponent(source)}`;
+      video.load();
+    })();
+  </script>
+</body>
+</html>

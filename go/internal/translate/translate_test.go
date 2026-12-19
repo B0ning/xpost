@@ -1,0 +1,142 @@
+package translate
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestIsTranslation(t *testing.T) {
+	english := "slop research existed before ai. those pi's would have phd student armies writing papers."
+	chinese := "灌水研究在 AI 之前就存在了。那些 PI 会让博士生军团写几乎读不懂的论文。"
+	if !isTranslation(english, chinese) {
+		t.Fatal("a Chinese rendering must be accepted")
+	}
+	// Echoing the English source back is not a translation.
+	if isTranslation(english, english) {
+		t.Fatal("english echo must be rejected")
+	}
+	// Annotating one term is not a translation either.
+	if isTranslation(english, "slop research existed before AI（人工智能）.") {
+		t.Fatal("bare annotation must be rejected")
+	}
+	// A CJK source is exempt: kana/hangul legitimately survive translation.
+	if !isTranslation("これはテストです", "这是一个测试") {
+		t.Fatal("cjk source must be accepted")
+	}
+}
+
+// Links dominate short posts and used to inflate the Han-character requirement,
+// so a correct short translation was rejected as an English echo.
+func TestIsTranslationIgnoresLinks(t *testing.T) {
+	source := "OpenMouse Desktop 1.0.0 is out!\n\nhttps://openmouse.app/download"
+	output := "OpenMouse Desktop 1.0.0 上线啦！\n\nhttps://openmouse.app/download"
+	if !isTranslation(source, output) {
+		t.Fatal("short translation with a link must be accepted")
+	}
+}
+
+func TestTranslateKeepsNaturalModelOutput(t *testing.T) {
+	const expected = "GPT-6.3 Astra 终于上线了！"
+	var systemPrompt string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		var request struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		if len(request.Messages) != 2 || request.Messages[0].Role != "system" {
+			t.Fatalf("messages = %#v", request.Messages)
+		}
+		systemPrompt = request.Messages[0].Content
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"GPT-6.3 Astra 终于上线了！"}}]}`))
+	}))
+	defer server.Close()
+
+	translator := New(Config{Base: server.URL, Key: "test", Model: "test", Timeout: time.Second, Client: server.Client()})
+	got, err := translator.Translate(context.Background(), "GPT-6.3 Astra is finally here.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != expected {
+		t.Fatalf("translation = %q, want exact model output %q", got, expected)
+	}
+	if !strings.Contains(systemPrompt, "自然、口语化") || !strings.Contains(systemPrompt, "保留产品名") {
+		t.Fatalf("system prompt lacks natural Chinese and term-preservation guidance: %q", systemPrompt)
+	}
+}
+
+// Missing translations were mostly the model answering with commentary; a
+// validation failure must be marked retryable, while HTTP failures must not.
+func TestRetryableOutput(t *testing.T) {
+	if !retryableOutput(errors.New("translation not in Chinese")) {
+		t.Fatal("validation failure must retry")
+	}
+	if retryableOutput(errors.New("translate HTTP 500")) {
+		t.Fatal("http failure must not retry")
+	}
+}
+
+func TestShouldTranslateChineseEvenWhenUpstreamSaysJapanese(t *testing.T) {
+	cases := []struct {
+		text string
+		lang string
+		want bool
+	}{
+		{"adhd就是看片也集中不了注意力啊", "ja", false},
+		{"这个真是我了，看着看着就刷其他东西去了", "ja", false},
+		{"ADHD就是看片也集中不了注意力啊", "en", false},
+		{"这是中文，夹杂 English 产品名", "zh", false},
+		{"hello world", "zh", true},
+		{"これはテストです", "zh", true},
+		{"안녕하세요", "en", true},
+	}
+	for _, tc := range cases {
+		if got := ShouldTranslate(tc.text, tc.lang); got != tc.want {
+			t.Errorf("ShouldTranslate(%q, %q) = %v, want %v", tc.text, tc.lang, got, tc.want)
+		}
+	}
+}
+
+func TestShouldTranslateIgnoresURLsForChinese(t *testing.T) {
+	text := "这个真是我了 https://x.com/someone/status/1234567890?s=20&t=abcdefghijklmnop"
+	if ShouldTranslate(text, "ja") {
+		t.Fatal("a Chinese post with a tracking URL must not be translated")
+	}
+}
+
+func TestShouldTranslateIgnoresMetadata(t *testing.T) {
+	cases := []struct {
+		text string
+		want bool
+	}{
+		{"@AIloverbaby 浪费掉", false},
+		{"@taketokennn 我的天哪astra大人", false},
+		{"@someone This is great", true},
+		{"@someone すごい", true},
+		{"안녕하세요", true},
+		{"这是中文，夹杂 English 产品名", false},
+		{"@someone #AI $TSLA https://example.com/very/long/tracking/path", false},
+		{"@someone", false},
+		{"https://example.com/only-a-link", false},
+		{"中文帖子 #AI $TSLA https://example.com/very/long/tracking/path", false},
+	}
+	for _, tc := range cases {
+		if got := ShouldTranslate(tc.text, "ja"); got != tc.want {
+			t.Errorf("ShouldTranslate(%q, %q) = %v, want %v", tc.text, "ja", got, tc.want)
+		}
+	}
+}

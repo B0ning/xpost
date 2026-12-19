@@ -1,0 +1,642 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"xpost/internal/logging"
+	"xpost/internal/model"
+	"xpost/internal/trace"
+	"xpost/internal/translate"
+	"xpost/internal/upstream"
+)
+
+var (
+	statusPattern  = regexp.MustCompile(`/status/(\d+)`)
+	articlePattern = regexp.MustCompile(`/i/article/(\d{5,})`)
+	digitsPattern  = regexp.MustCompile(`^\d{5,}$`)
+)
+
+type Config struct {
+	Upstream    *upstream.Client
+	Translator  *translate.Translator
+	BaseTTL     time.Duration
+	FullTTL     time.Duration
+	MaxCache    int
+	FullBudget  time.Duration
+	QuoteDepth  int
+	ParentDepth int
+}
+
+type Service struct {
+	// translateMu serializes lazy article translation; the tweet it lives on is a
+	// shared cache entry, not a per-request copy.
+	translateMu sync.Mutex
+
+	cfg         Config
+	baseMu      sync.Mutex
+	base        map[string]cacheEntry
+	baseFlight  map[string]*baseCall
+	fullMu      sync.Mutex
+	fullEntries map[string]cacheEntry
+	fullFlight  map[string]*fullCall
+	articleMu   sync.Mutex
+	article     map[string]articleEntry
+}
+
+type cacheEntry struct {
+	tweet *model.Tweet
+	at    time.Time
+}
+
+type baseCall struct {
+	done  chan struct{}
+	tweet *model.Tweet
+	err   error
+}
+
+type fullCall struct {
+	done  chan struct{}
+	tweet *model.Tweet
+	err   error
+}
+
+type articleEntry struct {
+	id string
+	at time.Time
+}
+
+func New(cfg Config) *Service {
+	if cfg.BaseTTL <= 0 {
+		cfg.BaseTTL = 10 * time.Minute
+	}
+	if cfg.FullTTL <= 0 {
+		cfg.FullTTL = 10 * time.Minute
+	}
+	if cfg.MaxCache <= 0 {
+		cfg.MaxCache = 1000
+	}
+	if cfg.FullBudget <= 0 {
+		// Full enrichment (translation, quote and parent chains) must be given
+		// room to finish; a truncated result is the failure users notice.
+		cfg.FullBudget = 90 * time.Second
+	}
+	if cfg.QuoteDepth <= 0 {
+		cfg.QuoteDepth = 3
+	}
+	if cfg.ParentDepth <= 0 {
+		cfg.ParentDepth = 6
+	}
+	return &Service{
+		cfg: cfg, base: map[string]cacheEntry{}, baseFlight: map[string]*baseCall{},
+		fullEntries: map[string]cacheEntry{}, fullFlight: map[string]*fullCall{},
+		article: map[string]articleEntry{},
+	}
+}
+
+// Resolve accepts a status URL, an article URL, or a bare numeric status id.
+func (s *Service) Resolve(ctx context.Context, raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if match := statusPattern.FindStringSubmatch(raw); len(match) == 2 {
+		return match[1], nil
+	}
+	if digitsPattern.MatchString(raw) {
+		return raw, nil
+	}
+	if match := articlePattern.FindStringSubmatch(raw); len(match) == 2 {
+		return s.resolveArticle(ctx, match[1])
+	}
+	return "", ErrInvalidURL
+}
+
+func (s *Service) Base(ctx context.Context, id string) (*model.Tweet, error) {
+	s.baseMu.Lock()
+	if hit, ok := s.base[id]; ok && time.Since(hit.at) < s.cfg.BaseTTL {
+		s.baseMu.Unlock()
+		logging.Debug(ctx, "base cache hit", "id", id)
+		return hit.tweet, nil
+	}
+	if call, ok := s.baseFlight[id]; ok {
+		s.baseMu.Unlock()
+		select {
+		case <-call.done:
+			logging.Debug(ctx, "base shared", "id", id)
+			return call.tweet, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &baseCall{done: make(chan struct{})}
+	s.baseFlight[id] = call
+	s.baseMu.Unlock()
+
+	started := time.Now()
+	raw, err := s.cfg.Upstream.FetchStatus(ctx, id)
+	var tweet *model.Tweet
+	if err == nil {
+		tweet = model.Normalize(raw)
+	}
+	s.baseMu.Lock()
+	if err == nil {
+		s.storeBaseLocked(id, tweet)
+	}
+	call.tweet, call.err = tweet, err
+	delete(s.baseFlight, id)
+	close(call.done)
+	s.baseMu.Unlock()
+	media := 0
+	if tweet != nil {
+		media = len(tweet.Media)
+	}
+	logging.Debug(ctx, "base parsed", "id", id, "media", media,
+		"duration_ms", time.Since(started).Milliseconds(), "err", err)
+	return tweet, err
+}
+
+// Invalidate drops the base, full and article caches for a post. A "-R" parse
+// calls it before resolving so the next request really hits upstream instead of
+// returning the same stale thread.
+func (s *Service) Invalidate(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	s.baseMu.Lock()
+	delete(s.base, id)
+	s.baseMu.Unlock()
+	s.fullMu.Lock()
+	delete(s.fullEntries, id)
+	s.fullMu.Unlock()
+	s.articleMu.Lock()
+	delete(s.article, id)
+	s.articleMu.Unlock()
+}
+
+// CachedFull returns a fully parsed post without touching the network. The
+// Telegram inline handler uses it to answer with the final Rich Message (and no
+// temporary button) when the post was already parsed.
+func (s *Service) CachedFull(id string) *model.Tweet {
+	s.fullMu.Lock()
+	defer s.fullMu.Unlock()
+	hit, ok := s.fullEntries[id]
+	if !ok || time.Since(hit.at) >= s.cfg.FullTTL {
+		return nil
+	}
+	return clone(hit.tweet)
+}
+
+func (s *Service) Full(ctx context.Context, id string) (*model.Tweet, error) {
+	return s.full(ctx, id, s.cfg.ParentDepth, map[string]bool{})
+}
+
+// Present returns the tweet as one view should display it. Thread pruning and
+// translation-only projection both work on a copy, so cached tweets keep every
+// original field for the next reader.
+func (s *Service) Present(tweet *model.Tweet, view model.View) *model.Tweet {
+	if tweet == nil {
+		return nil
+	}
+	standalone := tweet.IsStandalone()
+	var projected *model.Tweet
+	if view.TranslationOnly {
+		projected = clone(tweet)
+		projectTranslationOnly(projected, view)
+	} else {
+		projected = tweet.Prune(view)
+		if projected == tweet {
+			copyTweet := *tweet
+			projected = &copyTweet
+		}
+	}
+	projected.Standalone = standalone
+	return projected
+}
+
+// projectTranslationOnly keeps only the Chinese rendering. A node with no
+// translation is replaced by an explicit notice rather than the foreign original;
+// an already-Chinese source needs no translation and stays as it is.
+func projectTranslationOnly(tweet *model.Tweet, view model.View) {
+	if tweet == nil {
+		return
+	}
+	projectTweetTranslation(tweet)
+	projectArticleTranslation(tweet.Article)
+	if view.NoFather {
+		tweet.Parent = nil
+	} else {
+		projectTranslationOnly(tweet.Parent, view)
+	}
+	if view.NoSon {
+		tweet.Quote = nil
+		tweet.QuoteOmitted = 0
+	} else {
+		projectTranslationOnly(tweet.Quote, view)
+	}
+}
+
+func projectTweetTranslation(tweet *model.Tweet) {
+	original := strings.TrimSpace(tweet.Text)
+	translated := strings.TrimSpace(tweet.Translation)
+	tweet.Translation = ""
+	tweet.TranslationPending = false
+	switch {
+	case original == "":
+		// An empty source body has nothing to translate; in particular a
+		// photo-only post must not acquire a synthetic text block.
+		tweet.Text = ""
+	case translated != "" && translated != original:
+		tweet.Text = translated
+	case translate.ShouldTranslate(original, tweet.Lang):
+		tweet.Text = model.TranslationUnavailable
+	}
+}
+
+func projectArticleTranslation(article *model.Article) {
+	if article == nil {
+		return
+	}
+	title := strings.TrimSpace(article.Title)
+	translatedTitle := strings.TrimSpace(article.TranslatedTitle)
+	translation := article.Translation
+	article.Translation = nil
+	article.TranslatedTitle = ""
+	switch {
+	case translatedTitle != "":
+		article.Title = translatedTitle
+	case title != "" && translate.ShouldTranslate(title, ""):
+		article.Title = model.TranslationUnavailable
+	}
+	if len(article.Body) == 0 {
+		if article.PreviewText != "" && translate.ShouldTranslate(article.PreviewText, "") {
+			article.PreviewText = model.TranslationUnavailable
+		}
+		return
+	}
+	body := make([]model.ArticleBlock, len(article.Body))
+	for index, block := range article.Body {
+		body[index] = block
+		var translated string
+		if index < len(translation) {
+			translated = strings.TrimSpace(translation[index].Text)
+		}
+		// An unchanged block is the source fallback written by a failed
+		// translation call. It is only acceptable when the source was already
+		// Chinese; otherwise the reader would see the foreign original.
+		if translated != "" && (translated != block.Text || !translate.ShouldTranslate(block.Text, "")) {
+			body[index].Text = translated
+		} else if translate.ShouldTranslate(block.Text, "") {
+			body[index].Text = model.TranslationUnavailable
+		}
+	}
+	article.Body = body
+	// Both renderers rebuild the excerpt from Body; an untranslated
+	// PreviewText must not leak through beside a translated body.
+	article.PreviewText = ""
+}
+
+// Card returns base data plus quote and parent context without waiting on
+// translation. Export cards must show the replied-to post even when the
+// translation service is slow or unavailable.
+func (s *Service) Card(ctx context.Context, id string) (*model.Tweet, error) {
+	started := time.Now()
+	base, err := s.Base(ctx, id)
+	if err != nil {
+		trace.Log(ctx, "base", "failed: %v", err)
+		logging.Debug(ctx, "card data failed", "id", id,
+			"duration_ms", time.Since(started).Milliseconds(), "err", err)
+		return nil, err
+	}
+	trace.Log(ctx, "base", "ok text=%d lang=%s", len([]rune(base.Text)), base.Lang)
+	tweet := clone(base)
+	seen := map[string]bool{id: true}
+	s.attachParents(ctx, tweet, s.cfg.ParentDepth, seen)
+	if tweet.Quote != nil {
+		s.enrichQuote(ctx, tweet, s.cfg.QuoteDepth)
+	}
+	logging.Debug(ctx, "card data ready", "id", id, "quote", tweet.Quote != nil,
+		"parent", tweet.Parent != nil, "duration_ms", time.Since(started).Milliseconds())
+	return tweet, nil
+}
+
+func (s *Service) attachParents(ctx context.Context, tweet *model.Tweet, depth int, seen map[string]bool) {
+	if tweet == nil || depth <= 0 || tweet.ReplyingTo == nil || tweet.ReplyingTo.ID == "" {
+		return
+	}
+	if seen[tweet.ReplyingTo.ID] {
+		return
+	}
+	parent, err := s.Base(ctx, tweet.ReplyingTo.ID)
+	if err != nil {
+		return
+	}
+	parent = clone(parent)
+	tweet.Parent = parent
+	seen[parent.ID] = true
+	s.attachParents(ctx, parent, depth-1, seen)
+}
+
+func (s *Service) full(ctx context.Context, id string, parentDepth int, seen map[string]bool) (*model.Tweet, error) {
+	s.fullMu.Lock()
+	if hit, ok := s.fullEntries[id]; ok && time.Since(hit.at) < s.cfg.FullTTL {
+		s.fullMu.Unlock()
+		logging.Debug(ctx, "full cache hit", "id", id)
+		return clone(hit.tweet), nil
+	}
+	if call, ok := s.fullFlight[id]; ok {
+		s.fullMu.Unlock()
+		select {
+		case <-call.done:
+			logging.Debug(ctx, "full shared", "id", id)
+			return clone(call.tweet), call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &fullCall{done: make(chan struct{})}
+	s.fullFlight[id] = call
+	s.fullMu.Unlock()
+
+	started := time.Now()
+	tweet, err := s.buildFull(ctx, id, parentDepth, seen)
+	s.fullMu.Lock()
+	if err == nil {
+		s.storeFullLocked(id, tweet)
+	}
+	call.tweet, call.err = tweet, err
+	delete(s.fullFlight, id)
+	close(call.done)
+	s.fullMu.Unlock()
+	quote, parent, translated := false, false, false
+	if tweet != nil {
+		quote, parent, translated = tweet.Quote != nil, tweet.Parent != nil, tweet.Translation != ""
+	}
+	logging.Debug(ctx, "full parsed", "id", id, "quote", quote, "parent", parent,
+		"translated", translated, "duration_ms", time.Since(started).Milliseconds(), "err", err)
+	return clone(tweet), err
+}
+
+func (s *Service) buildFull(parent context.Context, id string, parentDepth int, seen map[string]bool) (*model.Tweet, error) {
+	ctx, cancel := context.WithTimeout(parent, s.cfg.FullBudget)
+	defer cancel()
+	base, err := s.Base(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	tweet := clone(base)
+	seen[id] = true
+	trace.Log(ctx, "language", "lang=%s translate=%v", tweet.Lang,
+		translate.ShouldTranslate(tweet.Text, tweet.Lang))
+	var wg sync.WaitGroup
+
+	if s.cfg.Translator != nil && translate.ShouldTranslate(tweet.Text, tweet.Lang) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if translation, err := s.cfg.Translator.Translate(ctx, tweet.Text); err == nil {
+				tweet.Translation = translation
+				trace.Log(ctx, "translate", "main ok runes=%d", len([]rune(translation)))
+			} else {
+				trace.Log(ctx, "translate", "main failed: %v", err)
+			}
+		}()
+	} else if s.cfg.Translator != nil {
+		trace.Log(ctx, "translate", "skip lang=%s reason=source-already-chinese", tweet.Lang)
+	}
+
+	if tweet.Quote != nil && tweet.Quote.ID != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.enrichQuote(ctx, tweet, s.cfg.QuoteDepth)
+			s.translateQuoteTree(ctx, tweet)
+		}()
+	}
+
+	if parentDepth > 0 && tweet.ReplyingTo != nil && tweet.ReplyingTo.ID != "" && !seen[tweet.ReplyingTo.ID] {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if parent, err := s.full(ctx, tweet.ReplyingTo.ID, parentDepth-1, seen); err == nil {
+				tweet.Parent = parent
+			}
+		}()
+	}
+
+	wg.Wait()
+	return tweet, nil
+}
+
+func (s *Service) enrichQuote(ctx context.Context, tweet *model.Tweet, depth int) {
+	cursor := tweet
+	seen := map[string]bool{}
+	for level := 0; level < depth && cursor.Quote != nil; level++ {
+		current := cursor.Quote
+		if current.ID == "" || seen[current.ID] {
+			return
+		}
+		seen[current.ID] = true
+		raw, err := s.cfg.Upstream.FetchStatus(ctx, current.ID)
+		if err != nil {
+			return
+		}
+		full := model.Normalize(raw)
+		full.Translation = current.Translation
+		cursor.Quote = full
+		cursor = full
+	}
+}
+
+func (s *Service) translateQuoteTree(ctx context.Context, tweet *model.Tweet) {
+	cursor := tweet.Quote
+	for level := 0; cursor != nil && level < s.cfg.QuoteDepth; level++ {
+		if s.cfg.Translator != nil && cursor.Text != "" && cursor.Translation == "" && translate.ShouldTranslate(cursor.Text, cursor.Lang) {
+			if translation, err := s.cfg.Translator.Translate(ctx, cursor.Text); err == nil {
+				cursor.Translation = translation
+			}
+		}
+		cursor = cursor.Quote
+	}
+}
+
+func (s *Service) resolveArticle(ctx context.Context, articleID string) (string, error) {
+	s.articleMu.Lock()
+	if hit, ok := s.article[articleID]; ok && time.Since(hit.at) < 10*time.Minute {
+		s.articleMu.Unlock()
+		if hit.id == "" {
+			return "", ErrNotFound
+		}
+		return hit.id, nil
+	}
+	s.articleMu.Unlock()
+
+	id, err := s.cfg.Upstream.ResolveArticleID(ctx, articleID)
+	s.articleMu.Lock()
+	if len(s.article) > 200 {
+		for key := range s.article {
+			delete(s.article, key)
+			break
+		}
+	}
+	s.article[articleID] = articleEntry{id: id, at: time.Now()}
+	s.articleMu.Unlock()
+	if err != nil {
+		return "", ErrNotFound
+	}
+	return id, nil
+}
+
+func (s *Service) storeBaseLocked(id string, tweet *model.Tweet) {
+	if len(s.base) >= s.cfg.MaxCache {
+		for key := range s.base {
+			delete(s.base, key)
+			break
+		}
+	}
+	s.base[id] = cacheEntry{tweet: clone(tweet), at: time.Now()}
+}
+
+func (s *Service) storeFullLocked(id string, tweet *model.Tweet) {
+	if len(s.fullEntries) >= s.cfg.MaxCache {
+		for key := range s.fullEntries {
+			delete(s.fullEntries, key)
+			break
+		}
+	}
+	s.fullEntries[id] = cacheEntry{tweet: clone(tweet), at: time.Now()}
+}
+
+// TranslateArticle fills Article.Translation on demand. Long-form posts are where
+// translation matters most, yet they were the one part never translated: the
+// service only ever sent tweet.Text to the translator.
+//
+// The article is filled through a local copy and published with one assignment,
+// so a reader never observes a half-translated article and two concurrent callers
+// cannot race on the same struct.
+func (s *Service) TranslateArticle(ctx context.Context, article *model.Article) {
+	s.translateArticleWithin(ctx, article, 0)
+}
+
+// TranslateArticleWithin is the budgeted form used by the `-t` path: a long
+// article is many translator calls, and without its own deadline one slow model
+// response would consume the whole Telegram update and cancel the publish.
+func (s *Service) TranslateArticleWithin(ctx context.Context, article *model.Article, budget time.Duration) {
+	s.translateArticleWithin(ctx, article, budget)
+}
+
+// translateArticleWithin runs the translation on a child deadline.
+func (s *Service) translateArticleWithin(ctx context.Context, article *model.Article, budget time.Duration) {
+	if article == nil || s.cfg.Translator == nil || len(article.Body) == 0 {
+		return
+	}
+	if budget > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, budget)
+		defer cancel()
+	}
+	// Serialize per article: concurrent callers would otherwise write the same
+	// struct, and the cached tweet is shared between the inline and chat paths.
+	s.translateMu.Lock()
+	defer s.translateMu.Unlock()
+	if len(article.Translation) == len(article.Body) && article.TranslatedTitle != "" {
+		return
+	}
+	body := article.Body
+	title := article.Title
+	translated := make([]model.ArticleBlock, len(body))
+	translatedTitle := ""
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 3)
+	for index, block := range body {
+		translated[index] = block
+		if !translate.ShouldTranslate(block.Text, "") {
+			continue
+		}
+		wg.Add(1)
+		go func(i int, source, kind string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			output, err := s.cfg.Translator.Translate(ctx, source)
+			if err != nil || output == "" {
+				return
+			}
+			translated[i] = model.ArticleBlock{Type: kind, Text: output}
+		}(index, block.Text, block.Type)
+	}
+	if translate.ShouldTranslate(title, "") {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if output, err := s.cfg.Translator.Translate(ctx, title); err == nil && output != "" {
+				translatedTitle = output
+			}
+		}()
+	}
+	wg.Wait()
+	article.Translation = translated
+	if translatedTitle != "" {
+		article.TranslatedTitle = translatedTitle
+	}
+}
+
+func NeedsMore(tweet *model.Tweet) bool {
+	if tweet == nil {
+		return false
+	}
+	return (tweet.Translation == "" && translate.ShouldTranslate(tweet.Text, tweet.Lang)) ||
+		tweet.Quote != nil || tweet.ReplyingTo != nil
+}
+
+var (
+	ErrInvalidURL = errors.New("invalid url")
+	ErrNotFound   = errors.New("not found")
+)
+
+func clone(tweet *model.Tweet) *model.Tweet {
+	if tweet == nil {
+		return nil
+	}
+	copyTweet := *tweet
+	copyTweet.Media = append([]model.Media(nil), tweet.Media...)
+	copyTweet.Author = tweet.Author
+	if tweet.Views != nil {
+		views := *tweet.Views
+		copyTweet.Views = &views
+	}
+	if tweet.Poll != nil {
+		poll := *tweet.Poll
+		poll.Options = append([]model.PollOption(nil), tweet.Poll.Options...)
+		copyTweet.Poll = &poll
+	}
+	if tweet.Article != nil {
+		article := *tweet.Article
+		article.Body = append([]model.ArticleBlock(nil), tweet.Article.Body...)
+		article.Translation = append([]model.ArticleBlock(nil), tweet.Article.Translation...)
+		copyTweet.Article = &article
+	}
+	if tweet.CommunityNote != nil {
+		note := *tweet.CommunityNote
+		copyTweet.CommunityNote = &note
+	}
+	if tweet.LinkCard != nil {
+		link := *tweet.LinkCard
+		copyTweet.LinkCard = &link
+	}
+	if tweet.ReplyingTo != nil {
+		reply := *tweet.ReplyingTo
+		copyTweet.ReplyingTo = &reply
+	}
+	if tweet.Quote != nil {
+		copyTweet.Quote = clone(tweet.Quote)
+	}
+	if tweet.Parent != nil {
+		copyTweet.Parent = clone(tweet.Parent)
+	}
+	return &copyTweet
+}

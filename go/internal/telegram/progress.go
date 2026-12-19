@@ -1,0 +1,81 @@
+package telegram
+
+import (
+	"fmt"
+	"html"
+	"strings"
+)
+
+const progressWidth = 24
+
+type progressStyle struct {
+	fill  string
+	empty string
+}
+
+var progressStyles = []progressStyle{
+	{fill: "#", empty: "-"},
+	{fill: "=", empty: "."},
+	{fill: "+", empty: "-"},
+	{fill: "#", empty: " "},
+	{fill: "-", empty: " "},
+}
+
+func styleFor(id string) progressStyle {
+	if id == "" {
+		return progressStyles[0]
+	}
+	var sum int
+	for _, char := range id {
+		sum += int(char)
+	}
+	return progressStyles[sum%len(progressStyles)]
+}
+
+// progressHTML renders an animated progress frame. The via link and trace id
+// live in a <footer>, exactly like the final rich message.
+func progressHTML(style progressStyle, ratio float64, link, traceID string) string {
+	if ratio < 0 {
+		ratio = 0
+	}
+	if ratio > 1 {
+		ratio = 1
+	}
+	filled := int(float64(progressWidth)*ratio + 0.5)
+	if filled < 0 {
+		filled = 0
+	}
+	if filled > progressWidth {
+		filled = progressWidth
+	}
+	bar := strings.Repeat(style.fill, filled) + strings.Repeat(style.empty, progressWidth-filled)
+	var out strings.Builder
+	out.WriteString(fmt.Sprintf("<p>[%s] %d%%</p>", bar, int(ratio*100+0.5)))
+	out.WriteString(progressFooter(link, traceID))
+	return out.String()
+}
+
+func progressFooter(link, traceID string) string {
+	link = strings.TrimSpace(link)
+	if link == "" && traceID == "" {
+		return ""
+	}
+	var out strings.Builder
+	out.WriteString("<footer>")
+	if link != "" {
+		out.WriteString(`via: <a href="`)
+		out.WriteString(html.EscapeString(link))
+		out.WriteString(`">`)
+		out.WriteString(html.EscapeString(link))
+		out.WriteString("</a>")
+	}
+	if traceID != "" {
+		if link != "" {
+			out.WriteString("<br/>")
+		}
+		out.WriteString("#")
+		out.WriteString(html.EscapeString(traceID))
+	}
+	out.WriteString("</footer>")
+	return out.String()
+}

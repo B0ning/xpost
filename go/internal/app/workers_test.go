@@ -1,0 +1,162 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"xpost/internal/logging"
+	"xpost/internal/trace"
+)
+
+type privateUpdateHandler struct{ crash bool }
+
+func (h privateUpdateHandler) Handle(_ context.Context, update map[string]any) error {
+	value := update["message"].(string)
+	if h.crash {
+		panic(value)
+	}
+	return errors.New(value)
+}
+
+func TestUpdateDiagnosticsExcludePrivateDetails(t *testing.T) {
+	t.Setenv(logging.LevelEnv, "info")
+	previous := logging.Default()
+	var logs bytes.Buffer
+	logging.SetDefault(logging.New(&logs))
+	t.Cleanup(func() { logging.SetDefault(previous) })
+	synctest.Test(t, func(t *testing.T) {
+		update := map[string]any{"message": "private-chat-123 private-comment bot-secret"}
+		for _, crash := range []bool{false, true} {
+			h := privateUpdateHandler{crash: crash}
+			handleUpdate(context.Background(), update, h, time.Second, &serverMetrics{})
+			runUpdateWithDeadline(update, h, time.Second)
+			synctest.Wait()
+		}
+	})
+	out := logs.String()
+	if strings.Contains(out, "private-") || strings.Contains(out, "bot-secret") || strings.Count(out, "handler_error") != 2 || strings.Count(out, "telegram update panicked") != 2 {
+		t.Fatalf("unexpected worker diagnostics: %s", out)
+	}
+}
+
+func TestWebParseTraceExcludesInput(t *testing.T) {
+	store := trace.NewStore(1, 10)
+	h := New(Config{StartedAt: time.Now(), Tweets: fastTweets(t), Traces: store})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/tweet?quick=1&url="+url.QueryEscape("https://x.com/alice/status/123456?comment=secret-text"), nil))
+	id := w.Header().Get("x-trace-id")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/trace/"+id, nil))
+	body := w.Body.String()
+	if w.Code != http.StatusOK || !strings.Contains(body, "web-parse") || !strings.Contains(body, "quick=true") || strings.Contains(body, "secret-text") || strings.Contains(body, "/alice/") {
+		t.Fatalf("unexpected public trace: %d %s", w.Code, body)
+	}
+}
+
+type okHandler struct{ calls int }
+
+func (h *okHandler) Handle(context.Context, map[string]any) error { h.calls++; return nil }
+
+type failHandler struct{}
+
+func (failHandler) Handle(context.Context, map[string]any) error { return errors.New("boom") }
+
+func TestUpdateQueueRejectsWhenFull(t *testing.T) {
+	metrics := &serverMetrics{}
+	q := &updateQueue{ch: make(chan map[string]any, 1), metrics: metrics}
+	if !q.submit(map[string]any{"update_id": 1}) {
+		t.Fatal("first submit must be accepted")
+	}
+	if q.submit(map[string]any{"update_id": 2}) {
+		t.Fatal("second submit must be rejected while the queue is full")
+	}
+	if got := metrics.updatesDropped.Load(); got != 1 {
+		t.Fatalf("dropped=%d want 1", got)
+	}
+	if got := q.depth(); got != 1 {
+		t.Fatalf("depth=%d want 1", got)
+	}
+}
+
+func TestHandleUpdateCountsFailures(t *testing.T) {
+	metrics := &serverMetrics{}
+	handleUpdate(context.Background(), map[string]any{"update_id": 1}, failHandler{}, timeSecond(), metrics)
+	if got := metrics.updatesFailed.Load(); got != 1 {
+		t.Fatalf("failed=%d want 1", got)
+	}
+	if got := metrics.updatesDone.Load(); got != 0 {
+		t.Fatalf("done=%d want 0", got)
+	}
+}
+
+func TestHandleUpdateRecoversPanic(t *testing.T) {
+	metrics := &serverMetrics{}
+	handleUpdate(context.Background(), map[string]any{"update_id": 1}, panickingHandler{}, timeSecond(), metrics)
+	if got := metrics.updatesFailed.Load(); got != 1 {
+		t.Fatalf("panic not counted: failed=%d", got)
+	}
+}
+
+func TestMetricsExposesQueueAndWorkerCounters(t *testing.T) {
+	metrics := &serverMetrics{}
+	metrics.updatesQueued.Add(2)
+	metrics.cardsDone.Add(3)
+	s := &server{metrics: metrics, updates: &updateQueue{ch: make(chan map[string]any, 4), metrics: metrics}, fastUpdates: &updateQueue{ch: make(chan map[string]any, 4), metrics: metrics}}
+	s.updates.ch <- map[string]any{}
+	rec := &responseRecorder{}
+	s.metricsHandler(rec, nil)
+	body := rec.body.String()
+	for _, want := range []string{
+		"xpost_updates_queued_total 2",
+		"xpost_webhook_queue_depth 1",
+		"xpost_cards_done_total 3",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q:\n%s", want, body)
+		}
+	}
+}
+
+func timeSecond() time.Duration { return 1000 * time.Millisecond }
+
+type responseRecorder struct {
+	header http.Header
+	body   strings.Builder
+	code   int
+}
+
+func (r *responseRecorder) Header() http.Header {
+	if r.header == nil {
+		r.header = http.Header{}
+	}
+	return r.header
+}
+func (r *responseRecorder) Write(b []byte) (int, error) { return r.body.Write(b) }
+func (r *responseRecorder) WriteHeader(code int)        { r.code = code }
+
+func TestQueueForSeparatesInlineQueries(t *testing.T) {
+	slow := &updateQueue{ch: make(chan map[string]any, 1)}
+	fast := &updateQueue{ch: make(chan map[string]any, 1)}
+	chosen := &updateQueue{ch: make(chan map[string]any, 1)}
+	s := &server{updates: slow, fastUpdates: fast, chosen: chosen}
+	if got := s.queueFor(map[string]any{"inline_query": map[string]any{}}); got != fast {
+		t.Fatal("inline_query must use the fast queue")
+	}
+	if got := s.queueFor(map[string]any{"callback_query": map[string]any{}}); got != fast {
+		t.Fatal("callback_query must use the fast queue")
+	}
+	if got := s.queueFor(map[string]any{"chosen_inline_result": map[string]any{}}); got != chosen {
+		t.Fatal("chosen_inline_result must use the chosen queue")
+	}
+	if got := s.queueFor(map[string]any{"message": map[string]any{}}); got != slow {
+		t.Fatal("message must use the slow queue")
+	}
+}

@@ -1,0 +1,100 @@
+package app
+
+import (
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"xpost/internal/model"
+)
+
+func TestCardViewReadsFlags(t *testing.T) {
+	cases := []struct {
+		query string
+		want  model.View
+	}{
+		{"", model.View{}},
+		{"?noFather=1", model.View{NoFather: true}},
+		{"?noSon=1", model.View{NoSon: true}},
+		{"?f=1&s=1", model.View{NoFather: true, NoSon: true}},
+		{"?flags=fs", model.View{NoFather: true, NoSon: true}},
+		{"?flags=f", model.View{NoFather: true}},
+		{"?flags=s", model.View{NoSon: true}},
+		{"?translationOnly=1", model.View{TranslationOnly: true}},
+		{"?t=1", model.View{TranslationOnly: true}},
+		{"?flags=t", model.View{TranslationOnly: true}},
+		{"?f=1&t=1", model.View{NoFather: true, TranslationOnly: true}},
+		{"?flags=fst", model.View{NoFather: true, NoSon: true, TranslationOnly: true}},
+		{"?flags=fsT", model.View{NoFather: true, NoSon: true, TranslationOnly: true}},
+	}
+	for _, tc := range cases {
+		r := httptest.NewRequest("GET", "/api/card/123"+tc.query, nil)
+		if got := cardView(r); got != tc.want {
+			t.Fatalf("%q = %#v, want %#v", tc.query, got, tc.want)
+		}
+	}
+}
+
+func TestCardKeySeparatesViews(t *testing.T) {
+	seen := map[string]bool{}
+	for mask := range 8 {
+		view := model.View{
+			NoFather:        mask&1 != 0,
+			NoSon:           mask&2 != 0,
+			TranslationOnly: mask&4 != 0,
+		}
+		key := cardKey("123", view, webCard)
+		if seen[key] {
+			t.Fatalf("duplicate cache key %q for %#v", key, view)
+		}
+		seen[key] = true
+	}
+	if key := cardKey("123", model.View{TranslationOnly: true}, webCard); key != "123#t" {
+		t.Fatalf("translation-only key = %q", key)
+	}
+	if key := cardKey("123", model.View{NoFather: true, TranslationOnly: true}, webCard); key != "123#ft" {
+		t.Fatalf("combined key = %q", key)
+	}
+}
+
+func TestCardKeySeparatesTelegramAlbumCardKey(t *testing.T) {
+	seen := map[string]bool{}
+	for mask := range 8 {
+		view := model.View{
+			NoFather: mask&1 != 0, NoSon: mask&2 != 0, TranslationOnly: mask&4 != 0,
+		}
+		for _, policy := range []cardPolicy{webCard, telegramFold, telegramNoFold} {
+			key := cardKey("123", view, policy)
+			if seen[key] {
+				t.Fatalf("duplicate card cache key %q for %#v policy=%v", key, view, policy)
+			}
+			seen[key] = true
+		}
+	}
+	base := cardKey("123", model.View{}, webCard)
+	album := cardKey("123", model.View{}, telegramFold)
+	if base != "123" || album != "123#tg" {
+		t.Fatalf("card keys = default %q album %q", base, album)
+	}
+	if !strings.HasPrefix(album, "123#") {
+		t.Fatalf("Telegram album key must stay under card invalidation prefix: %q", album)
+	}
+}
+
+func TestRequestCardPolicy(t *testing.T) {
+	for query, want := range map[string]cardPolicy{
+		"":                         webCard,
+		"?noFold=1":                webCard,
+		"?telegram=album":          telegramFold,
+		"?telegram=album&noFold=1": telegramNoFold,
+		"?telegram=fallback":       webCard,
+		"?telegram=first":          webCard,
+		"?telegram=1":              webCard,
+		"?telegram=unknown":        webCard,
+	} {
+		r := httptest.NewRequest("GET", "/api/card/123"+query, nil)
+		if got := requestCardPolicy(r); got != want {
+			t.Fatalf("%q policy = %v, want %v", query, got, want)
+		}
+	}
+}

@@ -7,6 +7,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { renderTweetPage } from '../lib/page.js';
+import { normalize } from '../lib/twitter.js';
+import { buildRichMessageHtml } from '../lib/rich-message.js';
+import { pickProgressStyle, progressText } from '../lib/progress.js';
+import {
+  parseInlineQuery, parseInlineRequest, buildProgressResult, webhookSecret, webhookConfig,
+  setWebhook, handleInlineUpdate, handleChosenInlineResult, handleCallbackQuery, handleMessageUpdate,
+} from '../lib/telegram.js';
 import { startMockUpstream, getFreePort } from './mock-upstream.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -15,6 +22,9 @@ let PORT = 0;
 let server;
 let mock;
 const B = () => `http://127.0.0.1:${PORT}`;
+
+const finalEdit = (calls) => [...calls].reverse().find((call) =>
+  call.method === 'editMessageText' && call.payload?.rich_message?.html);
 
 async function waitForServer(base) {
   for (let i = 0; i < 40; i++) {
@@ -42,7 +52,7 @@ function serverEnv(extra = {}) {
 
 function localBuild() {
   const hash = crypto.createHash('sha256');
-  for (const file of ['server.js', 'lib/twitter.js', 'lib/translate.js', 'lib/page.js', 'public/tweet.js', 'public/style.css', 'public/tweet.html', 'public/index.html', 'package.json']) {
+  for (const file of ['server.js', 'lib/twitter.js', 'lib/translate.js', 'lib/page.js', 'lib/media-urls.js', 'lib/telegram.js', 'lib/rich-message.js', 'lib/image-host.js', 'lib/server-card.js', 'lib/card-worker.js', 'public/tweet.js', 'public/style.css', 'public/tweet.html', 'public/index.html', 'package.json', 'package-lock.json', 'assets/fonts/NotoSansSC.ttf']) {
     hash.update(fs.readFileSync(path.join(ROOT, file)));
   }
   return hash.digest('hex').slice(0, 12);
@@ -50,6 +60,10 @@ function localBuild() {
 
 before(async () => {
   mock = await startMockUpstream();
+  try {
+    const dir = path.join(ROOT, 'data', 'cards');
+    for (const name of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir, name));
+  } catch { /* 首次运行目录不存在 */ }
   PORT = await getFreePort();
   server = spawn(process.execPath, ['server.js'], { env: serverEnv(), stdio: 'ignore' });
   await waitForServer(B());
@@ -74,7 +88,7 @@ test('健康检查、版本标记与入口页', async () => {
   const html = await home.text();
   assert.match(html, /color-scheme: only dark/);
   assert.match(html, /<meta name="color-scheme" content="dark">/);
-  assert.match(html, /background: #0a0a0a/);
+  assert.match(html, /background: #000000/);
 });
 
 test('quick 接口秒回基础数据', async () => {
@@ -143,15 +157,17 @@ test('OG 预览先显示作者和译文，引用沿用同格式并排在正文�
   });
   const meta = (key) => html.match(new RegExp(`<meta (?:property|name)="${key}" content="([^"]*)"`))?.[1];
   const title = 'Alice (@alice_1)';
-  const description = `[图片] ${bodyTranslation}\n➥  Bob (@bob_2)\n${quoteTranslation}`;
+  const description = `[图片] ${bodyTranslation}\n\n原文：Original text\n➥  Bob (@bob_2)\n${quoteTranslation}\n\n原文：Quoted text`;
   assert.equal(meta('og:title'), title);
   assert.equal(meta('twitter:title'), title);
   assert.equal(meta('og:description'), description);
   assert.equal(meta('twitter:description'), description);
-  assert.match(html, /<h1>Alice<\/h1>\s*<div class="author-id">\(@alice_1\)<\/div>/);
+  const articleBody = html.match(/<article[^>]*>([\s\S]*)<\/article>/)?.[1] ?? '';
+  assert.doesNotMatch(articleBody, /<h1>Alice<\/h1>/, '正文不应重复标题中的作者');
+  assert.doesNotMatch(articleBody, /Alice \(@alice_1\)/, '正文不应重复标题中的作者 ID');
   assert.match(html, /<h2>引用<\/h2>\s*<h3>Bob<\/h3>\s*<div class="quote-id">\(@bob_2\)<\/div>/);
-  assert.doesNotMatch(meta('og:description'), /Original text|Quoted text/);
-  assert.match(html, /<section class="iv-text"><p>正文译文第一段<br>/);
+  assert.match(meta('og:description'), /Original text/, '正文应保留原文');
+  assert.match(html, /<section class="iv-text"><p>Original text<br><br>译文：正文译文第一段/);
   assert.ok(!html.includes('<section class="iv-text"><p>[图片]'), '解析页面不显示多图标记');
 });
 
@@ -191,7 +207,26 @@ test('域名白名单拒绝外域代理', async () => {
   assert.equal(res.status, 403);
 });
 
-test('预览卡片优先帖子图片，无图时才用导出图', async () => {
+test('inline 稳定占位页 /〰 返回暗色生成中页面且 no-store', async () => {
+  for (const path of ['/〰', '/%E3%80%B0', '/～', '/%EF%BD%9E']) {
+    const res = await fetch(`${B()}${path}`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /^text\/html; charset=utf-8$/);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    const html = await res.text();
+    assert.match(html, /正在生成文章…/);
+    assert.match(html, /<meta name="robots" content="noindex">/);
+    assert.match(html, /<meta property="og:title" content="正在生成文章…">/);
+    assert.match(html, /<meta property="og:description" content="XPost 正在整理这条推文/);
+    assert.match(html, /background: #0b0f14/);
+  }
+  const head = await fetch(`${B()}/%E3%80%B0`, { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('cache-control'), 'no-store');
+  assert.equal(await head.text(), '');
+});
+
+test('有帖子图片时预览优先首图，无图片帖使用导出图', async () => {
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
   for (const id of ['100', '98']) {
     const upload = await fetch(`${B()}/api/card/${id}?w=1080&h=748`, {
@@ -207,17 +242,20 @@ test('预览卡片优先帖子图片，无图时才用导出图', async () => {
   assert.deepEqual(Buffer.from(await served.arrayBuffer()), png);
 
   const withMedia = await (await fetch(`${B()}/alice/status/100`, { headers: { 'user-agent': 'Twitterbot/1.0' } })).text();
-  assert.match(withMedia, /property="og:image" content="http:\/\/127\.0\.0\.1:\d+\/api\/img\?u=/);
-  assert.doesNotMatch(withMedia, /og:image" content="[^"]*\/api\/card\/100/);
+  assert.match(withMedia, /property="og:image" content="http:\/\/127\.0\.0\.1:\d+\/api\/img\?u=/, '有帖子图片时应优先展示首图');
   assert.ok(withMedia.includes('property="og:title" content="Alice (@alice)"'), '标题为用户名空格用户ID');
-  assert.ok(withMedia.includes('property="og:description" content="[图片] 简体中文译文'), '描述不重复用户名');
+  assert.match(withMedia, /property="og:description" content="\[图片\] [^"]+/, '描述以正文开头且不重复用户名');
+
+  const mediaNoCard = await (await fetch(`${B()}/cam/status/200`, { headers: { 'user-agent': 'Twitterbot/1.0' } })).text();
+  assert.match(mediaNoCard, /property="og:image" content="http:\/\/127\.0\.0\.1:\d+\/api\/img\?u=/, '无导出图时回退帖子图片');
 
   const noMedia = await (await fetch(`${B()}/dave/status/98`, { headers: { 'user-agent': 'Twitterbot/1.0' } })).text();
   assert.match(noMedia, /property="og:image" content="http:\/\/127\.0\.0\.1:\d+\/api\/card\/98\?v=\d+"/);
   assert.match(noMedia, /property="og:image:width" content="1080"/);
   assert.match(noMedia, /property="og:image:height" content="748"/);
-  assert.ok(noMedia.includes('property="og:description" content="简体中文译文：Grandparent post text."'), '无图帖描述只有正文');
+  assert.match(noMedia, /property="og:description" content="简体中文译文：Grandparent post text\.[^"]*原文：Grandparent post text\./, '无图帖描述优先译文并保留原文');
 });
+
 
 test('中文纯文字帖首抓即出 HTML 且保持 UTF-8，卡片就绪后升级', async () => {
   const response = await fetch(`${B()}/alice/status/500`, { headers: { 'user-agent': 'Twitterbot/1.0' } });
@@ -235,9 +273,9 @@ test('中文纯文字帖首抓即出 HTML 且保持 UTF-8，卡片就绪后升�
   const upgraded = await (await fetch(`${B()}/alice/status/500`, { headers: { 'user-agent': 'Twitterbot/1.0' } })).text();
   assert.match(upgraded, /\/api\/card\/500\?v=\d+/, '卡片上传后未升级为导出图');
 });
-test('纯文本帖首抓无导出图时回退头像，上传后升级导出图', async () => {
+test('纯文本帖首抓即生成导出图作为 OG 图片', async () => {
   const html = await (await fetch(`${B()}/alice/status/600`, { headers: { 'user-agent': 'Twitterbot/1.0' } })).text();
-  assert.match(html, /property="og:image" content="http:\/\/127\.0\.0\.1:\d+\/api\/img\?u=/, '首抓未回退头像');
+  assert.match(html, /property="og:image" content="http:\/\/127\.0\.0\.1:\d+\/api\/card\/600\?v=\d+"/, '首抓未生成导出图');
   assert.doesNotMatch(html, /v=pending/, '不应输出长轮询地址');
 
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
@@ -249,15 +287,17 @@ test('纯文本帖首抓无导出图时回退头像，上传后升级导出图',
   assert.deepEqual(Buffer.from(await image.arrayBuffer()), png);
 });
 
-test('冷链接卡片端点无等待，立即代理作者头像', async () => {
+test('冷链接卡片端点快速返回服务端生成的 PNG', async () => {
   const base = await (await fetch(`${B()}/api/tweet?url=/alice/status/700`)).json();
   assert.ok(base.author.avatar, 'fixture 应含头像');
   const started = Date.now();
   const image = await fetch(`${B()}/api/card/700`);
   assert.equal(image.status, 200);
-  assert.match(image.headers.get('content-type') ?? '', /^image\//, '未回退图片响应');
-  assert.ok((await image.arrayBuffer()).byteLength > 0, '图片内容为空');
-  assert.ok(Date.now() - started < 500, '卡片端点仍在等待');
+  assert.equal(image.headers.get('content-type') ?? '', 'image/png');
+  const bytes = Buffer.from(await image.arrayBuffer());
+  assert.equal(bytes.subarray(1, 4).toString(), 'PNG');
+  assert.ok(bytes.length > 1000, '图片内容为空');
+  assert.ok(Date.now() - started < 2000, '卡片端点仍在等待');
 });
 test('主上游失败时回退 fxtwitter.dpdns.org', async () => {
   const port = await getFreePort();
@@ -273,6 +313,17 @@ test('主上游失败时回退 fxtwitter.dpdns.org', async () => {
   } finally {
     child.kill();
   }
+});
+
+test('图片代理二次请求命中缓存', async () => {
+  const target = `${mock.base}/profile_images/alice.jpg?cachetest=1`;
+  const uri = `/api/img?u=${encodeURIComponent(target)}`;
+  const first = await fetch(`${B()}${uri}`);
+  await first.arrayBuffer();
+  const second = await fetch(`${B()}${uri}`);
+  await second.arrayBuffer();
+  assert.equal(first.headers.get('x-proxy-cache'), 'MISS');
+  assert.equal(second.headers.get('x-proxy-cache'), 'HIT');
 });
 
 test('速率限制返回 429', async () => {
@@ -292,4 +343,820 @@ test('速率限制返回 429', async () => {
   } finally {
     child.kill();
   }
+});
+
+test('图片代理失败时返回占位图', async () => {
+  const target = `${mock.base}/media/missing-placeholder-test.jpg`;
+  const res = await fetch(`${B()}/api/img?u=${encodeURIComponent(target)}`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type') ?? '', /image\/png/);
+  assert.equal(res.headers.get('x-image-fallback'), 'placeholder');
+});
+
+test('卡片跨进程重启后仍可从磁盘恢复', async () => {
+  const port = await getFreePort();
+  const env = serverEnv({ PORT: String(port) });
+  const base = `http://127.0.0.1:${port}`;
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
+
+  const first = spawn(process.execPath, ['server.js'], { env, stdio: 'ignore' });
+  await waitForServer(base);
+  assert.equal((await fetch(`${base}/api/card/777?w=1&h=1`, {
+    method: 'POST', headers: { 'content-type': 'image/png' }, body: png,
+  })).status, 200);
+  const exited = new Promise((resolve) => first.once('exit', resolve));
+  first.kill();
+  await exited;
+
+  const second = spawn(process.execPath, ['server.js'], { env, stdio: 'ignore' });
+  try {
+    await waitForServer(base);
+    const card = await fetch(`${base}/api/card/777`);
+    assert.equal(card.status, 200);
+    assert.deepEqual(Buffer.from(await card.arrayBuffer()), png);
+  } finally {
+    second.kill();
+  }
+});
+
+test('Telegram adapter keeps twitter helpers imported', () => {
+  const source = fs.readFileSync(path.join(ROOT, 'lib/telegram.js'), 'utf8');
+  assert.match(source, /import\s*\{[^}]*\bnormalize\b[^}]*\}\s*from\s*'\.\/twitter\.js'/);
+});
+
+test('inline 首条结果立即返回进度文字和临时按钮', async () => {
+  const calls = [];
+  let cardCalls = 0;
+  const started = Date.now();
+  await handleInlineUpdate({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io/',
+    update: { inline_query: { id: 'q1', query: 'https://x.com/alice/status/123' } },
+    resolve: async () => { throw new Error('inline 不应等待 resolve'); },
+    ensureCard: async () => { cardCalls += 1; return {}; },
+    createPage: async () => { throw new Error('inline 不应建页'); },
+    refinePage: async () => { throw new Error('inline 不应 refine'); },
+    request: async (token, method, payload, timeout) => {
+      calls.push({ token, method, payload, timeout });
+      return { ok: true };
+    },
+  });
+  assert.ok(Date.now() - started < 200, '首条结果不应等待解析');
+  assert.equal(cardCalls, 0, '用户输入阶段不应触发导出卡渲染');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'answerInlineQuery');
+  assert.equal(calls[0].timeout, 10_000);
+  const payload = calls[0].payload;
+  assert.equal(payload.inline_query_id, 'q1');
+  assert.equal(payload.cache_time, 60, '占位结果应缓存，重复输入无需再等 bot 响应');
+  assert.equal(payload.is_personal, false);
+  const [result] = payload.results;
+  assert.equal(result.type, 'article');
+  assert.equal(result.id, 'xpost-123');
+  assert.equal(result.title, 'XPost · 生成富文本消息');
+  assert.equal(result.description, '发送后自动解析推文，生成带译文的折叠富文本消息。');
+  assert.equal(result.url, undefined, '占位结果不应引用远端页面');
+  assert.match(result.input_message_content.message_text, /正在读取推文/);
+  assert.doesNotMatch(result.input_message_content.message_text, /https?:\/\/|fixx\.cc\.cd/);
+  assert.deepEqual(result.input_message_content.link_preview_options, { is_disabled: true });
+  assert.equal(result.thumbnail_url, undefined, '未缓存卡片时不应引用慢速缩略图');
+  assert.equal(result.reply_markup.inline_keyboard[0][0].text, '解析链接');
+  assert.equal(result.reply_markup.inline_keyboard[0][0].callback_data, 'parse:status:123');
+  assert.doesNotMatch(JSON.stringify(payload), /telegra\.ph|x\.com\/alice/);
+});
+
+
+test('有图帖首条结果仍使用进度卡，不等解析也不建页', async () => {
+  const calls = [];
+  let createPageCalled = false;
+  await handleInlineUpdate({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io/',
+    update: { inline_query: { id: 'q1b', query: 'https://x.com/alice/status/123' } },
+    resolve: async () => { throw new Error('不应解析'); },
+    createPage: async () => { createPageCalled = true; },
+    request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+  });
+  const [result] = calls[0].payload.results;
+  assert.equal(result.url, undefined, '占位结果不应引用远端页面');
+  assert.match(result.input_message_content.message_text, /正在读取推文/);
+  assert.doesNotMatch(result.input_message_content.message_text, /https?:\/\//);
+  assert.equal(result.thumbnail_url, undefined, '未缓存卡片时不应引用慢速缩略图');
+  assert.ok(result.reply_markup, '必须有临时按钮以获得 inline_message_id');
+  assert.equal(createPageCalled, false);
+});
+
+
+test('inline 仅在卡片已缓存时带预览缩略图', async () => {
+  const run = async (cardGet) => {
+    const calls = [];
+    await handleInlineUpdate({
+      token: 'test-token',
+      base: 'https://xpost.cloady.io',
+      update: { inline_query: { id: 'q1c', query: 'https://x.com/alice/status/123' } },
+      cardGet,
+      request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+    });
+    return calls[0].payload.results[0];
+  };
+  const cached = await run(() => ({ buffer: Buffer.from('png') }));
+  assert.equal(cached.thumbnail_url, 'https://xpost.cloady.io/api/card/123?cover=1');
+  const cold = await run(() => null);
+  assert.equal(cold.thumbnail_url, undefined, '冷链接不应让 Telegram 等卡片渲染');
+});
+
+
+
+
+test('inline 不等慢解析，直接返回占位结果', async () => {
+  const calls = [];
+  let resolveCalled = false;
+  await handleInlineUpdate({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    update: { inline_query: { id: 'q-slow', query: 'https://x.com/alice/status/123' } },
+    resolve: async () => { resolveCalled = true; await new Promise((r) => setTimeout(r, 2000)); return null; },
+    request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+  });
+  assert.equal(resolveCalled, false, '首条结果不应调用 resolve');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'answerInlineQuery');
+  assert.equal(calls[0].payload.results[0].url, undefined);
+});
+
+
+test('inline 首条结果不触发后台 refine', async () => {
+  const calls = [];
+  let refined = false;
+  await handleInlineUpdate({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    update: { inline_query: { id: 'q-refine', query: 'https://x.com/alice/status/123' } },
+    refinePage: async () => { refined = true; },
+    request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(refined, false);
+  assert.equal(calls[0].payload.results[0].url, undefined);
+});
+
+
+test('chosen 用 rich_message 替换占位消息', async () => {
+  const calls = [];
+  let cardId = '';
+  const ok = await handleChosenInlineResult({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    quoteStyle: 'arrow',
+    update: { chosen_inline_result: { result_id: 'xpost-1123', inline_message_id: 'im-rich', query: 'https://x.com/alice/status/1123' } },
+    resolve: async () => ({
+      id: '1123',
+      url: 'https://x.com/alice/status/1123',
+      createdAt: 'Sat Nov 21 04:00:01 +0000 2026',
+      text: 'hello',
+      translation: '你好',
+      author: { id: '99', name: 'Alice', screenName: 'alice' },
+      media: [],
+      quote: { id: '2', author: { name: 'Bob', screenName: 'bob' }, text: 'quoted', translation: '引用' },
+    }),
+    ensureCard: async (id) => { cardId = id; return {}; },
+    request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+  });
+  assert.equal(ok, true);
+  assert.equal(cardId, '1123');
+  const final = finalEdit(calls);
+  assert.ok(final, '应至少有一次最终 rich editMessageText');
+  assert.equal(final.payload.inline_message_id, 'im-rich');
+  assert.equal(final.payload.text, undefined);
+  assert.equal(final.payload.parse_mode, undefined);
+  const html = final.payload.rich_message.html;
+  assert.match(html, /^<figure><img src="https:\/\/xpost\.cloady\.io\/api\/card\/1123"\/><\/figure>/);
+  assert.match(html, /<footer>via: <a href="https:\/\/x\.com\/alice\/status\/1123">/);
+  assert.match(html, /<details><summary>点我看全文<\/summary>/);
+  assert.match(html, /<p><b>⤷ Q1 · Bob \(@bob\)<\/b><\/p><p>&nbsp;<\/p>.*原文：.*quoted/s);
+  assert.doesNotMatch(html, /telegra\.ph/);
+});
+
+
+test('inline 只对白名单域名作答，其他链接返回空结果', async () => {
+  const calls = [];
+  await handleInlineUpdate({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    update: { inline_query: { id: 'q3', query: 'https://twitter.com/alice/status/123' } },
+    resolve: async () => { throw new Error('不应解析非白名单链接'); },
+    request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'answerInlineQuery');
+  assert.deepEqual(calls[0].payload.results, []);
+  assert.equal(calls[0].payload.cache_time, 0);
+});
+
+test('文章镜像链接同样立即返回占位结果', async () => {
+  const calls = [];
+  await handleInlineUpdate({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    update: { inline_query: { id: 'q-article', query: 'https://x.com/i/article/999' } },
+    request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+  });
+  const [result] = calls[0].payload.results;
+  assert.equal(result.id, 'xpost-link');
+  assert.equal(result.url, undefined, '占位结果不应引用远端页面');
+  assert.equal(result.reply_markup.inline_keyboard[0][0].callback_data, 'parse:article:999');
+  assert.equal(result.thumbnail_url, undefined);
+});
+
+
+test('chosen 只发送 rich_message', () => {
+  const source = fs.readFileSync(path.join(ROOT, 'lib/telegram.js'), 'utf8');
+  const start = source.indexOf('async function deliverRich');
+  const end = source.indexOf('export async function handleChosenInlineResult');
+  assert.ok(start > 0 && end > start);
+  const body = source.slice(start, end);
+  assert.match(body, /buildRichMessageHtml\(tweet, \{ cardUrl: exportUrl, comment, videoBase: root, quoteStyle: selectedQuoteStyle \}\)/);
+  assert.match(body, /editInlineRich\(token, inlineMessageId, html, request\)/);
+  assert.doesNotMatch(body, /createPage|refinePage|editInlineLink/i);
+});
+
+
+test('-p 仅在独立 token 时识别，且仍走白名单解析', () => {
+  assert.deepEqual(parseInlineRequest('-p https://x.com/alice/status/123'), {
+    photo: true,
+    query: 'https://x.com/alice/status/123',
+    parsed: { type: 'status', id: '123' },
+    comment: '',
+  });
+  assert.deepEqual(parseInlineRequest('https://fixupx.com/alice/status/456 -p'), {
+    photo: true,
+    query: 'https://fixupx.com/alice/status/456',
+    parsed: { type: 'status', id: '456' },
+    comment: '',
+  });
+  assert.deepEqual(parseInlineRequest('https://x.com/i/article/999 -p'), {
+    photo: true,
+    query: 'https://x.com/i/article/999',
+    parsed: { type: 'article', id: '999' },
+    comment: '',
+  });
+  const glued = parseInlineRequest('-phttps://x.com/alice/status/123');
+  assert.equal(glued.photo, false);
+  assert.equal(glued.parsed, null);
+  const normal = parseInlineRequest('https://x.com/alice/status/123');
+  assert.equal(normal.photo, false);
+  assert.deepEqual(normal.parsed, { type: 'status', id: '123' });
+  assert.equal(parseInlineRequest('-p https://twitter.com/alice/status/1').parsed, null);
+});
+
+test('链接后以空白分隔的剩余文本识别为用户评价', () => {
+  const request = parseInlineRequest('  https://x.com/alice/status/123  我的评价\n第二段  ');
+  assert.equal(request.parsed.id, '123');
+  assert.equal(request.comment, '我的评价\n第二段');
+  assert.equal(parseInlineRequest('https://x.com/alice/status/123').comment, '');
+  assert.equal(parseInlineRequest('https://x.com/alice/status/123 -p').comment, '');
+  assert.equal(parseInlineRequest('-p https://x.com/alice/status/123').comment, '');
+  assert.equal(parseInlineRequest('评价写在前面 https://x.com/alice/status/123').comment, '');
+});
+
+test('-p 返回单条 photo 结果：卡片 URL、导出图标题、空 caption、无按钮', async () => {
+  const calls = [];
+  const cardIds = [];
+  const resolved = [];
+  await handleInlineUpdate({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io/',
+    update: { inline_query: { id: 'qp1', query: '-p https://x.com/alice/status/123' } },
+    resolve: async (parsed) => { resolved.push(parsed); return null; },
+    ensureCard: async (id) => { cardIds.push(id); return { buffer: Buffer.from('png'), type: 'image/png' }; },
+    request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+    cardTimeout: 500,
+  });
+  assert.deepEqual(resolved, [], '-p 模式不应解析推文');
+  assert.deepEqual(cardIds, ['123']);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'answerInlineQuery');
+  const payload = calls[0].payload;
+  assert.equal(payload.cache_time, 0);
+  assert.equal(payload.results.length, 1);
+  const [result] = payload.results;
+  assert.equal(result.type, 'photo');
+  assert.equal(result.id, 'photo-123');
+  assert.equal(result.photo_url, 'https://xpost.cloady.io/api/card/123');
+  assert.equal(result.thumb_url, 'https://xpost.cloady.io/api/card/123');
+  assert.equal(result.title, '导出图');
+  assert.equal(result.caption, '');
+  assert.equal(result.input_message_content, undefined);
+  assert.equal(result.reply_markup, undefined);
+  assert.doesNotMatch(JSON.stringify(payload), /telegra\.ph/);
+});
+
+test('-p 文章镜像先解析真实推文 id 再生成卡片', async () => {
+  const calls = [];
+  const cardIds = [];
+  const articles = [];
+  await handleInlineUpdate({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    update: { inline_query: { id: 'qp2', query: 'https://x.com/i/article/999 -p' } },
+    resolveArticle: async (id) => { articles.push(id); return '456'; },
+    resolve: async () => { throw new Error('不应解析推文'); },
+    ensureCard: async (id) => { cardIds.push(id); return {}; },
+    request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+    cardTimeout: 500,
+  });
+  assert.deepEqual(articles, ['999']);
+  assert.deepEqual(cardIds, ['456']);
+  const [result] = calls[0].payload.results;
+  assert.equal(result.type, 'photo');
+  assert.equal(result.photo_url, 'https://xpost.cloady.io/api/card/456');
+});
+
+test('-p 卡片超时或失败时返回“导出图生成失败”且不发坏图', async () => {
+  const cases = [
+    ['超时', () => new Promise(() => {})],
+    ['拒绝', async () => { throw new Error('render boom'); }],
+    ['空结果', async () => null],
+  ];
+  for (const [label, ensureCard] of cases) {
+    const calls = [];
+    const started = Date.now();
+    await handleInlineUpdate({
+      token: 'test-token',
+      base: 'https://xpost.cloady.io',
+      update: { inline_query: { id: `qp-${label}`, query: '-p https://x.com/alice/status/123' } },
+      resolve: async () => { throw new Error('不应解析推文'); },
+      ensureCard,
+      request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+      cardTimeout: 20,
+    });
+    const elapsed = Date.now() - started;
+    const [result] = calls[0].payload.results;
+    assert.equal(result.type, 'article', label);
+    assert.equal(result.title, '导出图生成失败', label);
+    assert.equal(result.reply_markup, undefined, label);
+    assert.doesNotMatch(JSON.stringify(calls[0].payload), /api\/card/, `${label} 不应返回坏图`);
+    assert.ok(elapsed < 1000, `${label} 应在预算内返回，实际 ${elapsed}ms`);
+  }
+});
+
+test('server webhook 向 inline 注入 ensureCard', () => {
+  const source = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
+  assert.match(source, /handleInlineUpdate\(\{[^}]*\bensureCard\b/);
+});
+
+test('chosen 发送 rich HTML：导出图外层、via、details 和嵌套引用', async () => {
+  const calls = [];
+  const ok = await handleChosenInlineResult({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    quoteStyle: 'arrow',
+    update: { chosen_inline_result: { result_id: 'xpost-124', query: 'https://x.com/alice/status/124', inline_message_id: 'im-123' } },
+    resolve: async (parsed) => {
+      assert.deepEqual(parsed, { type: 'status', id: '124' });
+      return {
+        id: '124',
+        url: 'https://x.com/alice/status/124',
+        createdAt: 'Sat Nov 21 04:00:01 +0000 2026',
+        author: { id: '99', name: 'Alice', screenName: 'alice' },
+        text: 'hello',
+        translation: '你好',
+        media: [{ type: 'photo', url: 'https://pbs.twimg.com/a.jpg' }],
+        quote: {
+          id: '2', author: { name: 'Bob', screenName: 'bob' }, text: 'quoted', translation: '引用',
+          quote: { id: '3', author: { name: 'Carol', screenName: 'carol' }, text: 'deep' },
+        },
+      };
+    },
+    ensureCard: async () => ({}),
+    request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+  });
+  assert.equal(ok, true);
+  const final = finalEdit(calls);
+  assert.ok(final, '应至少有一次最终 rich editMessageText');
+  assert.equal(final.payload.inline_message_id, 'im-123');
+  assert.deepEqual(final.payload.reply_markup, { inline_keyboard: [] });
+  const html = final.payload.rich_message.html;
+  assert.match(html, /^<figure><img src="https:\/\/xpost\.cloady\.io\/api\/card\/124"\/><\/figure>/);
+  assert.match(html, /<footer>via: <a href="https:\/\/x\.com\/alice\/status\/124">/);
+  assert.match(html, /<details><summary>点我看全文<\/summary>/);
+  assert.match(html, /<p>你好<\/p>.*原文：.*<p>hello<\/p>/s);
+  assert.match(html, /<img src="https:\/\/xpost\.cloady\.io\/api\/img\?u=https%3A%2F%2Fpbs\.twimg\.com%2Fa\.jpg"\/>/);
+  assert.match(html, /<p><b>⤷ Q1 · Bob \(@bob\)<\/b><\/p><p>&nbsp;<\/p>.*<p><b>⤷⤷ Q2 · Carol \(@carol\)<\/b><\/p><p>&nbsp;<\/p>.*deep/s);
+  assert.doesNotMatch(html, /telegra\.ph/);
+});
+
+test('chosen 将链接后的用户评价作为文末引用', async () => {
+  const calls = [];
+  const ok = await handleChosenInlineResult({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    update: {
+      chosen_inline_result: {
+        result_id: 'xpost-126',
+        query: 'https://x.com/alice/status/126 我的评价\n第二段 <b>',
+        inline_message_id: 'im-comment',
+      },
+    },
+    resolve: async (parsed) => {
+      assert.deepEqual(parsed, { type: 'status', id: '126' });
+      return {
+        id: '126',
+        url: 'https://x.com/alice/status/126',
+        createdAt: 'Sat Nov 21 04:00:01 +0000 2026',
+        author: { id: '99', name: 'Alice', screenName: 'alice' },
+        text: 'hello',
+        media: [],
+      };
+    },
+    ensureCard: async () => ({}),
+    request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+  });
+  assert.equal(ok, true);
+  const html = finalEdit(calls).payload.rich_message.html;
+  assert.match(html, /<details><summary>点我看全文<\/summary>.*<\/details><blockquote><p>我的评价<\/p><p>第二段 &lt;b&gt;<\/p><\/blockquote>$/s);
+  const details = html.slice(html.indexOf('<details>'), html.indexOf('</details>'));
+  assert.doesNotMatch(details, /我的评价/);
+});
+
+test('rich HTML 多层引用逐层保留图片和视频', () => {
+  const tweet = {
+    id: '1',
+    url: 'https://x.com/a/status/1',
+    author: { id: '1', name: 'A', screenName: 'a' },
+    text: 'main',
+    media: [],
+    quote: {
+      id: '2',
+      author: { id: '2', name: 'B', screenName: 'b' },
+      text: 'q1',
+      media: [{ type: 'photo', url: 'https://pbs.twimg.com/q1.jpg' }],
+      quote: {
+        id: '3',
+        author: { id: '3', name: 'C', screenName: 'c' },
+        text: 'q2',
+        media: [
+          { type: 'photo', url: 'https://pbs.twimg.com/q2.jpg' },
+          { type: 'photo', url: 'https://pbs.twimg.com/q2b.jpg' },
+        ],
+        quote: {
+          id: '4',
+          author: { id: '4', name: 'D', screenName: 'd' },
+          text: 'q3',
+          media: [{
+            type: 'video',
+            videoUrl: 'https://video.twimg.com/q3.mp4',
+            thumb: 'https://pbs.twimg.com/q3.jpg',
+          }],
+        },
+      },
+    },
+  };
+  const html = buildRichMessageHtml(tweet);
+  const q1 = html.indexOf('q1.jpg');
+  const q2 = html.indexOf('q2.jpg');
+  const q2b = html.indexOf('q2b.jpg');
+  const q3 = html.indexOf('q3.mp4');
+  assert.ok(q1 > 0 && q1 < q2 && q2 < q2b && q2b < q3, '图片应按引用层级依次出现');
+  assert.equal((html.match(/<p><b>⤷⤷ Q2 · /g) ?? []).length, 1, '第二层箭头应递进');
+  assert.equal((html.match(/<p><b>⤷⤷⤷ Q3 · /g) ?? []).length, 1, '第三层箭头应继续递进');
+  assert.equal((html.match(/<hr\/>/g) ?? []).length, 3, '每层引用前都应有分隔线');
+  assert.match(html, /<p><b>⤷ Q1 · B \(@b\)<\/b>.*<hr\/>.*<p><b>⤷⤷ Q2 · C \(@c\)<\/b>.*<hr\/>.*<p><b>⤷⤷⤷ Q3 · D \(@d\)<\/b>/s);
+  assert.doesNotMatch(html, /<blockquote>/);
+});
+
+test('同一推文并发 rich 编辑，不同 inline 消息各自完成', async () => {
+  const edits = [];
+  let creates = 0;
+  const deps = () => ({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    resolve: async () => ({ id: '555', author: { screenName: 'alice' }, media: [] }),
+    createPage: async () => { creates += 1; return { url: 'https://telegra.ph/shared' }; },
+    request: async (token, method, payload) => { edits.push({ method, payload }); return { ok: true }; },
+  });
+  const first = handleChosenInlineResult({
+    ...deps(),
+    update: { chosen_inline_result: { result_id: 'xpost-555', query: 'https://x.com/alice/status/555', inline_message_id: 'im-a' } },
+  });
+  const second = handleChosenInlineResult({
+    ...deps(),
+    update: { chosen_inline_result: { result_id: 'xpost-555', query: 'https://x.com/alice/status/555', inline_message_id: 'im-b' } },
+  });
+  assert.deepEqual(await Promise.all([first, second]), [true, true]);
+  assert.equal(creates, 0, 'rich 流程不应额外创建页面');
+  const finals = edits.filter((e) => e.payload?.rich_message?.html);
+  assert.equal(finals.length, 2);
+  assert.deepEqual(finals.map((e) => e.payload.inline_message_id).sort(), ['im-a', 'im-b']);
+});
+
+test('重复 chosen（同一 inline_message_id）不重复编辑', async () => {
+  const edits = [];
+  const deps = () => ({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    update: { chosen_inline_result: { result_id: 'xpost-666', query: 'https://x.com/alice/status/666', inline_message_id: 'im-dup' } },
+    resolve: async () => ({ id: '666', author: { screenName: 'alice' }, media: [] }),
+    request: async (token, method, payload) => { edits.push({ method, payload }); return { ok: true }; },
+  });
+  assert.equal(await handleChosenInlineResult(deps()), true);
+  assert.equal(await handleChosenInlineResult(deps()), false);
+  assert.equal(edits.filter((e) => e.payload?.rich_message?.html).length, 1);
+});
+
+test('chosen 错误显示映射代码，不泄露上游配置', async () => {
+  const calls = [];
+  const ok = await handleChosenInlineResult({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    update: { chosen_inline_result: { result_id: 'xpost-125', inline_message_id: 'im-err' } },
+    resolve: async () => { throw Object.assign(new Error('secret upstream token=abc'), { code: 'TWEET_NOT_FOUND' }); },
+    request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+  });
+  assert.equal(ok, false);
+  const last = calls.at(-1);
+  assert.equal(last.method, 'editMessageText');
+  assert.match(last.payload.text, /TWEET_NOT_FOUND/);
+  assert.doesNotMatch(last.payload.text, /secret|token=|abc/);
+});
+
+test('chosen 无 query 时按 result_id 解析推文', async () => {
+  let resolved = null;
+  const ok = await handleChosenInlineResult({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    update: { chosen_inline_result: { result_id: 'xpost-777', inline_message_id: 'im-777' } },
+    resolve: async (parsed) => {
+      resolved = parsed;
+      return { id: '777', author: { screenName: 'alice' }, media: [] };
+    },
+    createPage: async () => ({ url: 'https://telegra.ph/777' }),
+    request: async () => ({ ok: true }),
+  });
+  assert.equal(ok, true);
+  assert.deepEqual(resolved, { type: 'status', id: '777' });
+});
+
+test('chosen 缺少 inline_message_id 时不解析也不编辑', async () => {
+  let touched = false;
+  const ok = await handleChosenInlineResult({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    update: { chosen_inline_result: { result_id: 'xpost-1', query: 'https://x.com/a/status/1' } },
+    resolve: async () => { touched = true; return null; },
+    createPage: async () => { touched = true; return null; },
+    request: async () => { touched = true; },
+  });
+  assert.equal(ok, false);
+  assert.equal(touched, false);
+});
+
+test('chosen 忽略 -p 图片模式', async () => {
+  let touched = false;
+  const ok = await handleChosenInlineResult({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    update: {
+      chosen_inline_result: {
+        result_id: 'photo-123',
+        query: '-p https://x.com/alice/status/123',
+        inline_message_id: 'im-photo',
+      },
+    },
+    resolve: async () => { touched = true; return null; },
+    createPage: async () => { touched = true; return null; },
+    request: async () => { touched = true; },
+  });
+  assert.equal(ok, false);
+  assert.equal(touched, false);
+});
+
+test('setWebhook 订阅 chosen_inline_result 并沿用同一 secret', async () => {
+  const config = webhookConfig({ token: 'test-token', base: 'https://xpost.cloady.io/' });
+  assert.equal(config.url, 'https://xpost.cloady.io/tg/webhook');
+  assert.deepEqual(config.allowed_updates, ['inline_query', 'callback_query', 'chosen_inline_result', 'message']);
+  assert.equal(config.drop_pending_updates, true);
+  assert.equal(config.secret_token, webhookSecret('test-token'));
+  assert.equal(webhookConfig({ token: 'test-token', base: 'https://x', secret: 's3cret' }).secret_token, 's3cret');
+
+  let captured = null;
+  await setWebhook({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    request: async (token, method, payload) => {
+      captured = { token, method, payload };
+      return { ok: true };
+    },
+  });
+  assert.equal(captured.token, 'test-token');
+  assert.equal(captured.method, 'setWebhook');
+  assert.deepEqual(captured.payload.allowed_updates, ['inline_query', 'callback_query', 'chosen_inline_result', 'message']);
+});
+
+test('server webhook 分发 chosen_inline_result', () => {
+  const source = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
+  assert.match(source, /handleChosenInlineResult/);
+  assert.match(source, /update\?\.chosen_inline_result/);
+  assert.match(source, /update\?\.inline_query/);
+});
+
+test('normalize 保留三层引用并截断循环', () => {
+  const raw = {
+    id: '1',
+    text: '主帖',
+    author: { name: 'Alice', screen_name: 'alice' },
+    quote: {
+      id: '2', text: '第一层', author: { name: 'Bob', screen_name: 'bob' },
+      quote: {
+        id: '3', text: '第二层', author: { name: 'Carol', screen_name: 'carol' },
+        quote: {
+          id: '4', text: '第三层', author: { name: 'Dave', screen_name: 'dave' },
+          quote: { id: '5', text: '第四层', author: { name: 'Eve', screen_name: 'eve' } },
+        },
+      },
+    },
+  };
+  const tweet = normalize(raw);
+  assert.equal(tweet.quote.id, '2');
+  assert.equal(tweet.quote.quote.id, '3');
+  assert.equal(tweet.quote.quote.quote.id, '4');
+  assert.equal(tweet.quote.quote.quote.quote, undefined);
+});
+
+test('OG 页面递归渲染多层引用', () => {
+  const tweet = {
+    id: '1',
+    author: { name: 'Alice', screenName: 'alice' },
+    text: '主帖',
+    quote: {
+      id: '2', author: { name: 'Bob', screenName: 'bob' }, text: '第一层',
+      quote: {
+        id: '3', author: { name: 'Carol', screenName: 'carol' }, text: '第二层',
+        quote: { id: '4', author: { name: 'Dave', screenName: 'dave' }, text: '第三层' },
+      },
+    },
+  };
+  const html = renderTweetPage({ headers: { host: 'preview.test' } }, tweet);
+  assert.match(html, /第一层/);
+  assert.match(html, /第二层/);
+  assert.match(html, /第三层/);
+  assert.equal((html.match(/data-depth="2"/g) ?? []).length, 1);
+  assert.match(html, /➥\s+Bob \(@bob\)/);
+});
+
+
+test('message update 直接用 sendRichMessage 回复', async () => {
+  const calls = [];
+  const ok = await handleMessageUpdate({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    update: {
+      message: {
+        message_id: 77,
+        chat: { id: 42 },
+        from: { id: 9 },
+        text: 'https://x.com/alice/status/999 我的评价',
+      },
+    },
+    resolve: async () => ({
+      id: '999',
+      url: 'https://x.com/alice/status/999',
+      author: { id: '9', name: 'Alice', screenName: 'alice' },
+      text: 'hello',
+      translation: '你好',
+      media: [],
+    }),
+    ensureCard: async () => ({}),
+    request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+  });
+  assert.equal(ok, true);
+  assert.equal(calls.length, 1);
+  const [call] = calls;
+  assert.equal(call.method, 'sendRichMessage');
+  assert.equal(call.payload.chat_id, 42);
+  assert.equal(call.payload.reply_parameters.message_id, 77);
+  assert.match(call.payload.rich_message.html, /api\/card\/999/);
+  assert.match(call.payload.rich_message.html, /<details><summary>/);
+  assert.match(call.payload.rich_message.html, /你好/);
+  assert.match(call.payload.rich_message.html, /<\/details><blockquote><p>我的评价<\/p><\/blockquote>$/);
+});
+
+test('rich 媒体无法获取时回退到直接展示导出图并去掉帖子媒体', async () => {
+  const edits = [];
+  let firstRich = true;
+  const ok = await handleChosenInlineResult({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io',
+    update: { chosen_inline_result: { result_id: 'xpost-130', query: 'https://x.com/alice/status/130', inline_message_id: 'im-mediafail' } },
+    resolve: async () => ({ id: '130', author: { screenName: 'alice' }, text: 'hello', media: [] }),
+    ensureCard: async () => ({}),
+    request: async (token, method, payload) => {
+      edits.push({ method, payload });
+      if (method === 'editMessageText' && payload?.rich_message && firstRich) {
+        firstRich = false;
+        throw new Error('editMessageText failed: Bad Request: RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND');
+      }
+      return { ok: true };
+    },
+  });
+  assert.equal(ok, true);
+  const rich = edits.filter((e) => e.payload?.rich_message?.html);
+  assert.equal(rich.length, 2);
+  const fallback = rich[1].payload.rich_message.html;
+  assert.match(fallback, /api\/card\/130/);
+  assert.doesNotMatch(fallback, /<video/);
+});
+
+test('rich HTML 两种引用样式保留空行、无数字 ID', () => {
+  const tweet = {
+    id: '900',
+    url: 'https://x.com/alice/status/900',
+    author: { id: '123456789', name: 'Alice', screenName: 'alice' },
+    text: '第一段\n\n第二段',
+    quote: {
+      id: '901',
+      author: { id: '987654321', name: 'Bob', screenName: 'bob' },
+      text: '引用第一段\n\n引用第二段',
+      quote: {
+        id: '902',
+        author: { id: '111222333', name: 'Carol', screenName: 'carol' },
+        text: '更深一层',
+      },
+    },
+  };
+  const html = buildRichMessageHtml(tweet);
+  assert.match(html, /<p><b>Alice \(@alice\)<\/b><\/p><p>&nbsp;<\/p>/);
+  assert.match(html, /<p>第一段<\/p><p><br\/><\/p><p>第二段<\/p>/);
+  assert.match(html, /<p><br\/><\/p>/);
+  assert.doesNotMatch(html, /ID \d{5,}/);
+  assert.doesNotMatch(html, /<blockquote>/);
+  assert.match(html, /⤷ Q1 · Bob \(@bob\)/);
+  assert.match(html, /⤷⤷ Q2 · Carol \(@carol\)/);
+});
+
+test('进度条样式足够长、纯 ASCII 且带百分比', () => {
+  for (let i = 0; i < 30; i++) {
+    const text = progressText(pickProgressStyle(), 0.68, '正在处理…');
+    assert.ok(text.length >= 30, text);
+    assert.match(text, /\[[^\]]+\]\s+68%/, text);
+    assert.doesNotMatch(text, /[\u{1F300}-\u{1FAFF}]/u, text);
+  }
+});
+
+test('inline rich 直接返回最终富文本，不挂临时按钮', async () => {
+  const calls = [];
+  await handleInlineUpdate({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io/',
+    rich: true,
+    update: { inline_query: { id: 'q-rich', query: 'https://x.com/alice/status/123' } },
+    resolve: async () => ({
+      id: '123',
+      url: 'https://x.com/alice/status/123',
+      author: { name: 'Alice', screenName: 'alice' },
+      text: 'hello',
+      translation: '',
+      media: [],
+    }),
+    ensureCard: async () => ({ buffer: Buffer.from('png'), type: 'image/png' }),
+    request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+  });
+  assert.equal(calls.length, 1);
+  const payload = calls[0].payload;
+  const [result] = payload.results;
+  assert.equal(payload.cache_time, 60);
+  assert.equal(result.reply_markup, undefined, '不应挂临时生成中按钮');
+  assert.ok(result.input_message_content.rich_message.html.includes('hello'));
+  assert.ok(result.input_message_content.rich_message.html.includes('/api/card/123'));
+});
+
+test('callback_query 解析链接按钮触发最终 rich 编辑', async () => {
+  const calls = [];
+  const tweet = {
+    id: '123',
+    url: 'https://x.com/alice/status/123',
+    author: { name: 'Alice', screenName: 'alice' },
+    text: 'callback body',
+    translation: '',
+    media: [],
+  };
+  await handleCallbackQuery({
+    token: 'test-token',
+    base: 'https://xpost.cloady.io/',
+    update: {
+      callback_query: {
+        id: 'cb-1',
+        inline_message_id: 'im-cb',
+        data: 'parse:status:123',
+      },
+    },
+    resolve: async () => tweet,
+    ensureCard: async () => ({ buffer: Buffer.from('png'), type: 'image/png' }),
+    request: async (token, method, payload) => { calls.push({ method, payload }); return { ok: true }; },
+  });
+  assert.equal(calls[0].method, 'answerCallbackQuery');
+  const final = calls.find((call) => call.method === 'editMessageText' && call.payload?.rich_message);
+  assert.ok(final);
+  assert.deepEqual(final.payload.reply_markup, { inline_keyboard: [] });
+  assert.match(final.payload.rich_message.html, /callback body/);
 });

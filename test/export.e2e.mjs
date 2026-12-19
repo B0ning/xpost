@@ -49,24 +49,129 @@ async function waitForServer() {
   throw new Error('服务未启动');
 }
 
+const LABEL_GAP = 12;
+
+async function assertDomLabelGaps(page) {
+  const blocks = await page.evaluate(() => [...document.querySelectorAll('.translation-label')].map((label) => {
+    const body = label.nextElementSibling;
+    if (!body) return null;
+    const lr = label.getBoundingClientRect();
+    const br = body.getBoundingClientRect();
+    return { label: label.textContent, gap: br.top - lr.bottom };
+  }).filter(Boolean));
+  if (blocks.length < 2) throw new Error(`未找到译文/原文标题：${blocks.length}`);
+  const bad = blocks.filter((block) => Math.abs(block.gap - LABEL_GAP) > 0.5);
+  if (bad.length) throw new Error(`标题→正文间距异常：${JSON.stringify(bad)}`);
+}
+
+async function measureExportLabelGaps(page) {
+  const result = await page.evaluate(async () => {
+    const pixel = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+    const tweet = {
+      id: 'spacing', url: 'https://x.com/alice/status/spacing', lang: 'en',
+      createdAt: '2026-12-16T00:00:00Z', likes: 0, replies: 0, retweets: 0, views: 0,
+      author: { name: 'Alice', screenName: 'alice', avatar: `data:image/png;base64,${pixel}` },
+      text: 'Original body text for spacing measurement.',
+      translation: 'Translation body text for spacing measurement.',
+      media: [], parent: null, quote: null, poll: null, article: null, communityNote: null, linkCard: null,
+    };
+    const blob = await window.renderImage(tweet, { scale: 3, mime: 'image/png' });
+    const bitmap = await createImageBitmap(blob);
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width; canvas.height = bitmap.height;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(bitmap, 0, 0);
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    const W = canvas.width, H = canvas.height;
+    const blue = [], white = [], gray = [];
+    for (let y = 0; y < H; y += 1) {
+      let b = 0, w = 0, g = 0;
+      for (let px = 60; px < W - 60; px += 1) {
+        const i = (y * W + px) * 4, r = data[i], gg = data[i + 1], bb = data[i + 2];
+        if (r < 100 && gg > 100 && gg < 200 && bb > 180) b += 1;
+        if (r > 200 && gg > 200 && bb > 200) w += 1;
+        if (r > 105 && r < 175 && Math.abs(r - gg) < 20 && Math.abs(gg - bb) < 25) g += 1;
+      }
+      if (b > 2) blue.push(y);
+      if (w > 2) white.push(y);
+      if (g > 2) gray.push(y);
+    }
+    const bands = (rows) => {
+      const out = [];
+      for (const y of rows) {
+        const last = out[out.length - 1];
+        if (last && y <= last[1] + 1) last[1] = y;
+        else out.push([y, y]);
+      }
+      return out;
+    };
+    const blueBands = bands(blue), whiteBands = bands(white), grayBands = bands(gray);
+    const transLabel = blueBands[0];
+    const transBody = whiteBands.find((band) => band[0] > transLabel[1] + 2);
+    const origLabel = grayBands.find((band) => band[0] > transBody[1] + 2 && !whiteBands.some((w) => w[0] <= band[0] && w[1] >= band[1]));
+    const origBody = whiteBands.find((band) => band[0] > origLabel[1] + 2);
+    return {
+      width: W, height: H,
+      transGap: transBody[0] - transLabel[1] - 1,
+      origGap: origBody[0] - origLabel[1] - 1,
+    };
+  });
+  if (result.width !== 1620) throw new Error(`导出图宽度异常：${JSON.stringify(result)}`);
+  if (result.transGap < 30 || result.origGap < 30) throw new Error(`导出图标题→正文间距不足：${JSON.stringify(result)}`);
+  if (Math.abs(result.transGap - result.origGap) > 2) throw new Error(`导出图译文/原文间距不一致：${JSON.stringify(result)}`);
+  return result;
+}
+
 let browser;
 try {
   await waitForServer();
   browser = await chromium.launch({ executablePath, headless: true });
   const page = await browser.newPage({ acceptDownloads: true, viewport: { width: 900, height: 1200 } });
+  const mediaRequests = [];
+  page.on('request', (r) => {
+    if (r.url().includes('/api/img?u=')) mediaRequests.push(decodeURIComponent(new URL(r.url()).searchParams.get('u') ?? ''));
+  });
   const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
-  await page.route(/\/api\/img\?u=/, (route) => route.fulfill({ status: 200, contentType: 'image/png', body: pixel }));
+  const photoDimensions = [[600, 1200], [1200, 600], [900, 900], [400, 800]];
+  const mockImage = (route) => {
+    const source = new URL(route.request().url()).searchParams.get('u') ?? '';
+    if (source.includes('broken=1')) return route.fulfill({ status: 404 });
+    const match = source.match(/export-row-\d+-(\d+)\.jpg/);
+    if (!match) return route.fulfill({ status: 200, contentType: 'image/png', body: pixel });
+    const tall = source.includes('shape=tall');
+    const index = Number(match[1]);
+    const [width, height] = tall ? [200, 6000] : photoDimensions[index];
+    const colors = ['#ff0000', '#00ff00', '#0000ff', '#ffff00'];
+    // Put marks at both source ends; a cover/crop draw loses them.
+    const marks = tall ? '<rect x="50" width="100" height="300" fill="#00ffff"/><rect x="50" y="5700" width="100" height="300" fill="#ff00ff"/>' : '';
+    return route.fulfill({
+      contentType: 'image/svg+xml',
+      body: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="${colors[index]}"/>${marks}</svg>`,
+    });
+  };
+  await page.route(/\/api\/img\?u=/, mockImage);
   await page.goto(`${base}/alice/status/300`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('.fab');
   await page.waitForFunction(() => window.tweet?.translation && window.tweet?.parent?.parent?.id === '98');
-
+  await assertDomLabelGaps(page);
+  const pngGaps = await measureExportLabelGaps(page);
+  console.log(`标题→正文间距 OK：DOM ${LABEL_GAP}px，PNG 译文 ${pngGaps.transGap}px / 原文 ${pngGaps.origGap}px`);
 
   const quoteLabel = await page.locator('.quote-card').evaluate((el) => {
     const tag = el.querySelector('.quote-tag');
     return { text: el.textContent ?? '', tag: tag?.textContent, color: tag ? getComputedStyle(tag).color : '' };
   });
-  if (quoteLabel.text.includes('➥') || quoteLabel.tag !== '引用' || quoteLabel.color !== 'rgb(29, 155, 240)') {
+  if (quoteLabel.text.includes('➥') || quoteLabel.tag !== '引用 1' || quoteLabel.color !== 'rgb(138, 145, 153)') {
     throw new Error(`解析页引用标记异常：${JSON.stringify(quoteLabel)}`);
+  }
+  const order = await page.locator('.quote-card').evaluate((el) => {
+    const labels = [...el.querySelectorAll('.translation-label')].map((node) => node.textContent);
+    const borders = [...el.querySelectorAll('.quote-translation')].map((node) => getComputedStyle(node).borderTopWidth);
+    return { labels, borders, text: el.textContent ?? '' };
+  });
+  if (order.labels[0] !== '译文' || order.labels[1] !== '原文' ||
+      order.text.indexOf('译文') > order.text.indexOf('原文') || order.borders.some((width) => width !== '0px')) {
+    throw new Error(`译文/原文 顺序异常：${JSON.stringify(order)}`);
   }
   await page.locator('.fab').first().click();
   await page.waitForSelector('.export-overlay');
@@ -96,11 +201,11 @@ try {
     const crop = document.createElement('canvas');
     const cropSize = Math.round(260 * canvas.width / 640);
     crop.width = cropSize + 48;
-    crop.height = cropSize + 48;
+    crop.height = canvas.height;
     const cctx = crop.getContext('2d');
     cctx.fillStyle = '#0a0a0a';
     cctx.fillRect(0, 0, crop.width, crop.height);
-    cctx.drawImage(canvas, canvas.width - cropSize, 0, cropSize, cropSize, 24, 24, cropSize, cropSize);
+    cctx.drawImage(canvas, canvas.width - crop.width, 0, crop.width, crop.height, 0, 0, crop.width, crop.height);
     const pixels = cctx.getImageData(0, 0, crop.width, crop.height);
     const code = window.jsQR(pixels.data, pixels.width, pixels.height, { inversionAttempts: 'attemptBoth' });
     const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
@@ -115,6 +220,7 @@ try {
     const tweet = {
       ...window.tweet,
       id: 'grid',
+      standalone: false,
       url: 'https://x.com/alice/status/grid',
       parent: null,
       quote: null,
@@ -132,8 +238,8 @@ try {
     const bitmap = await createImageBitmap(blob);
     return { width: bitmap.width, height: bitmap.height };
   });
-  if (grid.width !== 1620 || grid.height > 3000) throw new Error(`多图卡片形状异常：${JSON.stringify(grid)}`);
-  console.log(`多图网格 OK（${grid.width}×${grid.height}）`);
+  if (grid.width !== 1620 || grid.height < 3000 || grid.height > 8000) throw new Error(`多图纵向卡片形状异常：${JSON.stringify(grid)}`);
+  console.log(`多图纵向 OK（${grid.width}×${grid.height}）`);
 
   await page.goto(`${base}/alice/status/800`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('.article-reader');
@@ -141,17 +247,151 @@ try {
     paragraphs: document.querySelectorAll('.article-body p').length,
     text: document.querySelector('.article-body')?.textContent ?? '',
     quote: !!document.querySelector('.article-quote'),
+    toc: document.querySelectorAll('.article-toc a').length,
     source: document.querySelector('.article-source')?.getAttribute('href') ?? '',
     link: document.querySelector('.article-body a')?.getAttribute('href') ?? '',
     tweetLink: document.querySelector('.text a')?.getAttribute('href') ?? '',
   }));
-  if (article.paragraphs < 2 || !article.text.includes('第一段正文') || !article.quote) {
+  if (article.paragraphs < 2 || !article.text.includes('第一段正文') || !article.quote || article.toc < 2) {
     throw new Error(`长文章正文未渲染：${JSON.stringify(article)}`);
   }
   if (!article.source.includes('/i/article/88880001') || !article.link.includes('example.com/a') || article.tweetLink !== '/i/article/88880001') {
     throw new Error(`长文章链接异常：${JSON.stringify(article)}`);
   }
   console.log('长文章全文渲染 OK');
+
+  await page.goto(`${base}/alice/status/810`, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('.article-toc', { timeout: 30000 });
+  const longArticle = await page.evaluate(() => ({
+    toc: document.querySelectorAll('.article-toc a').length,
+    sections: document.querySelectorAll('.article-section').length,
+  }));
+  if (longArticle.toc < 2 || longArticle.sections < 2) throw new Error(`长文自动分节失败：${JSON.stringify(longArticle)}`);
+  console.log(`长文自动分节 OK（${longArticle.sections} 节）`);
+
+  mediaRequests.length = 0;
+  await page.goto(`${base}/alice/status/900`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => window.tweet?.id === '900', null, { timeout: 30000 });
+  await page.evaluate(async () => {
+    const blob = await window.renderImage(window.tweet);
+    await createImageBitmap(blob);
+  });
+  const seenImages = new Set(mediaRequests.filter((u) => u.includes('/media/mock-') && u.includes('name=large')));
+  if (seenImages.size !== 3) throw new Error(`三图导出缺少图片：${seenImages.size} ${JSON.stringify([...seenImages])}`);
+  const domPhotoState = await page.evaluate(() => [...document.querySelectorAll('.media-item img')].map((img) => img.getAttribute('src')));
+  if (domPhotoState.length !== 3) throw new Error(`导出影响 DOM 照片画廊：${JSON.stringify(domPhotoState)}`);
+  console.log('三图导出 OK（3 张全部加载，DOM 照片保留）');
+
+  let rowCase = 0;
+  const readPhotoPng = (target, fixture) => target.evaluate(async (fixture) => {
+    const bitmap = await createImageBitmap(await window.renderImage(fixture ?? window.tweet));
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width; canvas.height = bitmap.height;
+    const context = canvas.getContext('2d');
+    context.drawImage(bitmap, 0, 0);
+    const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+    const colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [0, 255, 255], [255, 0, 255]];
+    const bounds = colors.map(() => ({ minX: bitmap.width, minY: bitmap.height, maxX: -1, maxY: -1 }));
+    for (let y = 0, i = 0; y < bitmap.height; y++) for (let x = 0; x < bitmap.width; x++, i += 4) {
+      const r = data[i], g = data[i + 1], b = data[i + 2];
+      if ((r | g | b) !== 255) continue;
+      const index = colors.findIndex((rgb) => r === rgb[0] && g === rgb[1] && b === rgb[2]);
+      if (index < 0) continue;
+      const box = bounds[index];
+      box.minX = Math.min(box.minX, x); box.minY = Math.min(box.minY, y);
+      box.maxX = Math.max(box.maxX, x); box.maxY = Math.max(box.maxY, y);
+    }
+    return { width: bitmap.width, height: bitmap.height, bounds: bounds.map((box) => box.maxX < 0 ? null : box) };
+  }, fixture);
+
+  const photoFixture = (count, { tall = false, ...fields } = {}) => {
+    const caseId = ++rowCase;
+    return {
+      id: '200', url: 'https://x.com/cam/status/200', author: { name: 'Cam', screenName: 'cam' },
+      text: '', standalone: true, replies: 22,
+      // Deliberately contradict the decoded dimensions.
+      media: Array.from({ length: count }, (_, index) => ({
+        type: 'photo', url: `https://pbs.twimg.com/media/export-row-${caseId}-${index}.jpg?token=original${tall ? '&shape=tall' : ''}`,
+        thumb: `https://pbs.twimg.com/media/export-row-${caseId}-${index}.jpg?name=thumb`, width: 1, height: 1,
+      })),
+      ...fields,
+    };
+  };
+  const assertRow = ({ width, bounds }, count) => {
+    const boxes = bounds.slice(0, count);
+    if (width !== 1620 || boxes.some((box) => !box) || bounds.slice(count).some(Boolean)) {
+      throw new Error(`独立图像数/输出宽度不符：${JSON.stringify({ count, bounds, width })}`);
+    }
+    let edge = 54;
+    for (const [index, box] of boxes.entries()) {
+      const [w, h] = photoDimensions[index];
+      const idealWidth = (box.maxY - box.minY + 1) * w / h;
+      if (box.minX !== edge || box.minY !== boxes[0].minY || box.maxY !== boxes[0].maxY
+          || Math.abs(box.maxX - box.minX + 1 - idealWidth) > 2) {
+        throw new Error(`原图行比例、顺序或像素接缝异常：${JSON.stringify(boxes)}`);
+      }
+      edge = box.maxX + 1;
+    }
+    if (edge !== width - 54) throw new Error(`图片行未铺满导出内容宽度：${JSON.stringify(boxes)}`);
+  };
+  const assertVertical = ({ bounds }, count) => {
+    const boxes = bounds.slice(0, count);
+    if (boxes.some((box, index) => !box || (index && box.minY <= boxes[index - 1].maxY + 20))) {
+      throw new Error(`线程/投影/富内容卡片丢失照片或改为横排：${JSON.stringify(bounds)}`);
+    }
+  };
+  const checkPhotoExport = async (target, requests, tweet, photoCount, { originals = true } = {}) => {
+    const firstRequest = requests.length;
+    const result = await readPhotoPng(target, tweet);
+    const expected = tweet.media.slice(0, photoCount).flatMap(({ url, thumb }) => {
+      if (originals) return url ? [url] : [];
+      const legacyUrl = new URL(url || thumb);
+      legacyUrl.searchParams.set('name', 'large');
+      return [legacyUrl.href];
+    });
+    const actual = requests.slice(firstRequest).filter((url) => url.includes('/media/export-row-'));
+    if (JSON.stringify(actual.sort()) !== JSON.stringify(expected.sort())) {
+      throw new Error(`导出请求了错误的照片：${JSON.stringify({ actual, expected })}`);
+    }
+    return result;
+  };
+
+  const empty = await checkPhotoExport(page, mediaRequests, photoFixture(0), 0);
+  if (empty.bounds.some(Boolean)) throw new Error('无媒体导出出现了照片');
+  for (const count of [1, 2, 3]) assertRow(await checkPhotoExport(page, mediaRequests, photoFixture(count), count), count);
+  const overflow = await checkPhotoExport(page, mediaRequests, photoFixture(4), 0);
+  if (overflow.bounds.some(Boolean) || overflow.height - empty.height !== 31 * 3) throw new Error('超量纯图未用一行原帖提示替代照片');
+  const caption = await checkPhotoExport(page, mediaRequests, photoFixture(4, { text: 'First caption line.\n\nSecond caption line.' }), 3);
+  assertRow(caption, 3);
+  const noCaption = await checkPhotoExport(page, mediaRequests, photoFixture(3), 3);
+  if (caption.bounds[0].minY <= noCaption.bounds[0].minY + 75) throw new Error('独立图文导出未保留正文布局');
+
+  const unavailable = photoFixture(3);
+  delete unavailable.media[0].url;
+  unavailable.media[1].url += '&broken=1';
+  const { bounds: [missing, broken, intact] } = await checkPhotoExport(page, mediaRequests, unavailable, 3);
+  if (missing || broken || intact?.minX !== 54 || intact?.maxX !== 1565) {
+    throw new Error('缺失或损坏的原图被缩略图替换，或剩余原图未铺满媒体区');
+  }
+
+  const tall = await checkPhotoExport(page, mediaRequests, photoFixture(1, { tall: true }), 1);
+  const [image, , , , topMark, bottomMark] = tall.bounds;
+  if (!image || topMark?.minY !== image.minY || bottomMark?.maxY !== image.maxY
+      || image.maxX - image.minX + 1 !== 140 || image.maxY - image.minY + 1 !== 4200
+      || tall.height !== empty.height + (1400 + 14) * 3) {
+    throw new Error(`超长图被裁切、拉伸或超出旧高度限制：${JSON.stringify(tall)}`);
+  }
+  for (const fields of [
+    { standalone: undefined },
+    { standalone: false, parent: { id: '99', text: 'Parent post.' } },
+    { article: { title: 'An article' } },
+    { poll: { options: [{ label: 'Answer', votes: 1 }] } },
+    { linkCard: { url: 'https://example.com/', title: 'A link' } },
+    { communityNote: { text: 'A public note' } },
+  ]) {
+    assertVertical(await checkPhotoExport(page, mediaRequests, photoFixture(4, fields), 4, { originals: false }), 4);
+  }
+  console.log('独立原图 PNG OK（0–4 张、正文、超长图未裁切、逐像素无接缝、旧版/线程/富内容布局）');
 
   const paged = await page.evaluate(async () => {
     const longTweet = {
@@ -186,13 +426,18 @@ try {
   });
   try {
     const mobilePage = await mobile.newPage();
+    const mobileMediaRequests = [];
+    mobilePage.on('request', (r) => {
+      if (r.url().includes('/api/img?u=')) mobileMediaRequests.push(decodeURIComponent(new URL(r.url()).searchParams.get('u') ?? ''));
+    });
     await mobilePage.addInitScript(() => {
       try { Object.defineProperty(navigator, 'canShare', { value: undefined, configurable: true }); } catch { /* ignore */ }
     });
-    await mobilePage.route(/\/api\/img\?u=/, (route) => route.fulfill({ status: 200, contentType: 'image/png', body: pixel }));
+    await mobilePage.route(/\/api\/img\?u=/, mockImage);
     await mobilePage.goto(`${base}/alice/status/300`, { waitUntil: 'domcontentloaded' });
     await mobilePage.waitForSelector('.fab');
     await mobilePage.waitForFunction(() => window.tweet?.translation);
+    await assertDomLabelGaps(mobilePage);
     const overflow = await mobilePage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     if (overflow > 1) throw new Error(`移动端横向溢出：${overflow}px`);
     const fab = mobilePage.locator('.fab').first();
@@ -226,9 +471,106 @@ try {
     const mobileDownload = mobilePage.waitForEvent('download', { timeout: 30000 });
     await mobilePage.getByRole('button', { name: '确认导出' }).click();
     await mobileDownload;
+    mobileMediaRequests.length = 0;
+    await mobilePage.goto(`${base}/alice/status/900`, { waitUntil: 'domcontentloaded' });
+    await mobilePage.waitForFunction(() => window.tweet?.id === '900', null, { timeout: 30000 });
+    await mobilePage.evaluate(async () => {
+      const blob = await window.renderImage(window.tweet);
+      await createImageBitmap(blob);
+    });
+    const mobileSeen = new Set(mobileMediaRequests.filter((u) => u.includes('/media/mock-') && u.includes('name=large')));
+    if (mobileSeen.size !== 3) throw new Error(`移动端三图导出缺少图片：${mobileSeen.size}`);
+    assertRow(await checkPhotoExport(mobilePage, mobileMediaRequests, photoFixture(3), 3), 3);
+    const mobileOverflow = await checkPhotoExport(mobilePage, mobileMediaRequests, photoFixture(4), 0);
+    if (mobileOverflow.bounds.some(Boolean)) throw new Error('390px 超量纯图仍绘制了照片');
+    console.log('移动端独立原图横排 OK（390px）');
+    console.log('移动端三图导出 OK（3 张全部加载）');
     console.log(`移动端 E2E OK（390×844，预览 ${Math.round(box.width)}×${Math.round(box.height)}）`);
   } finally {
     await mobile.close();
+  }
+  const nestedPage = await browser.newPage({ viewport: { width: 900, height: 1200 } });
+  try {
+    const nestedMediaRequests = [];
+    nestedPage.on('request', (r) => {
+      if (r.url().includes('/api/img?u=')) nestedMediaRequests.push(decodeURIComponent(new URL(r.url()).searchParams.get('u') ?? ''));
+    });
+    await nestedPage.route(/\/api\/img\?u=/, mockImage);
+    await nestedPage.goto(`${base}/alice/status/1000`, { waitUntil: 'domcontentloaded' });
+    await nestedPage.waitForFunction(() => window.tweet?.quote?.quote?.quote?.id === '1003', null, { timeout: 30000 });
+    await nestedPage.waitForSelector('.quote-nested');
+    const untranslated = await nestedPage.evaluate(() => {
+      const labels = document.querySelectorAll('.translation-label').length;
+      const text = document.querySelector('.text');
+      return { labels, marginTop: text ? getComputedStyle(text).marginTop : null, textLen: text?.textContent?.length ?? 0 };
+    });
+    if (untranslated.labels !== 0 || untranslated.marginTop !== '0px' || untranslated.textLen === 0) {
+      throw new Error(`无译文正文布局被改变：${JSON.stringify(untranslated)}`);
+    }
+    const nestedBlocks = await nestedPage.locator('.quote-nested').count();
+    if (nestedBlocks < 2) throw new Error(`嵌套引用未渲染：${nestedBlocks}`);
+    const nestedRender = await nestedPage.evaluate(async () => {
+      const blob = await window.renderImage(window.tweet);
+      const bitmap = await createImageBitmap(blob);
+      return { width: bitmap.width, height: bitmap.height };
+    });
+    if (nestedRender.height < 900) throw new Error(`嵌套引用导出图高度异常：${nestedRender.height}`);
+    const nestedMediaRender = await nestedPage.evaluate(async () => {
+      const tweet = structuredClone(window.tweet);
+      tweet.quote.quote.quote.media = [{
+        type: 'photo',
+        url: 'https://pbs.twimg.com/nested-e2e.jpg',
+        width: 1200,
+        height: 600,
+      }];
+      const blob = await window.renderImage(tweet);
+      const bitmap = await createImageBitmap(blob);
+      return { width: bitmap.width, height: bitmap.height };
+    });
+    if (nestedMediaRender.height < nestedRender.height + 200) {
+      throw new Error(`嵌套引用图片未进入导出图：${nestedRender.height} -> ${nestedMediaRender.height}`);
+    }
+    if (!nestedMediaRequests.some((url) => url.includes('nested-e2e.jpg'))) {
+      throw new Error('嵌套引用图片未请求');
+    }
+    const nestedCover = await (await fetch(`${base}/api/card/1000?cover=1`)).arrayBuffer();
+    if (nestedCover.byteLength < 1000) throw new Error('封面图生成失败');
+    console.log(`嵌套引用 E2E OK（${nestedBlocks} 层，导出图 ${nestedRender.width}×${nestedRender.height}）`);
+
+    // The Node harness predates the Go API's standalone field. Route only
+    // this test's projected payloads through the page's normal boot path.
+    const standalonePhotos = photoFixture(4);
+    const prunedQuote = photoFixture(4, { standalone: false });
+    await nestedPage.route(/\/api\/tweet\?/, (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      if (params.get('url') !== '/cam/status/200') return route.fallback();
+      return route.fulfill({ json: params.get('noSon') === '1' ? prunedQuote : standalonePhotos });
+    });
+    for (const [query, fixture] of [['', standalonePhotos], ['?s=1', prunedQuote]]) {
+      await nestedPage.goto(`${base}/cam/status/200${query}`, { waitUntil: 'domcontentloaded' });
+      await nestedPage.waitForFunction(() => window.tweet?.id === '200');
+      const gallery = nestedPage.locator('.card-main .media-item');
+      const domPhotos = await gallery.locator('img').evaluateAll((images) => images.map((img) => new URL(img.src).searchParams.get('u')));
+      const expected = fixture.media.map(({ url }) => `${url}&name=large`);
+      if (JSON.stringify(domPhotos) !== JSON.stringify(expected)) throw new Error(`DOM 照片被裁减或重排：${JSON.stringify(domPhotos)}`);
+      if (await nestedPage.locator('.thread, .quote-card').count() || await nestedPage.getByText(/折叠回复|查看原帖中的完整图片/).count()) {
+        throw new Error('网页出现了不存在的回复/引用或导出提示');
+      }
+      const png = await readPhotoPng(nestedPage);
+      if (query) {
+        assertVertical(png, 4);
+      } else if (png.bounds.some(Boolean)) {
+        throw new Error('四张独立纯图在网页 PNG 中仍可见');
+      }
+      await gallery.nth(3).click();
+      const fourth = await nestedPage.locator('.viewer-image').getAttribute('src');
+      const index = await nestedPage.locator('.viewer-counter').textContent();
+      if (index !== '4 / 4' || new URL(fourth, base).searchParams.get('u') !== expected[3]) throw new Error('第四张照片无法在查看器中打开');
+      await nestedPage.keyboard.press('Escape');
+    }
+    console.log('页面四图及查看器保留，-S 投影导出仍走旧布局，无虚假折叠回复');
+  } finally {
+    await nestedPage.close();
   }
   console.log('E2E 全部通过 ✅');
 } finally {
