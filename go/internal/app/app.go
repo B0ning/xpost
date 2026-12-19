@@ -46,13 +46,24 @@ const (
 	maxHLBytes    = 2 << 20
 	cardTTL       = 30 * time.Minute
 	failureTTL    = 5 * time.Minute
-	maxLinkPanels = 100
-	userAgent     = "XPost-Go/0.1 (+https://xpost.cloady.io)"
+	// Card caches are bounded by both entry count and total image bytes.
+	// Uploads are capped at 8 MiB each, so the byte ceiling is the tighter
+	// bound for large web cards; generated cards and covers stay much smaller.
+	maxCachedCards         = 100
+	maxCardCacheBytes      = 64 << 20
+	maxLinkPanels          = 100
+	maxLinkPanelCacheBytes = 16 << 20
+	maxCovers              = 100
+	maxCoverCacheBytes     = 16 << 20
+	// defaultCardTimeout is the total wall-clock budget for one card request,
+	// including waiting for a render slot, parsing, translation and rendering.
+	defaultCardTimeout = 25 * time.Second
+	userAgent          = "XPost-Go/0.1 (+https://xpost.cloady.io)"
 	// articleAPIBudget bounds the title/body translation a translation-only
 	// request performs before projecting. The translator caches by source text,
 	// so subsequent readers are cheap.
 	articleAPIBudget = 25 * time.Second
-	// cardArticleBudget leaves room for rendering inside renderCard's 10s cap.
+	// cardArticleBudget leaves room for rendering inside the total card budget.
 	cardArticleBudget = 6 * time.Second
 )
 
@@ -72,6 +83,7 @@ type Config struct {
 	StartedAt      time.Time
 	Tweets         *service.Service
 	Cards          *card.Renderer
+	CardTimeout    time.Duration
 	PublicBase     string
 	TelegramToken  string
 	Traces         *trace.Store
@@ -120,6 +132,7 @@ func ConfigFromEnv() Config {
 			AllowedHosts:     hosts,
 			FetchConcurrency: 4,
 		}),
+		CardTimeout:   durationEnv("CARD_TIMEOUT_MS", defaultCardTimeout),
 		PublicBase:    env("PUBLIC_ASSET_BASE", env("TELEGRAM_PUBLIC_BASE", "http://127.0.0.1:"+port)),
 		TelegramToken: strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
 		DeployLogChat: strings.TrimSpace(os.Getenv("DEPLOY_LOG_CHAT")),
@@ -130,6 +143,9 @@ func ConfigFromEnv() Config {
 func New(cfg Config) http.Handler {
 	if cfg.StartedAt.IsZero() {
 		cfg.StartedAt = time.Now()
+	}
+	if cfg.CardTimeout <= 0 {
+		cfg.CardTimeout = defaultCardTimeout
 	}
 	if cfg.Tweets == nil {
 		cfg.Tweets = service.New(service.Config{Upstream: upstream.New(upstream.ConfigFromEnv())})
@@ -258,6 +274,104 @@ type coverEntry struct {
 type uploadBucket struct {
 	tokens float64
 	at     time.Time
+}
+
+// All card cache helpers below expect the caller to hold s.cardMu.
+
+func cardEntriesBytes(entries map[string]*cardEntry) int64 {
+	var total int64
+	for _, entry := range entries {
+		if entry != nil {
+			total += int64(len(entry.image))
+		}
+	}
+	return total
+}
+
+func getCardCacheEntry(entries map[string]*cardEntry, key string, now time.Time) *cardEntry {
+	entry, ok := entries[key]
+	if !ok {
+		return nil
+	}
+	if entry == nil || now.Sub(entry.at) >= cardTTL {
+		delete(entries, key)
+		return nil
+	}
+	return entry
+}
+
+// putCardCacheEntry enforces stable oldest-first eviction under both limits.
+// Expired entries are removed first; equal timestamps fall back to key order
+// so eviction remains deterministic.
+func putCardCacheEntry(entries map[string]*cardEntry, key string, entry *cardEntry, maxEntries int, maxBytes int64, now time.Time) {
+	if entry == nil {
+		return
+	}
+	for existingKey, existing := range entries {
+		if existing == nil || now.Sub(existing.at) >= cardTTL {
+			delete(entries, existingKey)
+		}
+	}
+	entries[key] = entry
+	for len(entries) > maxEntries || cardEntriesBytes(entries) > maxBytes {
+		victim := ""
+		var victimAt time.Time
+		for existingKey, existing := range entries {
+			if existing == nil {
+				victim = existingKey
+				break
+			}
+			if victim == "" || existing.at.Before(victimAt) || (existing.at.Equal(victimAt) && existingKey < victim) {
+				victim, victimAt = existingKey, existing.at
+			}
+		}
+		if victim == "" {
+			break
+		}
+		delete(entries, victim)
+	}
+}
+
+func coverEntriesBytes(entries map[string]coverEntry) int64 {
+	var total int64
+	for _, entry := range entries {
+		total += int64(len(entry.image))
+	}
+	return total
+}
+
+func getCoverCacheEntry(entries map[string]coverEntry, key string, now time.Time) (coverEntry, bool) {
+	entry, ok := entries[key]
+	if !ok {
+		return coverEntry{}, false
+	}
+	if now.Sub(entry.at) >= cardTTL {
+		delete(entries, key)
+		return coverEntry{}, false
+	}
+	return entry, true
+}
+
+func putCoverCacheEntry(entries map[string]coverEntry, key string, entry coverEntry, maxEntries int, maxBytes int64, now time.Time) {
+	for existingKey, existing := range entries {
+		if now.Sub(existing.at) >= cardTTL {
+			delete(entries, existingKey)
+		}
+	}
+	entries[key] = entry
+	for len(entries) > maxEntries || coverEntriesBytes(entries) > maxBytes {
+		victim := ""
+		var victimAt time.Time
+		for existingKey, existing := range entries {
+			if victim == "" || existing.at.Before(victimAt) || (existing.at.Equal(victimAt) && existingKey < victim) {
+				victim, victimAt = existingKey, existing.at
+			}
+		}
+		if victim == "" {
+			break
+		}
+		delete(entries, victim)
+	}
 }
 
 func (s *server) setDeployStatus(status string) {
@@ -829,13 +943,7 @@ func (s *server) cardPost(w http.ResponseWriter, r *http.Request) {
 	// rich-message no-duplicate policy.
 	key := cardKey(id, cardView(r), webCard)
 	s.cardMu.Lock()
-	if len(s.cards) >= 100 {
-		for existing := range s.cards {
-			delete(s.cards, existing)
-			break
-		}
-	}
-	s.cards[key] = entry
+	putCardCacheEntry(s.cards, key, entry, maxCachedCards, maxCardCacheBytes, time.Now())
 	delete(s.covers, key)
 	s.cardMu.Unlock()
 	s.clearFailure(key)
@@ -937,33 +1045,42 @@ func truthy(value string) bool {
 	return false
 }
 
-func (s *server) ensureCard(ctx context.Context, id string, view model.View, policy cardPolicy, root string) (*cardEntry, error) {
+func (s *server) ensureCard(parent context.Context, id string, view model.View, policy cardPolicy, root string) (*cardEntry, error) {
 	key := cardKey(id, view, policy)
 	cache := s.cards
+	maxEntries, maxBytes := maxCachedCards, int64(maxCardCacheBytes)
 	if policy == linkPanel {
 		cache = s.linkPanels
+		maxEntries, maxBytes = maxLinkPanels, int64(maxLinkPanelCacheBytes)
 	} else if err := s.cachedFailure(key); err != nil {
 		return nil, err
 	}
+
 	s.cardMu.Lock()
-	if hit, ok := cache[key]; ok && time.Since(hit.at) < cardTTL {
+	if hit := getCardCacheEntry(cache, key, time.Now()); hit != nil {
 		s.cardMu.Unlock()
-		logging.Debug(ctx, "card cache hit", "id", id, "view", viewLabel(view))
+		logging.Debug(parent, "card cache hit", "id", id, "view", viewLabel(view))
 		return hit, nil
 	}
 	if call, ok := s.flights[key]; ok {
 		s.cardMu.Unlock()
+		waitCtx, cancel := context.WithTimeout(parent, s.cardTimeout())
+		defer cancel()
 		select {
 		case <-call.done:
 			return call.entry, call.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-waitCtx.Done():
+			return nil, waitCtx.Err()
 		}
 	}
 	call := &cardCall{done: make(chan struct{})}
 	s.flights[key] = call
 	s.cardMu.Unlock()
 
+	// One deadline covers the slot wait, parse/fallback, article translation,
+	// media fetches and rendering/encoding for this request.
+	ctx, cancel := context.WithTimeout(parent, s.cardTimeout())
+	defer cancel()
 	if err := s.acquireCardSlot(ctx); err != nil {
 		s.cardMu.Lock()
 		call.entry, call.err = nil, err
@@ -997,13 +1114,7 @@ func (s *server) ensureCard(ctx context.Context, id string, view model.View, pol
 		if existing, ok := cache[key]; ok && existing.at.After(entry.at) {
 			entry = existing
 		} else {
-			if _, ok := cache[key]; !ok && policy == linkPanel && len(cache) >= maxLinkPanels {
-				for existingKey := range cache {
-					delete(cache, existingKey)
-					break
-				}
-			}
-			cache[key] = entry
+			putCardCacheEntry(cache, key, entry, maxEntries, maxBytes, time.Now())
 		}
 	}
 	call.entry, call.err = entry, err
@@ -1013,13 +1124,29 @@ func (s *server) ensureCard(ctx context.Context, id string, view model.View, pol
 	return entry, err
 }
 
+func (s *server) cardTimeout() time.Duration {
+	if s.cfg.CardTimeout > 0 {
+		return s.cfg.CardTimeout
+	}
+	return defaultCardTimeout
+}
+
 func (s *server) invalidateCards(id string) {
 	s.cardMu.Lock()
 	defer s.cardMu.Unlock()
-	delete(s.linkPanels, cardKey(id, model.View{}, linkPanel))
+	for key := range s.linkPanels {
+		if key == id+string(linkPanel) || strings.HasPrefix(key, id+"#") {
+			delete(s.linkPanels, key)
+		}
+	}
 	for key := range s.cards {
 		if key == id || strings.HasPrefix(key, id+"#") {
 			delete(s.cards, key)
+		}
+	}
+	for key := range s.covers {
+		if key == id || strings.HasPrefix(key, id+"#") {
+			delete(s.covers, key)
 		}
 	}
 }
@@ -1101,22 +1228,43 @@ func viewLabel(view model.View) string {
 
 func (s *server) renderCard(ctx context.Context, id string, view model.View, policy cardPolicy) (*cardEntry, error) {
 	started := time.Now()
-	cardCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	tweet, err := s.cfg.Tweets.Full(cardCtx, id)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	fullCtx, fullCancel := context.WithTimeout(ctx, 10*time.Second)
+	tweet, err := s.cfg.Tweets.Full(fullCtx, id)
+	fullCancel()
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			logging.Warn(ctx, "card full parse timed out", "id", id, "err", ctxErr,
+				"duration_ms", time.Since(started).Milliseconds())
+			return nil, ctxErr
+		}
 		logging.Warn(ctx, "card full parse failed, falling back", "id", id, "err", err)
 		fallbackCtx, fallbackCancel := context.WithTimeout(ctx, 5*time.Second)
-		defer fallbackCancel()
 		tweet, err = s.cfg.Tweets.Card(fallbackCtx, id)
+		fallbackCancel()
 	}
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
 		logging.Warn(ctx, "card parse failed", "id", id, "view", viewLabel(view), "err", err,
+			"duration_ms", time.Since(started).Milliseconds())
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		logging.Warn(ctx, "card render timed out before translate", "id", id, "err", err,
 			"duration_ms", time.Since(started).Milliseconds())
 		return nil, err
 	}
 	if view.TranslationOnly && tweet.Article != nil {
 		s.cfg.Tweets.TranslateArticleWithin(ctx, tweet.Article, cardArticleBudget)
+		if err := ctx.Err(); err != nil {
+			logging.Warn(ctx, "card render timed out during article translation", "id", id, "err", err,
+				"duration_ms", time.Since(started).Milliseconds())
+			return nil, err
+		}
 	}
 	tweet = s.cfg.Tweets.Present(tweet, view)
 	qrURL := tweet.URL
@@ -1129,7 +1277,15 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 		NoFold:        policy == telegramNoFold,
 	})
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			err = ctxErr
+		}
 		logging.Warn(ctx, "card render failed", "id", id, "view", viewLabel(view), "err", err,
+			"duration_ms", time.Since(started).Milliseconds())
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		logging.Warn(ctx, "card render timed out before encode result", "id", id, "err", err,
 			"duration_ms", time.Since(started).Milliseconds())
 		return nil, err
 	}
@@ -1147,9 +1303,9 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 }
 
 func (s *server) renderLinkPanel(ctx context.Context, id, root string) (*cardEntry, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var owner *model.Tweet
 	if root == "" {
 		root = id
@@ -1162,8 +1318,14 @@ func (s *server) renderLinkPanel(ctx context.Context, id, root string) (*cardEnt
 		var err error
 		owner, err = s.cfg.Tweets.Base(ctx, id)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			return nil, err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if owner == nil || owner.ID != id || owner.Tombstone || owner.LinkCard == nil {
 		return nil, service.ErrNotFound
@@ -1175,11 +1337,14 @@ func (s *server) renderLinkPanel(ctx context.Context, id, root string) (*cardEnt
 	}
 	imageBytes, err := s.cfg.Cards.RenderLinkPanel(ctx, owner.LinkCard)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			err = ctxErr
+		}
 		return nil, err
 	}
-	// A client disconnect is not a thumbnail outage; do not cache its fallback.
-	if errors.Is(ctx.Err(), context.Canceled) {
-		return nil, ctx.Err()
+	// A client disconnect or total timeout must not cache a degraded fallback.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return &cardEntry{
 		image: imageBytes, mediaType: "image/png", width: card.LinkPanelWidth, height: card.LinkPanelHeight, at: time.Now(),
@@ -1187,10 +1352,14 @@ func (s *server) renderLinkPanel(ctx context.Context, id, root string) (*cardEnt
 }
 
 func (s *server) cover(id string, entry *cardEntry) ([]byte, string) {
+	now := time.Now()
 	s.cardMu.Lock()
-	if hit, ok := s.covers[id]; ok && hit.at.Equal(entry.at) {
-		s.cardMu.Unlock()
-		return hit.image, "image/png"
+	if hit, ok := getCoverCacheEntry(s.covers, id, now); ok {
+		if hit.at.Equal(entry.at) {
+			s.cardMu.Unlock()
+			return hit.image, "image/png"
+		}
+		delete(s.covers, id)
 	}
 	s.cardMu.Unlock()
 	cover, err := card.CoverPNG(entry.image)
@@ -1198,13 +1367,7 @@ func (s *server) cover(id string, entry *cardEntry) ([]byte, string) {
 		return entry.image, entry.mediaType
 	}
 	s.cardMu.Lock()
-	if len(s.covers) >= 100 {
-		for key := range s.covers {
-			delete(s.covers, key)
-			break
-		}
-	}
-	s.covers[id] = coverEntry{image: cover, at: entry.at}
+	putCoverCacheEntry(s.covers, id, coverEntry{image: cover, at: entry.at}, maxCovers, maxCoverCacheBytes, time.Now())
 	s.cardMu.Unlock()
 	return cover, "image/png"
 }
@@ -1710,6 +1873,20 @@ func defaultImageHosts() map[string]struct{} {
 func env(key, fallback string) string {
 	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
 		return value
+	}
+	return fallback
+}
+
+func durationEnv(key string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	if milliseconds, err := strconv.Atoi(raw); err == nil && milliseconds > 0 {
+		return time.Duration(milliseconds) * time.Millisecond
+	}
+	if duration, err := time.ParseDuration(raw); err == nil && duration > 0 {
+		return duration
 	}
 	return fallback
 }
