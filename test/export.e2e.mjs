@@ -83,18 +83,18 @@ async function measureExportLabelGaps(page) {
     ctx.drawImage(bitmap, 0, 0);
     const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
     const W = canvas.width, H = canvas.height;
-    const blue = [], white = [], gray = [];
+    const blue = [], white = [], yellow = [];
     for (let y = 0; y < H; y += 1) {
-      let b = 0, w = 0, g = 0;
+      let b = 0, w = 0, yl = 0;
       for (let px = 60; px < W - 60; px += 1) {
         const i = (y * W + px) * 4, r = data[i], gg = data[i + 1], bb = data[i + 2];
         if (r < 100 && gg > 100 && gg < 200 && bb > 180) b += 1;
         if (r > 200 && gg > 200 && bb > 200) w += 1;
-        if (r > 105 && r < 175 && Math.abs(r - gg) < 20 && Math.abs(gg - bb) < 25) g += 1;
+        if (r > 120 && gg > 80 && gg < 220 && bb < 110 && r - bb > 80) yl += 1;
       }
       if (b > 2) blue.push(y);
       if (w > 2) white.push(y);
-      if (g > 2) gray.push(y);
+      if (yl > 2) yellow.push(y);
     }
     const bands = (rows) => {
       const out = [];
@@ -105,11 +105,14 @@ async function measureExportLabelGaps(page) {
       }
       return out;
     };
-    const blueBands = bands(blue), whiteBands = bands(white), grayBands = bands(gray);
+    const blueBands = bands(blue), whiteBands = bands(white), yellowBands = bands(yellow);
     const transLabel = blueBands[0];
-    const transBody = whiteBands.find((band) => band[0] > transLabel[1] + 2);
-    const origLabel = grayBands.find((band) => band[0] > transBody[1] + 2 && !whiteBands.some((w) => w[0] <= band[0] && w[1] >= band[1]));
-    const origBody = whiteBands.find((band) => band[0] > origLabel[1] + 2);
+    const transBody = transLabel && whiteBands.find((band) => band[0] > transLabel[1] + 2);
+    const origLabel = transBody && yellowBands.find((band) => band[0] > transBody[1] + 2 && !whiteBands.some((w) => w[0] <= band[0] && w[1] >= band[1]));
+    const origBody = origLabel && whiteBands.find((band) => band[0] > origLabel[1] + 2);
+    if (!transLabel || !transBody || !origLabel || !origBody) {
+      return { width: W, height: H, transGap: -1, origGap: -1, yellowBands };
+    }
     return {
       width: W, height: H,
       transGap: transBody[0] - transLabel[1] - 1,
@@ -154,6 +157,17 @@ try {
   await page.waitForSelector('.fab');
   await page.waitForFunction(() => window.tweet?.translation && window.tweet?.parent?.parent?.id === '98');
   await assertDomLabelGaps(page);
+  const labelColors = await page.evaluate(() => {
+    const original = document.querySelector('.original-label');
+    const translation = document.querySelector('.translation-label:not(.is-partial)');
+    return {
+      original: original ? getComputedStyle(original).color : null,
+      translation: translation ? getComputedStyle(translation).color : null,
+    };
+  });
+  if (labelColors.original !== 'rgb(227, 179, 65)' || labelColors.translation !== 'rgb(29, 155, 240)') {
+    throw new Error(`译文/原文标签颜色异常：${JSON.stringify(labelColors)}`);
+  }
   const pngGaps = await measureExportLabelGaps(page);
   console.log(`标题→正文间距 OK：DOM ${LABEL_GAP}px，PNG 译文 ${pngGaps.transGap}px / 原文 ${pngGaps.origGap}px`);
 
@@ -284,24 +298,35 @@ try {
 
   let rowCase = 0;
   const readPhotoPng = (target, fixture) => target.evaluate(async (fixture) => {
-    const bitmap = await createImageBitmap(await window.renderImage(fixture ?? window.tweet));
-    const canvas = document.createElement('canvas');
-    canvas.width = bitmap.width; canvas.height = bitmap.height;
-    const context = canvas.getContext('2d');
-    context.drawImage(bitmap, 0, 0);
-    const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
-    const colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [0, 255, 255], [255, 0, 255]];
-    const bounds = colors.map(() => ({ minX: bitmap.width, minY: bitmap.height, maxX: -1, maxY: -1 }));
-    for (let y = 0, i = 0; y < bitmap.height; y++) for (let x = 0; x < bitmap.width; x++, i += 4) {
-      const r = data[i], g = data[i + 1], b = data[i + 2];
-      if ((r | g | b) !== 255) continue;
-      const index = colors.findIndex((rgb) => r === rgb[0] && g === rgb[1] && b === rgb[2]);
-      if (index < 0) continue;
-      const box = bounds[index];
-      box.minX = Math.min(box.minX, x); box.minY = Math.min(box.minY, y);
-      box.maxX = Math.max(box.maxX, x); box.maxY = Math.max(box.maxY, y);
+    const texts = [];
+    const proto = CanvasRenderingContext2D.prototype;
+    const originalFillText = proto.fillText;
+    proto.fillText = function (value, ...args) {
+      texts.push(String(value));
+      return originalFillText.call(this, value, ...args);
+    };
+    try {
+      const bitmap = await createImageBitmap(await window.renderImage(fixture ?? window.tweet));
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width; canvas.height = bitmap.height;
+      const context = canvas.getContext('2d');
+      context.drawImage(bitmap, 0, 0);
+      const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+      const colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [0, 255, 255], [255, 0, 255]];
+      const bounds = colors.map(() => ({ minX: bitmap.width, minY: bitmap.height, maxX: -1, maxY: -1 }));
+      for (let y = 0, i = 0; y < bitmap.height; y++) for (let x = 0; x < bitmap.width; x++, i += 4) {
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        if ((r | g | b) !== 255) continue;
+        const index = colors.findIndex((rgb) => r === rgb[0] && g === rgb[1] && b === rgb[2]);
+        if (index < 0) continue;
+        const box = bounds[index];
+        box.minX = Math.min(box.minX, x); box.minY = Math.min(box.minY, y);
+        box.maxX = Math.max(box.maxX, x); box.maxY = Math.max(box.maxY, y);
+      }
+      return { width: bitmap.width, height: bitmap.height, bounds: bounds.map((box) => box.maxX < 0 ? null : box), texts };
+    } finally {
+      proto.fillText = originalFillText;
     }
-    return { width: bitmap.width, height: bitmap.height, bounds: bounds.map((box) => box.maxX < 0 ? null : box) };
   }, fixture);
 
   const photoFixture = (count, { tall = false, ...fields } = {}) => {
@@ -313,6 +338,20 @@ try {
       media: Array.from({ length: count }, (_, index) => ({
         type: 'photo', url: `https://pbs.twimg.com/media/export-row-${caseId}-${index}.jpg?token=original${tall ? '&shape=tall' : ''}`,
         thumb: `https://pbs.twimg.com/media/export-row-${caseId}-${index}.jpg?name=thumb`, width: 1, height: 1,
+      })),
+      ...fields,
+    };
+  };
+  const mediaFixture = (types, fields = {}) => {
+    const caseId = ++rowCase;
+    return {
+      id: '200', url: 'https://x.com/cam/status/200', author: { name: 'Cam', screenName: 'cam' },
+      text: '', standalone: true, replies: 22,
+      media: types.map((type, index) => ({
+        type,
+        url: `https://pbs.twimg.com/media/export-row-${caseId}-${index}.jpg?token=original`,
+        thumb: `https://pbs.twimg.com/media/export-row-${caseId}-${index}.jpg?name=thumb`,
+        width: 1, height: 1,
       })),
       ...fields,
     };
@@ -360,11 +399,20 @@ try {
   if (empty.bounds.some(Boolean)) throw new Error('无媒体导出出现了照片');
   for (const count of [1, 2, 3]) assertRow(await checkPhotoExport(page, mediaRequests, photoFixture(count), count), count);
   const overflow = await checkPhotoExport(page, mediaRequests, photoFixture(4), 0);
-  if (overflow.bounds.some(Boolean) || overflow.height - empty.height !== 31 * 3) throw new Error('超量纯图未用一行原帖提示替代照片');
-  const caption = await checkPhotoExport(page, mediaRequests, photoFixture(4, { text: 'First caption line.\n\nSecond caption line.' }), 3);
-  assertRow(caption, 3);
+  if (overflow.bounds.some(Boolean) || overflow.height - empty.height !== 31 * 3
+      || !overflow.texts.includes('4 张图片未显示，请查看原帖')) {
+    throw new Error(`超量纯图未用省略提示替代照片：${JSON.stringify(overflow)}`);
+  }
+  const captionText = 'First caption line.\n\nSecond caption line.';
+  const caption = await checkPhotoExport(page, mediaRequests, photoFixture(4, { text: captionText }), 0);
+  const captionBase = await checkPhotoExport(page, mediaRequests, photoFixture(0, { text: captionText }), 0);
+  if (caption.bounds.some(Boolean) || caption.height - captionBase.height !== 31 * 3
+      || !caption.texts.includes('4 张图片未显示，请查看原帖')
+      || !caption.texts.some((text) => text.includes('First caption line'))) {
+    throw new Error(`独立图文超量未省略媒体或丢失正文/提示：${JSON.stringify({ caption, captionBase })}`);
+  }
   const noCaption = await checkPhotoExport(page, mediaRequests, photoFixture(3), 3);
-  if (caption.bounds[0].minY <= noCaption.bounds[0].minY + 75) throw new Error('独立图文导出未保留正文布局');
+  assertRow(noCaption, 3);
 
   const unavailable = photoFixture(3);
   delete unavailable.media[0].url;
@@ -384,14 +432,61 @@ try {
   for (const fields of [
     { standalone: undefined },
     { standalone: false, parent: { id: '99', text: 'Parent post.' } },
+    { standalone: false, article: { title: 'An article' } },
+    { standalone: false, poll: { options: [{ label: 'Answer', votes: 1 }] } },
+    { standalone: false, linkCard: { url: 'https://example.com/', title: 'A link' } },
+    { standalone: false, communityNote: { text: 'A public note' } },
+  ]) {
+    assertVertical(await checkPhotoExport(page, mediaRequests, photoFixture(4, fields), 4, { originals: false }), 4);
+  }
+  for (const fields of [
+    { possiblySensitive: true },
     { article: { title: 'An article' } },
     { poll: { options: [{ label: 'Answer', votes: 1 }] } },
     { linkCard: { url: 'https://example.com/', title: 'A link' } },
     { communityNote: { text: 'A public note' } },
   ]) {
-    assertVertical(await checkPhotoExport(page, mediaRequests, photoFixture(4, fields), 4, { originals: false }), 4);
+    const omitted = await checkPhotoExport(page, mediaRequests, photoFixture(4, fields), 0);
+    if (omitted.bounds.some(Boolean) || !omitted.texts.includes('4 张图片未显示，请查看原帖')) {
+      throw new Error(`独立帖带附加块/敏感标记时未省略超量媒体：${JSON.stringify({ fields, omitted })}`);
+    }
   }
-  console.log('独立原图 PNG OK（0–4 张、正文、超长图未裁切、逐像素无接缝、旧版/线程/富内容布局）');
+
+  const mixedOverflow = await checkPhotoExport(
+    page, mediaRequests, mediaFixture(['photo', 'photo', 'photo', 'video']), 0,
+  );
+  if (mixedOverflow.bounds.some(Boolean) || mixedOverflow.height - empty.height !== 31 * 3
+      || !mixedOverflow.texts.includes('3 张图片、1 个视频未显示，请查看原帖')) {
+    throw new Error(`独立混合超量媒体未省略：${JSON.stringify(mixedOverflow)}`);
+  }
+  const gifOverflow = await checkPhotoExport(
+    page, mediaRequests, mediaFixture(['photo', 'photo', 'gif', 'gif']), 0,
+  );
+  if (gifOverflow.bounds.some(Boolean) || gifOverflow.height - empty.height !== 31 * 3
+      || !gifOverflow.texts.includes('2 张图片、2 个 GIF 未显示，请查看原帖')) {
+    throw new Error(`独立混合 GIF 超量媒体未省略：${JSON.stringify(gifOverflow)}`);
+  }
+  const twoGif = await checkPhotoExport(page, mediaRequests, mediaFixture(['gif', 'gif']), 0);
+  if (twoGif.bounds.some(Boolean) || twoGif.height - empty.height !== 31 * 3
+      || !twoGif.texts.includes('2 个 GIF 未显示，请查看原帖')) {
+    throw new Error(`独立双 GIF 未省略：${JSON.stringify(twoGif)}`);
+  }
+  const partialGifBefore = mediaRequests.length;
+  const partialGif = await readPhotoPng(page, mediaFixture(['photo', 'gif', 'gif']));
+  const partialGifRequests = mediaRequests.slice(partialGifBefore).filter((url) => url.includes('/media/export-row-'));
+  if (!partialGif.bounds[0] || partialGif.bounds.slice(1).some(Boolean)
+      || !partialGif.texts.includes('另有 2 个 GIF 未显示，请查看原帖')
+      || partialGifRequests.length !== 1 || !partialGifRequests[0].includes('-0.jpg')) {
+    throw new Error(`独立照片 + 双 GIF 省略异常：${JSON.stringify({ partialGif, partialGifRequests })}`);
+  }
+  const oneGifBefore = mediaRequests.length;
+  const oneGif = await readPhotoPng(page, mediaFixture(['gif']));
+  const oneGifRequests = mediaRequests.slice(oneGifBefore).filter((url) => url.includes('/media/export-row-'));
+  if (!oneGif.bounds[0] || oneGif.bounds.slice(1).some(Boolean)
+      || oneGifRequests.length !== 1 || oneGif.texts.some((text) => text.includes('未显示'))) {
+    throw new Error(`独立单 GIF 未静态展示：${JSON.stringify({ oneGif, oneGifRequests })}`);
+  }
+  console.log('独立原图 PNG OK（0–4 张、正文、超长图未裁切、逐像素无接缝、旧版/线程/富内容布局、媒体省略与 GIF 规则）');
 
   const paged = await page.evaluate(async () => {
     const longTweet = {
@@ -553,7 +648,7 @@ try {
       const domPhotos = await gallery.locator('img').evaluateAll((images) => images.map((img) => new URL(img.src).searchParams.get('u')));
       const expected = fixture.media.map(({ url }) => `${url}&name=large`);
       if (JSON.stringify(domPhotos) !== JSON.stringify(expected)) throw new Error(`DOM 照片被裁减或重排：${JSON.stringify(domPhotos)}`);
-      if (await nestedPage.locator('.thread, .quote-card').count() || await nestedPage.getByText(/折叠回复|查看原帖中的完整图片/).count()) {
+      if (await nestedPage.locator('.thread, .quote-card').count() || await nestedPage.getByText(/折叠回复|查看原帖中的完整图片|未显示，请查看原帖/).count()) {
         throw new Error('网页出现了不存在的回复/引用或导出提示');
       }
       const png = await readPhotoPng(nestedPage);

@@ -1051,6 +1051,65 @@ func TestFinalTimeoutMultiGIFFallsBackToCardlessSlideshow(t *testing.T) {
 	}
 }
 
+// Standalone posts over the media cap hide every media item from the card even
+// when photos<=1 and gifs<=1 (for example four videos). A timeout must still
+// skip the no-fold single card and keep the folded videos in cardless rich.
+func TestFinalTimeoutStandaloneVideosFallBackToCardlessRich(t *testing.T) {
+	var mu sync.Mutex
+	failFirst := true
+	rt := &roundTripFake{}
+	rt.handle = func(req *http.Request, method string, payload map[string]any) (*http.Response, error) {
+		if method == "editMessageText" && !payloadIsProgress(payload) {
+			mu.Lock()
+			first := failFirst
+			if first {
+				failFirst = false
+			}
+			mu.Unlock()
+			if first {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+		}
+		return nil, nil
+	}
+	handler := newTestHandlerWithClient(t, multiVideoStatus, &http.Client{Transport: rt, Timeout: 5 * time.Second})
+	handler.cfg.SendAttemptTimeout = 20 * time.Millisecond
+	handler.cfg.FailureReserve = 100 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := handler.Handle(ctx, map[string]any{
+		"chosen_inline_result": map[string]any{
+			"result_id": "xpost-s123456", "inline_message_id": "im-video-timeout",
+			"query": "https://x.com/alice/status/123456",
+		},
+	}); err != nil {
+		t.Fatalf("delivery: %v", err)
+	}
+	if cards := rt.find("editMessageMedia"); len(cards) != 0 {
+		t.Fatalf("standalone video timeout used no-fold card recovery: %#v", cards)
+	}
+	calls := finalTextEdits(rt)
+	if len(calls) < 2 || !strings.Contains(richHTML(calls[0].payload), "/api/card/123456?telegram=album") {
+		t.Fatalf("want first attempt with Telegram album card followed by fallback, got %#v", calls)
+	}
+	last := rt.last("editMessageText")
+	assertEmptyKeyboard(t, last)
+	cardless := richHTML(last)
+	if strings.Contains(cardless, "/api/card/") || strings.Count(cardless, "<video src=") != 4 {
+		t.Fatalf("standalone video timeout did not keep folded videos: %s", cardless)
+	}
+	remaining := cardless
+	for index := range 4 {
+		want := fmt.Sprintf("v%d.mp4", index)
+		_, after, ok := strings.Cut(remaining, want)
+		if !ok {
+			t.Fatalf("video %d missing or out of order in fallback: %s", index, cardless)
+		}
+		remaining = after
+	}
+}
+
 // Single/no-photo messages keep the original timeout recovery path: their
 // card can be the whole message without hiding a folded multi-photo album.
 func TestFinalTimeoutRecoversWithCardInline(t *testing.T) {
@@ -1882,6 +1941,18 @@ const multiGIFStatus = `{"status":{
 		{"type":"gif","url":"https://video.twimg.com/tweet_video/g1.mp4","thumbnail_url":"https://pbs.twimg.com/g1.jpg","width":1280,"height":720,"duration":4},
 		{"type":"gif","url":"https://video.twimg.com/tweet_video/g2.mp4","thumbnail_url":"https://pbs.twimg.com/g2.jpg","width":1280,"height":720,"duration":4},
 		{"type":"gif","url":"https://video.twimg.com/tweet_video/g3.mp4","thumbnail_url":"https://pbs.twimg.com/g3.jpg","width":1280,"height":720,"duration":4}
+	]}
+}}`
+
+const multiVideoStatus = `{"status":{
+	"id":"123456","url":"https://x.com/alice/status/123456","text":"four videos","lang":"en",
+	"created_at":"Tue, 26 Nov 2026 18:01:29 GMT","likes":9,"replies":1,"retweets":2,"views":300,
+	"author":{"name":"Alice","screen_name":"alice","avatar_url":""},
+	"media":{"all":[
+		{"type":"video","url":"https://video.twimg.com/video/v0.mp4","thumbnail_url":"https://pbs.twimg.com/v0.jpg","width":1280,"height":720,"duration":5},
+		{"type":"video","url":"https://video.twimg.com/video/v1.mp4","thumbnail_url":"https://pbs.twimg.com/v1.jpg","width":1280,"height":720,"duration":5},
+		{"type":"video","url":"https://video.twimg.com/video/v2.mp4","thumbnail_url":"https://pbs.twimg.com/v2.jpg","width":1280,"height":720,"duration":5},
+		{"type":"video","url":"https://video.twimg.com/video/v3.mp4","thumbnail_url":"https://pbs.twimg.com/v3.jpg","width":1280,"height":720,"duration":5}
 	]}
 }}`
 

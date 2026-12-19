@@ -40,21 +40,22 @@ const (
 	// Sizes are fixed: the main avatar is the QR's inscribed circle so both share
 	// one square. Only the centre axis is shared by the two avatar sizes, which
 	// keeps the connector exactly vertical without resizing either avatar.
-	railX          = padding + avatarMain/2
-	avatarMain     = qrSize
-	avatarSub      = 72
-	qrSize         = 128
-	mainAvX        = padding
-	subAvX         = railX - avatarSub/2
-	mainTextX      = mainAvX + avatarMain + 20
-	maxMedia       = 4
-	maxRowPhotos   = 3
-	maxImageHeight = 1600
-	maxMediaRatio  = 1.8
-	maxMediaHeight = 2600.0
-	subTextX       = mainTextX
-	subTextW       = width - padding - subTextX
-	maxCardHeight  = 6000
+	railX              = padding + avatarMain/2
+	avatarMain         = qrSize
+	avatarSub          = 72
+	qrSize             = 128
+	mainAvX            = padding
+	subAvX             = railX - avatarSub/2
+	mainTextX          = mainAvX + avatarMain + 20
+	maxMedia           = 4
+	maxRowPhotos       = 3
+	maxStandaloneMedia = 3
+	maxImageHeight     = 1600
+	maxMediaRatio      = 1.8
+	maxMediaHeight     = 2600.0
+	subTextX           = mainTextX
+	subTextW           = width - padding - subTextX
+	maxCardHeight      = 6000
 	// Telegram fetches rich-message images by URL and silently drops photos
 	// over its limits. Keep every card PNG below a conservative byte ceiling;
 	// zero-text standalone photo cards also get a tighter height cap. Cards
@@ -367,7 +368,7 @@ func (r *Renderer) RenderWithOptions(ctx context.Context, tweet *model.Tweet, qr
 			y += media.height
 		}
 		if node.omitted > 0 {
-			y += 8
+			y += panelGap
 			r.drawTextWeight(dc, node.mediaHint(), bodyX, y, 26, muteColor, 500)
 			y += 34
 		}
@@ -611,7 +612,7 @@ func (n *cardNode) textBlocks() []cardTextBlock {
 	}
 	return []cardTextBlock{
 		{label: label, labelColor: labelColor, lines: n.translation},
-		{label: "原文", labelColor: muteColor, lines: n.lines},
+		{label: "原文", labelColor: goldColor, lines: n.lines},
 	}
 }
 
@@ -691,9 +692,18 @@ func (n *cardNode) mediaHint() string {
 	return "另有 " + summary + "，请在折叠正文中查看"
 }
 
-// photoRowLimit selects original media before any download. Pure albums over
-// the cap deliberately show no partial row, while a captioned post previews
-// only the first originals. Replies and quotes retain their legacy policy.
+// standaloneMediaOverflow reports the standalone rule: a post with more than
+// three media items in total (photos, videos and GIFs in any mix, with or
+// without text, poll, article, link card, community note or sensitive flag)
+// keeps every item in the folded reply and draws none on the card. Replies and
+// quotes keep the legacy per-media rules.
+func standaloneMediaOverflow(node *cardNode) bool {
+	return node.standalone && len(node.tweet.Media) > maxStandaloneMedia
+}
+
+// photoRowLimit selects the clean standalone pure-photo row before any
+// download. Posts over the media cap are rejected by standaloneMediaOverflow
+// first; replies and quotes retain their legacy policy.
 func (n *cardNode) photoRowLimit() (int, bool) {
 	t := n.tweet
 	if !n.standalone || t.Tombstone || t.PossiblySensitive || len(t.Media) == 0 ||
@@ -704,9 +714,6 @@ func (n *cardNode) photoRowLimit() (int, bool) {
 		if !strings.EqualFold(item.Type, "photo") {
 			return 0, false
 		}
-	}
-	if len(t.Media) > maxRowPhotos && strings.TrimSpace(t.Text) == "" {
-		return 0, true
 	}
 	return min(len(t.Media), maxRowPhotos), true
 }
@@ -775,19 +782,24 @@ func (r *Renderer) prepareNodes(ctx context.Context, nodes []*cardNode) {
 			targets := make([]string, slots)
 			targets[0] = avatarImageURL(node.tweet.Author.Avatar)
 			// Row selection precedes decoding so hidden originals and thumbnail
-			// alternatives are never downloaded.
-			limit, row := node.photoRowLimit()
-			if row {
-				for m, item := range node.tweet.Media[:limit] {
-					targets[m+1] = item.URL
-				}
-			} else if len(node.tweet.Media) <= maxMedia {
-				omitPhotos, omitGIFs := omittedMediaClasses(node.tweet, node.telegramAlbum)
-				for m, item := range node.tweet.Media {
-					if (omitPhotos && isPostPhoto(item)) || (omitGIFs && isPostGIF(item)) {
-						continue
+			// alternatives are never downloaded. A standalone post over the
+			// media cap draws nothing, so none of its media is fetched either;
+			// the avatar, link card and article cover below still load.
+			limit, row := 0, false
+			if !standaloneMediaOverflow(node) {
+				limit, row = node.photoRowLimit()
+				if row {
+					for m, item := range node.tweet.Media[:limit] {
+						targets[m+1] = item.URL
 					}
-					targets[m+1] = mediaURL(item)
+				} else if len(node.tweet.Media) <= maxMedia {
+					omitPhotos, omitGIFs := omittedMediaClasses(node.tweet, node.telegramAlbum)
+					for m, item := range node.tweet.Media {
+						if (omitPhotos && isPostPhoto(item)) || (omitGIFs && isPostGIF(item)) {
+							continue
+						}
+						targets[m+1] = mediaURL(item)
+					}
 				}
 			}
 			next := 1 + len(node.tweet.Media)
@@ -1232,8 +1244,14 @@ func (r *Renderer) prepareNode(ctx context.Context, node *cardNode, images []ima
 	var omittedMedia mediaCounts
 	omitPhotos, omitGIFs := omittedMediaClasses(node.tweet, node.telegramAlbum)
 	// Non-row nodes keep the old count/height/ratio rules. Past the count
-	// limit, they show no partial grid.
-	if limit, row := node.photoRowLimit(); row {
+	// limit, they show no partial grid. Standalone posts over the media cap
+	// skip every media item (and every type) before any other rule.
+	if standaloneMediaOverflow(node) {
+		for _, item := range node.tweet.Media {
+			omittedMedia.add(item)
+			omitted++
+		}
+	} else if limit, row := node.photoRowLimit(); row {
 		node.photoRow = true
 		var rowHeight int
 		if limit > 0 && len(images) > 1 {
@@ -1316,7 +1334,7 @@ func (r *Renderer) prepareNode(ctx context.Context, node *cardNode, images []ima
 	node.omitted = omitted
 	node.omittedMedia = omittedMedia
 	if omitted > 0 {
-		y += 8 + 34
+		y += panelGap + 34
 	}
 	if node.linkDomain != "" {
 		y += panelGap + node.linkHeight
