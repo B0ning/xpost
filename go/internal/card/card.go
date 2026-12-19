@@ -249,7 +249,13 @@ func (r *Renderer) Render(ctx context.Context, tweet *model.Tweet, qrURL string)
 // RenderWithOptions renders a card with an explicit media policy. The default
 // Render path is identical to RenderWithOptions(..., RenderOptions{}).
 func (r *Renderer) RenderWithOptions(ctx context.Context, tweet *model.Tweet, qrURL string, options RenderOptions) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := r.Ready(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	nodes := flatten(tweet)
@@ -263,7 +269,12 @@ func (r *Renderer) RenderWithOptions(ctx context.Context, tweet *model.Tweet, qr
 	nodes[len(nodes)-1].standalone = options.Standalone
 	// Fetch selected images concurrently: serial downloads with a 5s dial timeout
 	// made cold long cards take 30s+.
-	r.prepareNodes(ctx, nodes)
+	if err := r.prepareNodes(ctx, nodes); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	total := float64(padding)
 	for i, node := range nodes {
@@ -279,6 +290,9 @@ func (r *Renderer) RenderWithOptions(ctx context.Context, tweet *model.Tweet, qr
 		height = maxCardHeight
 		clipped = true
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dc := gg.NewContext(width, height)
 	dc.SetColor(bgColor)
 	dc.DrawRectangle(0, 0, width, float64(height))
@@ -287,6 +301,9 @@ func (r *Renderer) RenderWithOptions(ctx context.Context, tweet *model.Tweet, qr
 	var previousBottom float64
 	hasPrevious := false
 	for _, node := range nodes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		bodyX := float64(padding)
 		bodyW := float64(width - padding*2)
 		if !node.main {
@@ -395,7 +412,10 @@ func (r *Renderer) RenderWithOptions(ctx context.Context, tweet *model.Tweet, qr
 	if standaloneZeroTextPhoto(nodes) {
 		heightLimit = maxPhotoCardHeight
 	}
-	return encodeCardPNG(dc.Image(), heightLimit)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return encodeCardPNG(ctx, dc.Image(), heightLimit)
 }
 
 func standaloneZeroTextPhoto(nodes []*cardNode) bool {
@@ -410,7 +430,10 @@ func standaloneZeroTextPhoto(nodes []*cardNode) bool {
 // encodeCardPNG enforces the card PNG byte and height budgets. If the first
 // encode is over, the whole canvas is scaled proportionally so media rows keep
 // their original layout, aspect ratio, and lack of padding or cropping.
-func encodeCardPNG(img image.Image, maxHeight int) ([]byte, error) {
+func encodeCardPNG(ctx context.Context, img image.Image, maxHeight int) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	encode := func(src image.Image) ([]byte, error) {
 		var buffer bytes.Buffer
 		if err := png.Encode(&buffer, src); err != nil {
@@ -420,6 +443,9 @@ func encodeCardPNG(img image.Image, maxHeight int) ([]byte, error) {
 	}
 	data, err := encode(img)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	bounds := img.Bounds()
@@ -442,6 +468,9 @@ func encodeCardPNG(img image.Image, maxHeight int) ([]byte, error) {
 	}
 	lastW, lastH := 0, 0
 	for range 20 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		nw := max(1, int(math.Floor(float64(width)*scale)))
 		nh := max(1, int(math.Floor(float64(height)*scale)))
 		if nh > maxHeight {
@@ -458,6 +487,9 @@ func encodeCardPNG(img image.Image, maxHeight int) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if len(data) <= maxCardPNGBytes && nh <= maxHeight {
 			return data, nil
 		}
@@ -469,6 +501,9 @@ func encodeCardPNG(img image.Image, maxHeight int) ([]byte, error) {
 			}
 		}
 		scale *= factor
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return data, nil
 }
@@ -753,7 +788,10 @@ func planPhotoRow(images []image.Image, width int) (media []cardMedia, height in
 
 // prepareNodes fetches all avatars and media in parallel, then lays out each
 // node sequentially.
-func (r *Renderer) prepareNodes(ctx context.Context, nodes []*cardNode) {
+func (r *Renderer) prepareNodes(ctx context.Context, nodes []*cardNode) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	type fetch struct {
 		node  *cardNode
 		media []image.Image
@@ -778,6 +816,9 @@ func (r *Renderer) prepareNodes(ctx context.Context, nodes []*cardNode) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
+			if ctx.Err() != nil {
+				return
+			}
 			var inner sync.WaitGroup
 			targets := make([]string, slots)
 			targets[0] = avatarImageURL(node.tweet.Author.Avatar)
@@ -825,9 +866,16 @@ func (r *Renderer) prepareNodes(ctx context.Context, nodes []*cardNode) {
 		}(i)
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for i := range results {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		r.prepareNode(ctx, results[i].node, results[i].media)
 	}
+	return ctx.Err()
 }
 
 // stripMatchingURL deletes every body copy of a destination the card panel
@@ -995,6 +1043,9 @@ const (
 // RenderLinkPanel renders only the summary panel, not the owning post. If
 // the thumbnail is unavailable, the text uses the entire inner width.
 func (r *Renderer) RenderLinkPanel(ctx context.Context, link *model.LinkCard) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	domain := truncateRunes(linkCardDomain(link), linkDomainRunes)
 	if domain == "" {
 		return nil, fmt.Errorf("missing link panel domain")
@@ -1002,15 +1053,27 @@ func (r *Renderer) RenderLinkPanel(ctx context.Context, link *model.LinkCard) ([
 	if err := r.Ready(); err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	thumbnail := r.fetchImage(ctx, strings.TrimSpace(link.Image), false)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	node := &cardNode{main: true, linkDomain: domain}
 	r.prepareSummaryLinkCard(node, link, LinkPanelWidth, thumbnail)
 	dc := gg.NewContext(LinkPanelWidth, LinkPanelHeight)
 	dc.SetColor(panelColor)
 	dc.Clear()
 	r.drawSummaryLinkCard(dc, node, 0, 0, LinkPanelWidth)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var buffer bytes.Buffer
 	if err := dc.EncodePNG(&buffer); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return buffer.Bytes(), nil
@@ -1171,6 +1234,9 @@ func articleHost(link string) string {
 }
 
 func (r *Renderer) prepareNode(ctx context.Context, node *cardNode, images []image.Image) {
+	if ctx.Err() != nil {
+		return
+	}
 	if node.tweet.Tombstone {
 		// Keep the node as a placeholder; the body carries the unavailable
 		// notice instead of an empty quote block. A main-post tombstone keeps
@@ -2227,7 +2293,7 @@ func articleCoverURL(tweet *model.Tweet) string {
 }
 
 func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize bool) image.Image {
-	if target == "" {
+	if target == "" || ctx.Err() != nil {
 		return nil
 	}
 	parsed, err := url.Parse(target)
@@ -2247,6 +2313,9 @@ func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize b
 			return nil
 		}
 	}
+	if ctx.Err() != nil {
+		return nil
+	}
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || !r.allowedHost(parsed.Hostname()) {
 		logging.Debug(ctx, "media fetch skipped", "host", host, "reason", "host not allowed")
 		return nil
@@ -2261,7 +2330,9 @@ func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize b
 	req.Header.Set("referer", "https://x.com/")
 	resp, err := r.cfg.Client.Do(req)
 	if err != nil {
-		r.rememberFailure(target)
+		if ctx.Err() == nil {
+			r.rememberFailure(target)
+		}
 		logging.Debug(ctx, "media fetch failed", "host", host, "reason", "transport", "err", transportErr(err))
 		return nil
 	}
@@ -2278,14 +2349,22 @@ func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize b
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxImage+1))
 	if err != nil || len(body) > maxImage {
-		r.rememberFailure(target)
+		if ctx.Err() == nil {
+			r.rememberFailure(target)
+		}
 		logging.Debug(ctx, "media fetch failed", "host", host, "reason", "read", "err", err)
+		return nil
+	}
+	if ctx.Err() != nil {
 		return nil
 	}
 	r.clearFailure(target)
 	img, _, err := image.Decode(bytes.NewReader(body))
 	if err != nil {
 		logging.Debug(ctx, "media fetch failed", "host", host, "reason", "decode", "err", err)
+		return nil
+	}
+	if ctx.Err() != nil {
 		return nil
 	}
 	bounds := img.Bounds()
