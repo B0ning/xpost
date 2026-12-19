@@ -255,6 +255,112 @@ func TestTranslateArticleCompletedWithoutTranslatedTitleStopsRetrying(t *testing
 	}
 }
 
+func TestTranslateArticleWithinBudgetAppliesFallbackAndStopsBackground(t *testing.T) {
+	var calls atomic.Int32
+	started := make(chan struct{}, 8)
+	var releaseOnce sync.Once
+	release := make(chan struct{})
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	svc := newHTTPTranslatorService(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		started <- struct{}{}
+		<-release
+		writeTranslationResponse(w, "这是预算测试的中文译文")
+	})
+	t.Cleanup(unblock)
+
+	article := &model.Article{
+		ID: "budget-fallback",
+		Body: []model.ArticleBlock{
+			{Type: "p", Text: "Budget block one."},
+			{Type: "p", Text: "Budget block two."},
+			{Type: "p", Text: "Budget block three."},
+			{Type: "p", Text: "Budget block four."},
+		},
+	}
+	const budget = 80 * time.Millisecond
+	startedAt := time.Now()
+	svc.TranslateArticleWithin(context.Background(), article, budget)
+	if elapsed := time.Since(startedAt); elapsed > 2*time.Second {
+		t.Fatalf("budgeted article translation took %v, want near %v", elapsed, budget)
+	}
+	if len(article.Translation) != len(article.Body) {
+		t.Fatalf("budget fallback translation length = %d, want %d", len(article.Translation), len(article.Body))
+	}
+	for index, block := range article.Translation {
+		if block.Text != article.Body[index].Text {
+			t.Fatalf("budget fallback block %d = %q, want source %q", index, block.Text, article.Body[index].Text)
+		}
+	}
+	for range 3 {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("initial article translation request did not start")
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		svc.translateMu.Lock()
+		left := len(svc.translateCalls)
+		svc.translateMu.Unlock()
+		if left == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("article translation flight stayed open after budget: %d", left)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	unblock()
+	time.Sleep(150 * time.Millisecond)
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("translation requests after budget = %d, want only the 3 in-flight slots (no new block)", got)
+	}
+}
+
+func TestTranslateArticleWithinBudgetWaitingOnSharedFlightAppliesFallback(t *testing.T) {
+	started := make(chan struct{}, 1)
+	var releaseOnce sync.Once
+	release := make(chan struct{})
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	svc := newHTTPTranslatorService(t, func(w http.ResponseWriter, _ *http.Request) {
+		started <- struct{}{}
+		<-release
+		writeTranslationResponse(w, "这是共享翻译的中文译文")
+	})
+	t.Cleanup(unblock)
+
+	leader := &model.Article{ID: "budget-wait", Body: []model.ArticleBlock{{Type: "p", Text: "Shared translation source."}}}
+	leaderDone := make(chan struct{})
+	go func() {
+		svc.TranslateArticle(context.Background(), leader)
+		close(leaderDone)
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shared article translation did not start")
+	}
+
+	waiter := &model.Article{ID: leader.ID, Body: append([]model.ArticleBlock(nil), leader.Body...)}
+	svc.TranslateArticleWithin(context.Background(), waiter, 50*time.Millisecond)
+	if len(waiter.Translation) != len(waiter.Body) || waiter.Translation[0].Text != leader.Body[0].Text {
+		t.Fatalf("waiter budget fallback = %#v, want source blocks", waiter.Translation)
+	}
+
+	unblock()
+	select {
+	case <-leaderDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("leader did not finish after waiter budget")
+	}
+	if len(leader.Translation) != 1 || leader.Translation[0].Text != "这是共享翻译的中文译文" {
+		t.Fatalf("leader translation = %#v", leader.Translation)
+	}
+}
+
 func TestTranslateArticleCloneReusesCompletedTranslation(t *testing.T) {
 	var calls atomic.Int32
 	svc := newHTTPTranslatorService(t, func(w http.ResponseWriter, _ *http.Request) {

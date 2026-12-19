@@ -123,17 +123,38 @@ func (t *Translator) Translate(ctx context.Context, text string) (string, error)
 	}
 	if pending, ok := t.pending[value]; ok {
 		t.mu.Unlock()
-		select {
-		case <-pending.done:
-			return pending.text, pending.err
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
+		return awaitTranslation(ctx, pending)
 	}
 	current := &call{done: make(chan struct{})}
 	t.pending[value] = current
 	t.mu.Unlock()
 
+	go t.runPendingTranslation(ctx, value, current)
+	return awaitTranslation(ctx, current)
+}
+
+func awaitTranslation(ctx context.Context, current *call) (string, error) {
+	select {
+	case <-current.done:
+		return current.text, current.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (t *Translator) operationTimeout() time.Duration {
+	timeout := t.cfg.Timeout
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	// One validation retry may follow the first attempt; each HTTP attempt is
+	// itself bounded by cfg.Timeout inside chat.
+	return 2 * timeout
+}
+
+func (t *Translator) runPendingTranslation(parent context.Context, value string, current *call) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), t.operationTimeout())
+	defer cancel()
 	output, err := t.call(ctx, value)
 	t.mu.Lock()
 	if err == nil {
@@ -146,10 +167,11 @@ func (t *Translator) Translate(ctx context.Context, text string) (string, error)
 		t.cache[value] = output
 	}
 	current.text, current.err = output, err
-	delete(t.pending, value)
+	if t.pending[value] == current {
+		delete(t.pending, value)
+	}
 	close(current.done)
 	t.mu.Unlock()
-	return output, err
 }
 
 func (t *Translator) call(parent context.Context, text string) (string, error) {

@@ -93,8 +93,25 @@ type articleTranslation struct {
 
 type articleTranslateCall struct {
 	done   chan struct{}
-	owner  *model.Article
 	result articleTranslation
+}
+
+type operationContextKey struct{}
+
+// withOperationContext detaches shared work from the caller's cancellation and
+// deadline while keeping a bounded operation deadline. Internal operation
+// contexts retain their existing absolute deadline so nested flights share one
+// root budget.
+func withOperationContext(parent context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	base := context.WithoutCancel(parent)
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if deadline, ok := parent.Deadline(); ok && parent.Value(operationContextKey{}) != nil {
+		ctx, cancel = context.WithDeadline(base, deadline)
+	} else {
+		ctx, cancel = context.WithTimeout(base, budget)
+	}
+	return context.WithValue(ctx, operationContextKey{}, true), cancel
 }
 
 func New(cfg Config) *Service {
@@ -166,27 +183,39 @@ func (s *Service) Base(ctx context.Context, id string) (*model.Tweet, error) {
 	s.baseFlight[id] = call
 	s.baseMu.Unlock()
 
-	started := time.Now()
-	raw, err := s.cfg.Upstream.FetchStatus(ctx, id)
-	var tweet *model.Tweet
-	if err == nil {
-		tweet = model.Normalize(raw)
+	go func() {
+		started := time.Now()
+		opCtx, cancel := withOperationContext(ctx, s.cfg.FullBudget)
+		defer cancel()
+		raw, err := s.cfg.Upstream.FetchStatus(opCtx, id)
+		var tweet *model.Tweet
+		if err == nil {
+			tweet = model.Normalize(raw)
+		}
+		s.baseMu.Lock()
+		if err == nil {
+			s.storeBaseLocked(id, tweet)
+		}
+		call.tweet, call.err = tweet, err
+		if s.baseFlight[id] == call {
+			delete(s.baseFlight, id)
+			close(call.done)
+		}
+		s.baseMu.Unlock()
+		media := 0
+		if tweet != nil {
+			media = len(tweet.Media)
+		}
+		logging.Debug(opCtx, "base parsed", "id", id, "media", media,
+			"duration_ms", time.Since(started).Milliseconds(), "err", err)
+	}()
+
+	select {
+	case <-call.done:
+		return call.tweet, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	s.baseMu.Lock()
-	if err == nil {
-		s.storeBaseLocked(id, tweet)
-	}
-	call.tweet, call.err = tweet, err
-	delete(s.baseFlight, id)
-	close(call.done)
-	s.baseMu.Unlock()
-	media := 0
-	if tweet != nil {
-		media = len(tweet.Media)
-	}
-	logging.Debug(ctx, "base parsed", "id", id, "media", media,
-		"duration_ms", time.Since(started).Milliseconds(), "err", err)
-	return tweet, err
 }
 
 // Invalidate drops the base, full and article caches for a post. A "-R" parse
@@ -406,23 +435,35 @@ func (s *Service) full(ctx context.Context, id string, parentDepth int, seen map
 	s.fullFlight[id] = call
 	s.fullMu.Unlock()
 
-	started := time.Now()
-	tweet, partial, err := s.buildFull(ctx, id, parentDepth, seen)
-	s.fullMu.Lock()
-	if err == nil {
-		s.storeFullLocked(id, tweet, partial)
+	go func() {
+		started := time.Now()
+		opCtx, cancel := withOperationContext(ctx, s.cfg.FullBudget)
+		defer cancel()
+		tweet, partial, err := s.buildFull(opCtx, id, parentDepth, seen)
+		s.fullMu.Lock()
+		if err == nil {
+			s.storeFullLocked(id, tweet, partial)
+		}
+		call.tweet, call.err, call.partial = tweet, err, partial
+		if s.fullFlight[id] == call {
+			delete(s.fullFlight, id)
+			close(call.done)
+		}
+		s.fullMu.Unlock()
+		quote, parent, translated := false, false, false
+		if tweet != nil {
+			quote, parent, translated = tweet.Quote != nil, tweet.Parent != nil, tweet.Translation != ""
+		}
+		logging.Debug(opCtx, "full parsed", "id", id, "quote", quote, "parent", parent,
+			"translated", translated, "partial", partial, "duration_ms", time.Since(started).Milliseconds(), "err", err)
+	}()
+
+	select {
+	case <-call.done:
+		return clone(call.tweet), call.partial, call.err
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
 	}
-	call.tweet, call.err, call.partial = tweet, err, partial
-	delete(s.fullFlight, id)
-	close(call.done)
-	s.fullMu.Unlock()
-	quote, parent, translated := false, false, false
-	if tweet != nil {
-		quote, parent, translated = tweet.Quote != nil, tweet.Parent != nil, tweet.Translation != ""
-	}
-	logging.Debug(ctx, "full parsed", "id", id, "quote", quote, "parent", parent,
-		"translated", translated, "partial", partial, "duration_ms", time.Since(started).Milliseconds(), "err", err)
-	return clone(tweet), partial, err
 }
 
 func (s *Service) buildFull(parent context.Context, id string, parentDepth int, seen map[string]bool) (*model.Tweet, bool, error) {
@@ -607,10 +648,16 @@ func (s *Service) translateArticleWithin(ctx context.Context, article *model.Art
 	if article == nil || s.cfg.Translator == nil || len(article.Body) == 0 {
 		return
 	}
+	operationBudget := s.cfg.FullBudget
 	if budget > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, budget)
 		defer cancel()
+		// Mark the explicit budget as an internal operation context so the
+		// shared translation flight keeps this absolute deadline instead of
+		// running detached for FullBudget.
+		ctx = context.WithValue(ctx, operationContextKey{}, true)
+		operationBudget = budget
 	}
 	key := articleTranslateKeyFor(article)
 	for {
@@ -628,48 +675,82 @@ func (s *Service) translateArticleWithin(ctx context.Context, article *model.Art
 			s.translateMu.Unlock()
 			select {
 			case <-call.done:
-				s.translateMu.Lock()
-				if articleTranslationComplete(article) {
-					s.translateMu.Unlock()
-					return
-				}
-				if result, ok := s.translateResults[key]; ok {
-					applyArticleTranslation(article, result)
-					s.translateMu.Unlock()
-					return
-				}
-				if _, newer := s.translateCalls[key]; newer {
-					s.translateMu.Unlock()
+				if s.finishArticleTranslation(key, call, article) {
 					continue
 				}
-				if call.owner != article {
-					applyArticleTranslation(article, call.result)
-				}
-				s.translateMu.Unlock()
 				return
 			case <-ctx.Done():
+				s.applyPartialArticleTranslation(key, article)
 				return
 			}
 		}
-		call := &articleTranslateCall{done: make(chan struct{}), owner: article}
+		call := &articleTranslateCall{done: make(chan struct{})}
+		source := &model.Article{
+			Title: article.Title,
+			Body:  append([]model.ArticleBlock(nil), article.Body...),
+		}
 		s.translateCalls[key] = call
 		s.translateMu.Unlock()
 
-		result := s.translateArticleContent(ctx, article)
-		complete := articleTranslationResultComplete(article, result)
-		s.translateMu.Lock()
-		applyArticleTranslation(article, result)
-		call.result = result
-		if complete {
-			s.storeArticleTranslationLocked(key, result)
+		go func() {
+			opCtx, cancel := withOperationContext(ctx, operationBudget)
+			defer cancel()
+			result := s.translateArticleContent(opCtx, source)
+			complete := articleTranslationResultComplete(source, result)
+			s.translateMu.Lock()
+			call.result = result
+			if complete {
+				s.storeArticleTranslationLocked(key, result)
+			}
+			if s.translateCalls[key] == call {
+				delete(s.translateCalls, key)
+				close(call.done)
+			}
+			s.translateMu.Unlock()
+		}()
+
+		select {
+		case <-call.done:
+			if s.finishArticleTranslation(key, call, article) {
+				continue
+			}
+			return
+		case <-ctx.Done():
+			s.applyPartialArticleTranslation(key, article)
+			return
 		}
-		if s.translateCalls[key] == call {
-			delete(s.translateCalls, key)
-			close(call.done)
-		}
-		s.translateMu.Unlock()
+	}
+}
+
+func (s *Service) applyPartialArticleTranslation(key articleTranslateKey, article *model.Article) {
+	s.translateMu.Lock()
+	defer s.translateMu.Unlock()
+	if articleTranslationComplete(article) {
 		return
 	}
+	if result, ok := s.translateResults[key]; ok {
+		applyArticleTranslation(article, result)
+		return
+	}
+	blocks := append([]model.ArticleBlock(nil), article.Body...)
+	applyArticleTranslation(article, articleTranslation{blocks: blocks})
+}
+
+func (s *Service) finishArticleTranslation(key articleTranslateKey, call *articleTranslateCall, article *model.Article) bool {
+	s.translateMu.Lock()
+	defer s.translateMu.Unlock()
+	if articleTranslationComplete(article) {
+		return false
+	}
+	if result, ok := s.translateResults[key]; ok {
+		applyArticleTranslation(article, result)
+		return false
+	}
+	if _, newer := s.translateCalls[key]; newer {
+		return true
+	}
+	applyArticleTranslation(article, call.result)
+	return false
 }
 
 func articleTranslateKeyFor(article *model.Article) articleTranslateKey {
