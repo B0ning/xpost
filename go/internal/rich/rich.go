@@ -402,6 +402,7 @@ func writePostBody(out *strings.Builder, tweet *model.Tweet, options Options, me
 		out.WriteString(`<p><i>原帖不可用</i></p>`)
 		return
 	}
+	bodyStart := out.Len()
 	writeText(out, tweet, bodyTextRunes)
 	if options.IncludeMedia {
 		*mediaRemaining -= writeMedia(out, tweet, options, *mediaRemaining)
@@ -413,7 +414,11 @@ func writePostBody(out *strings.Builder, tweet *model.Tweet, options Options, me
 	if writeLinkCard(out, tweet, linkOptions) {
 		*mediaRemaining--
 	}
-	writeArticle(out, tweet.Article, options)
+	// The author line already ends with a blank paragraph. Only add another
+	// gap before the article when the post has body content between them, or
+	// when there is no author line to provide the separator.
+	articleGap := out.Len() > bodyStart || authorIdentity(tweet) == ""
+	writeArticle(out, tweet.Article, options, articleGap)
 	writePoll(out, tweet.Poll)
 	writeCommunityNote(out, tweet.CommunityNote, options)
 }
@@ -1189,12 +1194,14 @@ func summaryText(parents, quotes int) string {
 // writeArticle quotes a long-form article instead of inlining it: the fold
 // carries the label, the clickable title, a 240-rune lead-in and the full-text
 // link, while the post body above stays readable on its own.
-func writeArticle(out *strings.Builder, article *model.Article, options Options) {
+func writeArticle(out *strings.Builder, article *model.Article, options Options, gap bool) {
 	if article == nil || strings.TrimSpace(article.Title) == "" {
 		return
 	}
 	link := articleURL(article)
-	out.WriteString(`<p>&nbsp;</p>`)
+	if gap {
+		out.WriteString(`<p>&nbsp;</p>`)
+	}
 	if !options.Safe {
 		out.WriteString(`<blockquote>`)
 	}
