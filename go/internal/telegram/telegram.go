@@ -465,8 +465,9 @@ func (h *Handler) telegramCardURL(id string, view model.View) string {
 	return withQuery(h.cardURL(id, view), "telegram=album")
 }
 
-// tweetHasMultiAlbumMedia reports whether any card node has more than one
-// original photo or more than one GIF. Those multi-item albums are omitted from
+// tweetHasMultiAlbumMedia reports whether any card node hides media in the
+// fold: more than one original photo or more than one GIF on any node, or a
+// standalone post over the three-item media cap. Those albums are omitted from
 // the export card and live only in the fold, so a timeout must try cardless rich
 // with media before falling back to a no-fold single card.
 func tweetHasMultiAlbumMedia(tweet *model.Tweet) bool {
@@ -487,7 +488,7 @@ func tweetHasMultiAlbumMedia(tweet *model.Tweet) bool {
 				photos++
 			}
 		}
-		if photos > 1 || gifs > 1 {
+		if photos > 1 || gifs > 1 || (current.Standalone && len(current.Media) > 3) {
 			return true
 		}
 		return walk(current.Parent) || walk(current.Quote)

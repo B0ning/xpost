@@ -242,7 +242,7 @@ func TestTranslationAddsCardHeight(t *testing.T) {
 }
 
 // The user's reading-order decision: translation first with a blue label, then
-// the original under a meta label. The height uses the same block order.
+// the original under a theme-yellow (gold) label. The height uses the same block order.
 func TestCardTranslationBeforeOriginal(t *testing.T) {
 	r := cardRenderer(t)
 	tweet := &model.Tweet{
@@ -261,7 +261,7 @@ func TestCardTranslationBeforeOriginal(t *testing.T) {
 	if got := strings.Join(lineTexts(blocks[0].lines), "\n"); got != "TRANSLATED" {
 		t.Fatalf("first block text = %q", got)
 	}
-	if blocks[1].label != "原文" || blocks[1].labelColor != muteColor {
+	if blocks[1].label != "原文" || blocks[1].labelColor != goldColor {
 		t.Fatalf("second block = %#v", blocks[1])
 	}
 	if got := strings.Join(lineTexts(blocks[1].lines), "\n"); got != "ORIGINAL" {
@@ -660,16 +660,17 @@ func TestMixedOmittedMediaHintListsTypes(t *testing.T) {
 		}
 	})
 
-	t.Run("photo plus tall video and gifs merge by type", func(t *testing.T) {
+	t.Run("four mixed media are all omitted", func(t *testing.T) {
 		tweet := &model.Tweet{
 			ID: "1", Text: "mixed", Author: model.Author{Name: "Alice"},
 			Media: []model.Media{photo, tallVideo, gif, gif},
 		}
 		node := prepare(tweet, []image.Image{nil, photoImage, videoImage, gifImage, gifImage})
-		if len(node.media) != 1 || node.omitted != 3 {
-			t.Fatalf("media=%d omitted=%d", len(node.media), node.omitted)
+		if len(node.media) != 0 || node.omitted != 4 || node.omittedMedia.photos != 1 ||
+			node.omittedMedia.videos != 1 || node.omittedMedia.gifs != 2 {
+			t.Fatalf("media=%d omitted=%d counts=%+v", len(node.media), node.omitted, node.omittedMedia)
 		}
-		if got := node.mediaHint(); got != "另有 1 个视频、2 个 GIF，请在折叠正文中查看" {
+		if got := node.mediaHint(); got != "共 1 张图片、1 个视频、2 个 GIF，点击折叠回复查看" {
 			t.Fatalf("hint = %q", got)
 		}
 	})
@@ -728,7 +729,8 @@ func TestOmittedMediaCountsFollowEachSkipReason(t *testing.T) {
 			{Type: "photo"}, {Type: "photo"}, {Type: "photo"}, {Type: "video"}, {Type: "gif"},
 		}}
 		node := flatten(tweet)[0]
-		node.standalone, node.telegramAlbum = tweet.IsStandalone(), true
+		// A reply keeps the legacy >maxMedia path; standalone >3 is covered separately.
+		node.standalone, node.telegramAlbum = false, true
 		r.prepareNode(context.Background(), node, make([]image.Image, 6))
 		if len(node.media) != 0 || node.omitted != 5 {
 			t.Fatalf("media=%d omitted=%d", len(node.media), node.omitted)
@@ -742,7 +744,8 @@ func TestOmittedMediaCountsFollowEachSkipReason(t *testing.T) {
 			{Type: "photo"}, {Type: "photo"}, {Type: "gif"}, {Type: "gif"},
 		}}
 		node := flatten(tweet)[0]
-		node.standalone, node.telegramAlbum = tweet.IsStandalone(), true
+		// A reply keeps the album-photo and multi-GIF omissions separate.
+		node.standalone, node.telegramAlbum = false, true
 		r.prepareNode(context.Background(), node, make([]image.Image, 5))
 		if len(node.media) != 0 || node.omitted != 4 {
 			t.Fatalf("media=%d omitted=%d", len(node.media), node.omitted)
@@ -766,12 +769,19 @@ func TestStandalonePhotoRowCounts(t *testing.T) {
 			node := flatten(tweet)[0]
 			node.standalone, node.telegramAlbum = tweet.IsStandalone(), true
 			r.prepareNode(context.Background(), node, images)
-			shown := min(count, 3)
-			if caption == "" && count > 3 {
+			shown := count
+			if count > 3 {
 				shown = 0
 			}
 			if len(node.media) != shown || node.omitted != count-shown {
 				t.Fatalf("caption %q, %d photos: drawn %d, omitted %d", caption, count, len(node.media), node.omitted)
+			}
+			if count > 3 {
+				if node.omittedMedia.photos != 4 || node.mediaHint() != "共 4 张图片，点击折叠回复查看" {
+					t.Fatalf("caption %q, %d photos: counts=%+v hint=%q", caption, count, node.omittedMedia, node.mediaHint())
+				}
+			} else if hint := node.mediaHint(); hint != "" {
+				t.Fatalf("caption %q, %d photos: unexpected hint %q", caption, count, hint)
 			}
 			if (len(node.lines) > 0) != (caption != "") {
 				t.Fatalf("caption %q, %d photos: text %#v", caption, count, node.lines)
@@ -819,12 +829,15 @@ func TestStandalonePhotoRowPixelsAndDownloads(t *testing.T) {
 	defer upstream.Close()
 	medium, semibold := fontPaths(t)
 	r := New(Config{FontFile: medium, SemiboldFile: semibold, Client: upstream.Client(), AllowedHosts: map[string]struct{}{"127.0.0.1": {}}})
-	tweet := &model.Tweet{ID: "1", Text: "caption", Author: model.Author{Name: "Alice"}, Replies: 22}
-	for i := range 4 {
-		tweet.Media = append(tweet.Media, model.Media{
+	photoMedia := func(i int) model.Media {
+		return model.Media{
 			Type: "photo", URL: upstream.URL + "/original/" + strconv.Itoa(i) + "?name=orig",
 			Thumb: upstream.URL + "/thumb/" + strconv.Itoa(i), Width: 99, Height: 99,
-		})
+		}
+	}
+	tweet := &model.Tweet{ID: "1", Text: "caption", Author: model.Author{Name: "Alice"}, Replies: 22}
+	for i := range 3 {
+		tweet.Media = append(tweet.Media, photoMedia(i))
 	}
 	data, err := r.RenderWithOptions(context.Background(), tweet, "", RenderOptions{Standalone: true, TelegramAlbum: true})
 	if err != nil {
@@ -851,20 +864,275 @@ func TestStandalonePhotoRowPixelsAndDownloads(t *testing.T) {
 		!rgbaEqual(img.At(bounds[0], rowTop+rowHeight), bgColor) {
 		t.Fatal("row exceeded planned dimensions or outer margins")
 	}
-	// A pure four-photo album must add no downloads at all.
-	tweet.Text = ""
-	if _, err := r.RenderWithOptions(context.Background(), tweet, "", RenderOptions{Standalone: true, TelegramAlbum: true}); err != nil {
-		t.Fatal(err)
+	// A standalone post over the media cap keeps every item in the fold: a
+	// captioned four-photo post must not fetch originals or thumbnails.
+	four := &model.Tweet{ID: "2", Text: "caption", Author: model.Author{Name: "Alice"}, Replies: 22}
+	for i := range 4 {
+		four.Media = append(four.Media, photoMedia(i))
+	}
+	for _, caption := range []string{"caption", ""} {
+		four.Text = caption
+		if _, err := r.RenderWithOptions(context.Background(), four, "", RenderOptions{Standalone: true, TelegramAlbum: true}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if len(requests) != 3 {
-		t.Fatalf("unexpected downloads: %v", requests)
+		t.Fatalf("four-media card added downloads: %v", requests)
 	}
 	for i := range 3 {
 		if requests["/original/"+strconv.Itoa(i)+"?name=orig"] != 1 {
 			t.Fatalf("did not fetch only the first three originals once: %v", requests)
 		}
+	}
+	for _, extra := range []string{"/original/3?name=orig", "/thumb/0", "/thumb/1", "/thumb/2", "/thumb/3"} {
+		if requests[extra] != 0 {
+			t.Fatalf("unexpected four-media request %s: %v", extra, requests)
+		}
+	}
+}
+
+func TestStandaloneMediaOverThreeOmitsAll(t *testing.T) {
+	r := cardRenderer(t)
+	photo := model.Media{Type: "photo", URL: "https://pbs.twimg.com/media/p.jpg", Width: 100, Height: 100}
+	gif := model.Media{Type: "gif", URL: "https://pbs.twimg.com/tweet_video_thumb/g.jpg", Width: 100, Height: 100}
+	video := model.Media{
+		Type: "video", URL: "https://video.twimg.com/v.mp4", Thumb: "https://pbs.twimg.com/thumb.jpg",
+		Width: 100, Height: 100,
+	}
+	prepare := func(tweet *model.Tweet, album bool) *cardNode {
+		node := flatten(tweet)[0]
+		node.standalone, node.telegramAlbum = true, album
+		images := make([]image.Image, len(tweet.Media)+1)
+		for i := range tweet.Media {
+			images[i+1] = image.NewRGBA(image.Rect(0, 0, 100, 100))
+		}
+		r.prepareNode(context.Background(), node, images)
+		return node
+	}
+
+	t.Run("four photos with caption", func(t *testing.T) {
+		tweet := &model.Tweet{
+			ID: "1", Text: "caption", Author: model.Author{Name: "Alice", ScreenName: "alice"},
+			Media: []model.Media{photo, photo, photo, photo},
+		}
+		album := prepare(tweet, true)
+		if len(album.media) != 0 || album.omitted != 4 || album.omittedMedia.photos != 4 || album.photoRow {
+			t.Fatalf("album media=%d omitted=%d counts=%+v row=%v",
+				len(album.media), album.omitted, album.omittedMedia, album.photoRow)
+		}
+		if got := album.mediaHint(); got != "共 4 张图片，点击折叠回复查看" {
+			t.Fatalf("album hint = %q", got)
+		}
+		album.noFold = true
+		if got := album.mediaHint(); got != "4 张图片未显示，请查看原帖" {
+			t.Fatalf("noFold hint = %q", got)
+		}
+		web := prepare(tweet, false)
+		if len(web.media) != 0 || web.omitted != 4 || web.omittedMedia.photos != 4 {
+			t.Fatalf("web media=%d omitted=%d counts=%+v", len(web.media), web.omitted, web.omittedMedia)
+		}
+		if got := web.mediaHint(); got != "4 张图片未显示，请查看原帖" {
+			t.Fatalf("web hint = %q", got)
+		}
+	})
+
+	t.Run("three photos and one video", func(t *testing.T) {
+		tweet := &model.Tweet{
+			ID: "1", Text: "mixed", Author: model.Author{Name: "Alice", ScreenName: "alice"},
+			Media: []model.Media{photo, photo, photo, video},
+		}
+		album := prepare(tweet, true)
+		if len(album.media) != 0 || album.omitted != 4 ||
+			album.omittedMedia.photos != 3 || album.omittedMedia.videos != 1 {
+			t.Fatalf("album media=%d omitted=%d counts=%+v",
+				len(album.media), album.omitted, album.omittedMedia)
+		}
+		if got := album.mediaHint(); got != "共 3 张图片、1 个视频，点击折叠回复查看" {
+			t.Fatalf("album hint = %q", got)
+		}
+		web := prepare(tweet, false)
+		if got := web.mediaHint(); got != "3 张图片、1 个视频未显示，请查看原帖" {
+			t.Fatalf("web hint = %q", got)
+		}
+	})
+
+	t.Run("two photos and two GIFs", func(t *testing.T) {
+		tweet := &model.Tweet{
+			ID: "1", Text: "mixed", Author: model.Author{Name: "Alice", ScreenName: "alice"},
+			Media: []model.Media{photo, photo, gif, gif},
+		}
+		album := prepare(tweet, true)
+		if len(album.media) != 0 || album.omitted != 4 ||
+			album.omittedMedia.photos != 2 || album.omittedMedia.gifs != 2 {
+			t.Fatalf("album media=%d omitted=%d counts=%+v",
+				len(album.media), album.omitted, album.omittedMedia)
+		}
+		if got := album.mediaHint(); got != "共 2 张图片、2 个 GIF，点击折叠回复查看" {
+			t.Fatalf("album hint = %q", got)
+		}
+		web := prepare(tweet, false)
+		if got := web.mediaHint(); got != "2 张图片、2 个 GIF 未显示，请查看原帖" {
+			t.Fatalf("web hint = %q", got)
+		}
+	})
+
+	t.Run("attached blocks and sensitive flag keep the cap", func(t *testing.T) {
+		tweet := &model.Tweet{
+			ID: "1", Text: "caption", Author: model.Author{Name: "Alice", ScreenName: "alice"},
+			Media:             []model.Media{photo, photo, photo, photo},
+			PossiblySensitive: true,
+			Poll: &model.Poll{
+				Options:    []model.PollOption{{Label: "A", Votes: 1, Percentage: 100}},
+				TotalVotes: 1,
+			},
+			Article:       &model.Article{ID: "9", Title: "文", Body: []model.ArticleBlock{{Type: "p", Text: "正文"}}},
+			LinkCard:      &model.LinkCard{URL: "https://example.com/a", Domain: "example.com", Title: "Link"},
+			CommunityNote: &model.CommunityNote{Text: "note"},
+		}
+		album := prepare(tweet, true)
+		if len(album.media) != 0 || album.omitted != 4 || album.omittedMedia.photos != 4 {
+			t.Fatalf("media=%d omitted=%d counts=%+v", len(album.media), album.omitted, album.omittedMedia)
+		}
+		if got := album.mediaHint(); got != "共 4 张图片，点击折叠回复查看" {
+			t.Fatalf("hint = %q", got)
+		}
+	})
+}
+
+func TestNonStandaloneFourPhotosKeepLegacyRules(t *testing.T) {
+	r := cardRenderer(t)
+	photos := make([]model.Media, 4)
+	for i := range photos {
+		photos[i] = model.Media{Type: "photo", URL: "https://pbs.twimg.com/p.jpg", Width: 100, Height: 100}
+	}
+	main := &model.Tweet{
+		ID: "1", Text: "main", Author: model.Author{Name: "Main", ScreenName: "main"},
+		Quote: &model.Tweet{
+			ID: "2", Text: "quote", Author: model.Author{Name: "Quote", ScreenName: "quote"}, Media: photos,
+		},
+	}
+	images := make([]image.Image, len(photos)+1)
+	for i := range images {
+		images[i] = image.NewRGBA(image.Rect(0, 0, 100, 100))
+	}
+	web := flatten(main)[0]
+	if web.standalone {
+		t.Fatal("quote node must not be standalone")
+	}
+	web.telegramAlbum = false
+	r.prepareNode(context.Background(), web, images)
+	if len(web.media) != 4 || web.omitted != 0 || web.mediaHint() != "" {
+		t.Fatalf("web quote media=%d omitted=%d hint=%q", len(web.media), web.omitted, web.mediaHint())
+	}
+	album := flatten(main)[0]
+	album.telegramAlbum = true
+	r.prepareNode(context.Background(), album, images)
+	if len(album.media) != 0 || album.omitted != 4 || album.omittedMedia.photos != 4 {
+		t.Fatalf("album quote media=%d omitted=%d counts=%+v",
+			len(album.media), album.omitted, album.omittedMedia)
+	}
+	if got := album.mediaHint(); got != "共 4 张图片，点击折叠回复查看" {
+		t.Fatalf("album quote hint = %q", got)
+	}
+}
+
+func TestOmittedHintUsesPanelGap(t *testing.T) {
+	photoColor := color.RGBA{R: 200, G: 80, B: 40, A: 255}
+	photo := image.NewRGBA(image.Rect(0, 0, 100, 100))
+	draw.Draw(photo, photo.Bounds(), image.NewUniform(photoColor), image.Point{}, draw.Src)
+	var photoPNG bytes.Buffer
+	if err := png.Encode(&photoPNG, photo); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("content-type", "image/png")
+		_, _ = w.Write(photoPNG.Bytes())
+	}))
+	defer server.Close()
+	medium, semibold := fontPaths(t)
+	r := New(Config{
+		FontFile: medium, SemiboldFile: semibold, Client: server.Client(),
+		AllowedHosts: map[string]struct{}{"127.0.0.1": {}},
+	})
+	if err := r.Ready(); err != nil {
+		t.Skipf("font asset not available: %v", err)
+	}
+	photoMedia := model.Media{Type: "photo", URL: server.URL + "/photo.png", Width: 100, Height: 100}
+	gifMedia := model.Media{Type: "gif", URL: server.URL + "/gif.jpg", Width: 100, Height: 100}
+	tweet := &model.Tweet{
+		ID: "1", URL: "https://x.com/a/status/1", Author: model.Author{Name: "A", ScreenName: "a"},
+		Media: []model.Media{photoMedia, gifMedia, gifMedia},
+	}
+	node := flatten(tweet)[0]
+	node.standalone, node.telegramAlbum = true, true
+	r.prepareNode(context.Background(), node, []image.Image{nil, photo, photo, photo})
+	if len(node.media) != 1 || node.omitted != 2 || node.omittedMedia.gifs != 2 {
+		t.Fatalf("media=%d omitted=%d counts=%+v", len(node.media), node.omitted, node.omittedMedia)
+	}
+	const wantGap = 12.0
+	if panelGap != wantGap {
+		t.Fatalf("panelGap = %g, want %g", panelGap, wantGap)
+	}
+	if want := node.bodyY + node.media[0].height + 2*wantGap + 34 + 10; node.height != want {
+		t.Fatalf("height = %.1f, want %.1f with %gpx media→hint gap", node.height, want, wantGap)
+	}
+	data, err := r.RenderWithOptions(context.Background(), tweet, "", RenderOptions{Standalone: true, TelegramAlbum: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantHeight := float64(padding) + node.height + 16 + 78; float64(img.Bounds().Dy()) != wantHeight {
+		t.Fatalf("canvas height = %d, want %.0f", img.Bounds().Dy(), wantHeight)
+	}
+	photoBottom := -1
+	for y := 0; y < img.Bounds().Dy(); y++ {
+		for x := padding; x < width-padding; x++ {
+			if rgbaEqual(img.At(x, y), photoColor) {
+				photoBottom = y + 1
+				break
+			}
+		}
+	}
+	if photoBottom < 0 {
+		t.Fatal("photo was not rendered")
+	}
+	// Render the same hint text at the expected 12px-below-photo position and
+	// require the card's first hint ink row to match it.
+	wantHintY := photoBottom + int(wantGap)
+	control := gg.NewContext(600, 420)
+	control.SetColor(bgColor)
+	control.DrawRectangle(0, 0, 600, 420)
+	control.Fill()
+	r.drawTextWeight(control, node.mediaHint(), padding, float64(wantHintY), 26, muteColor, 500)
+	controlInkTop := -1
+	for y := 0; y < 420 && controlInkTop < 0; y++ {
+		for x := 0; x < 600; x++ {
+			if !rgbaEqual(control.Image().At(x, y), bgColor) {
+				controlInkTop = y
+				break
+			}
+		}
+	}
+	if controlInkTop == -1 {
+		t.Fatal("control hint rendered no pixels")
+	}
+	inkTop := -1
+	for y := photoBottom; y < img.Bounds().Dy() && inkTop < 0; y++ {
+		for x := padding; x < width-padding; x++ {
+			if !rgbaEqual(img.At(x, y), bgColor) {
+				inkTop = y
+				break
+			}
+		}
+	}
+	if inkTop != controlInkTop {
+		t.Fatalf("hint ink top = %d, want %d (expected hint y=%d, photo bottom %d, gap %g)",
+			inkTop, controlInkTop, wantHintY, photoBottom, wantGap)
 	}
 }
 

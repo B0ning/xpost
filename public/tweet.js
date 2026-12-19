@@ -760,6 +760,31 @@ function loadImage(src, timeout = 4000) {
   return promise;
 }
 
+function canvasMediaKind(item) {
+  const type = String(item?.type ?? '').toLowerCase();
+  if (type === 'video') return 'video';
+  if (type === 'gif') return 'gif';
+  return 'photo';
+}
+
+function omittedMediaSummary(items) {
+  const counts = { photo: 0, video: 0, gif: 0 };
+  for (const item of items) counts[canvasMediaKind(item)]++;
+  const parts = [];
+  if (counts.photo) parts.push(`${counts.photo} 张图片`);
+  if (counts.video) parts.push(`${counts.video} 个视频`);
+  if (counts.gif) parts.push(`${counts.gif} 个 GIF`);
+  return parts.join('、');
+}
+
+function mediaOmissionHint(omitted, remaining) {
+  const summary = omittedMediaSummary(omitted);
+  if (!summary) return '';
+  const gap = summary.endsWith('GIF') ? ' ' : '';
+  const notShown = `${summary}${gap}未显示，请查看原帖`;
+  return remaining > 0 ? `另有 ${notShown}` : notShown;
+}
+
 function mediaImageUrl(item) {
   if (!item) return '';
   const raw = item.type === 'photo'
@@ -1053,7 +1078,7 @@ function drawOriginalBlock(ctx, lines, x, y, lineHeight, translated, bodyFont, b
   if (translated) {
     y += 12;
     ctx.font = '600 11px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
-    ctx.fillStyle = COLORS.meta;
+    ctx.fillStyle = COLORS.warn;
     ctx.fillText('原文', x, y + 17);
     y += labelBlockHeight;
   }
@@ -1207,11 +1232,27 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
   const mainLink = cardOf(tweet);
   const mainText = stripLinkCardUrl(decodeEntities(tweet.text ?? ''), mainLink);
   const media = tweet.media ?? [];
-  const photoRow = tweet.standalone === true && !tweet.possiblySensitive
-    && !tweet.article && !tweet.poll && !mainLink && !tweet.communityNote
-    && media.length > 0 && media.every((item) => item.type === 'photo');
-  const photoOverflow = photoRow && media.length > 3;
-  const exportMedia = media.slice(0, photoRow ? (photoOverflow && !mainText.trim() ? 0 : 3) : 4);
+  const standalone = tweet.standalone === true;
+  const cleanMain = !tweet.possiblySensitive && !tweet.article && !tweet.poll
+    && !tweet.linkCard && !tweet.communityNote;
+  const cleanStandalone = standalone && cleanMain;
+  const mediaKinds = media.map(canvasMediaKind);
+  const gifCount = mediaKinds.filter((kind) => kind === 'gif').length;
+  const allPhotos = media.length > 0 && mediaKinds.every((kind) => kind === 'photo');
+  let exportMedia;
+  let omittedMedia = [];
+  if (standalone && media.length > 3) {
+    exportMedia = [];
+    omittedMedia = media.slice();
+  } else if (standalone && media.length <= 3 && gifCount > 1) {
+    exportMedia = media.filter((item) => canvasMediaKind(item) !== 'gif');
+    omittedMedia = media.filter((item) => canvasMediaKind(item) === 'gif');
+  } else if (cleanStandalone) {
+    exportMedia = media.slice(0, 3);
+  } else {
+    exportMedia = media.slice(0, 4);
+  }
+  const photoRow = cleanStandalone && allPhotos && media.length <= 3;
   const mainImages = exportMedia.map((item) => imageFor(photoRow ? item.url : mediaImageUrl(item), 12000));
   for (const item of [tweet, ...chain, ...quoteItems]) {
     imageFor(item.author?.avatar);
@@ -1242,7 +1283,8 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
 
   const images = await Promise.all(mainImages);
   const usable = exportMedia.map((item, index) => ({ item, image: images[index] }))
-    .filter((entry) => entry.image || entry.item.type === 'video' || entry.item.type === 'gif');
+    .filter((entry) => entry.image || canvasMediaKind(entry.item) !== 'photo');
+  const mediaHint = omittedMedia.length ? mediaOmissionHint(omittedMedia, usable.length) : '';
   const gap = 12;
   const mediaWidth = mainTextW;
   const maxMediaH = 1400;
@@ -1408,7 +1450,7 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
   const linkLayout = mainLink ? measureLinkCard(measure, mainLink, parentWidth, Boolean(linkImage)) : null;
   const extras = [];
   if (tweet.possiblySensitive && !cells.length) extras.push({ type: 'sensitive', height: 17 });
-  if (photoOverflow) extras.push({ type: 'original', height: 17 });
+  if (mediaHint) extras.push({ type: 'original', height: 17, text: mediaHint });
   if (linkLayout) extras.push({ type: 'link', height: linkLayout.height });
   if (articleLayout) extras.push({ type: 'article', height: articleLayout.height });
   if (pollLayout) extras.push({ type: 'poll', height: pollLayout.height });
@@ -1617,7 +1659,7 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
     } else if (block.type === 'original') {
       ctx.font = fontLabel;
       ctx.fillStyle = COLORS.meta;
-      ctx.fillText('查看原帖中的完整图片', padding, blockY + 11);
+      ctx.fillText(block.text, padding, blockY + 11);
     } else if (block.type === 'link') {
       drawLinkCardPanel(ctx, linkLayout, linkImage, padding, blockY, parentWidth);
     } else if (block.type === 'article') {
