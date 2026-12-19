@@ -14,7 +14,7 @@ export function dropPendingUpdatesEnabled(env = process.env) {
 /** Files/directories included in a deployment archive. */
 export function packageInclude(goRuntime) {
   return goRuntime
-    ? ['Dockerfile', 'go', 'public',
+    ? ['Dockerfile', 'docker-compose.yml', 'go', 'public',
       'assets/fonts/PingFangSC-Medium.ttf', 'assets/fonts/PingFangSC-Semibold.ttf',
       'assets/fonts/NotoSansSC-Medium.ttf',
       'assets/fonts/NotoSansKR-Regular.ttf', 'assets/fonts/NotoSansArabic-Regular.ttf',
@@ -70,4 +70,310 @@ export function goBuildId(files, override = process.env.BUILD_ID) {
   const fixed = override === undefined || override === null ? '' : String(override).trim();
   if (fixed) return fixed;
   return `go-${hashPackageFiles(files).slice(0, 12)}`;
+}
+
+// ---- Provider store persistence across Cloady --replace ----
+
+export const DEFAULT_PROVIDER_STORE_PATH = '/data/providers.json';
+export const PROVIDER_VOLUME_MOUNT = '/data';
+export const MAX_PROVIDER_BACKUP_BYTES = 16 * 1024 * 1024;
+
+/** Normalize an absolute container path without letting ".." escape root. */
+export function normalizeContainerPath(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw.startsWith('/')) return '';
+  const parts = [];
+  for (const segment of raw.split('/')) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') {
+      if (parts.length) parts.pop();
+      continue;
+    }
+    parts.push(segment);
+  }
+  return `/${parts.join('/')}`;
+}
+
+/**
+ * Existing app variable wins, then process env, then /data/providers.json.
+ * An explicitly invalid relative path is returned unchanged so deployment can
+ * fail closed instead of silently writing outside the persistent volume.
+ */
+export function resolveProviderStorePath(values = {}, env = {}) {
+  const existing = String(values?.PROVIDER_STORE_PATH ?? '').trim();
+  const local = String(env?.PROVIDER_STORE_PATH ?? '').trim();
+  const chosen = existing || local;
+  if (!chosen) return DEFAULT_PROVIDER_STORE_PATH;
+  return normalizeContainerPath(chosen) || chosen;
+}
+
+export function providerStoreWithinMount(storePath, mountPath = PROVIDER_VOLUME_MOUNT) {
+  const file = normalizeContainerPath(storePath);
+  const mount = normalizeContainerPath(mountPath);
+  if (!file || !mount || file === mount) return false;
+  if (mount === '/') return true;
+  return file.startsWith(`${mount}/`);
+}
+
+/** Relative object key inside a volume/service bucket, or null if outside the mount. */
+export function providerVolumeObjectKey(mountPath, storePath) {
+  const mount = normalizeContainerPath(mountPath);
+  const file = normalizeContainerPath(storePath);
+  if (!mount || !file || file === mount) return null;
+  if (mount === '/') return file.slice(1);
+  const prefix = `${mount}/`;
+  return file.startsWith(prefix) ? file.slice(prefix.length) : null;
+}
+
+export function providerBackupEntries(volume, storePath) {
+  const normalized = normalizeContainerPath(storePath);
+  const filename = path.posix.basename(normalized);
+  if (!filename || filename === '/') return [];
+  const primary = providerVolumeObjectKey(volume?.mountPath, normalized);
+  if (!primary) return [];
+  const entries = [{ role: 'primary', filename, objectKey: primary }];
+  const backup = providerVolumeObjectKey(volume?.mountPath, `${normalized}.bak`);
+  if (backup) entries.push({ role: 'backup', filename: `${filename}.bak`, objectKey: backup });
+  return entries;
+}
+
+/** Pick the most specific volume holding storePath; persistent volume beats service FS. */
+export function findProviderVolume(volumes, storePath, { requirePersistent = false } = {}) {
+  const matches = [];
+  for (const volume of Array.isArray(volumes) ? volumes : []) {
+    if (!volume) continue;
+    if (requirePersistent && volume.kind !== 'volume') continue;
+    const objectKey = providerVolumeObjectKey(volume.mountPath, storePath);
+    if (!objectKey) continue;
+    matches.push({ ...volume, objectKey });
+  }
+  matches.sort((a, b) => {
+    const kindA = a.kind === 'volume' ? 0 : 1;
+    const kindB = b.kind === 'volume' ? 0 : 1;
+    if (kindA !== kindB) return kindA - kindB;
+    const lengthDiff = String(b.mountPath ?? '').length - String(a.mountPath ?? '').length;
+    if (lengthDiff) return lengthDiff;
+    return String(a.name ?? '').localeCompare(String(b.name ?? ''));
+  });
+  return matches[0] ?? null;
+}
+
+export function sha256Hex(data) {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+function rfc3986Encode(value) {
+  return encodeURIComponent(String(value)).replace(/[!'()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function hmacSha256(key, value) {
+  return crypto.createHmac('sha256', key).update(value).digest();
+}
+
+/** Build a path-style S3 request signed with AWS Signature Version 4. */
+export function signS3Request({ s3, method = 'GET', key = '', query = {}, body = Buffer.alloc(0), now = new Date() } = {}) {
+  if (!s3 || !s3.endpoint || !s3.bucket || !s3.accessKeyId || !s3.secretAccessKey) {
+    throw new Error('invalid Cloady S3 credentials');
+  }
+  if (s3.forcePathStyle === false) throw new Error('only path-style S3 endpoints are supported');
+  const endpoint = new URL(s3.endpoint);
+  if (!/^https?:$/.test(endpoint.protocol)) throw new Error('invalid S3 endpoint');
+  const basePath = endpoint.pathname.replace(/\/+$/, '');
+  const bucket = rfc3986Encode(s3.bucket);
+  const objectKey = String(key ?? '').split('/').filter(Boolean).map(rfc3986Encode).join('/');
+  const canonicalURI = `${basePath}/${bucket}${objectKey ? `/${objectKey}` : ''}`;
+  const queryPairs = Object.entries(query ?? {})
+    .filter(([, value]) => value !== undefined && value !== null)
+    .map(([name, value]) => [rfc3986Encode(name), rfc3986Encode(value)])
+    .sort(([nameA, valueA], [nameB, valueB]) => (
+      nameA === nameB ? (valueA < valueB ? -1 : valueA > valueB ? 1 : 0) : (nameA < nameB ? -1 : 1)
+    ));
+  const canonicalQuery = queryPairs.map(([name, value]) => `${name}=${value}`).join('&');
+  const payload = Buffer.isBuffer(body) ? body : Buffer.from(body ?? '');
+  const payloadHash = sha256Hex(payload);
+  const amzDate = now.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+  const shortDate = amzDate.slice(0, 8);
+  const region = s3.region || 'auto';
+  const signedHeaderMap = {
+    host: endpoint.host,
+    'x-amz-content-sha256': payloadHash,
+    'x-amz-date': amzDate,
+  };
+  const signedHeaderNames = Object.keys(signedHeaderMap).sort();
+  const canonicalHeaders = signedHeaderNames.map((name) => `${name}:${signedHeaderMap[name]}\n`).join('');
+  const signedHeaders = signedHeaderNames.join(';');
+  const canonicalRequest = [
+    method.toUpperCase(), canonicalURI, canonicalQuery, canonicalHeaders, signedHeaders, payloadHash,
+  ].join('\n');
+  const scope = `${shortDate}/${region}/s3/aws4_request`;
+  const stringToSign = [
+    'AWS4-HMAC-SHA256', amzDate, scope, sha256Hex(canonicalRequest),
+  ].join('\n');
+  const kDate = hmacSha256(`AWS4${s3.secretAccessKey}`, shortDate);
+  const kRegion = hmacSha256(kDate, region);
+  const kService = hmacSha256(kRegion, 's3');
+  const kSigning = hmacSha256(kService, 'aws4_request');
+  const signature = crypto.createHmac('sha256', kSigning).update(stringToSign).digest('hex');
+  const authorization = `AWS4-HMAC-SHA256 Credential=${s3.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+  return {
+    url: `${endpoint.origin}${canonicalURI}${canonicalQuery ? `?${canonicalQuery}` : ''}`,
+    headers: {
+      authorization,
+      'x-amz-content-sha256': payloadHash,
+      'x-amz-date': amzDate,
+    },
+  };
+}
+
+export function createS3VolumeClient(s3, { fetchImpl = globalThis.fetch, now = () => new Date() } = {}) {
+  if (typeof fetchImpl !== 'function') throw new Error('S3 fetch implementation is required');
+  const request = async (method, key, { query = {}, body = Buffer.alloc(0) } = {}) => {
+    const signed = signS3Request({ s3, method, key, query, body, now: now() });
+    return fetchImpl(signed.url, {
+      method,
+      headers: signed.headers,
+      body: method === 'GET' || method === 'HEAD' ? undefined : body,
+    });
+  };
+  return {
+    bucket: s3?.bucket,
+    async getObject(key) {
+      const response = await request('GET', key);
+      if (response.status === 404) return null;
+      if (!response.ok) throw new Error(`S3 GET ${key} -> HTTP ${response.status}`);
+      const bytes = Buffer.from(await response.arrayBuffer());
+      if (bytes.length > MAX_PROVIDER_BACKUP_BYTES) {
+        throw new Error(`S3 object ${key} exceeds ${MAX_PROVIDER_BACKUP_BYTES} bytes`);
+      }
+      return bytes;
+    },
+    async putObject(key, bytes) {
+      const body = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+      if (body.length > MAX_PROVIDER_BACKUP_BYTES) {
+        throw new Error(`S3 object ${key} exceeds ${MAX_PROVIDER_BACKUP_BYTES} bytes`);
+      }
+      const response = await request('PUT', key, { body });
+      if (!response.ok) throw new Error(`S3 PUT ${key} -> HTTP ${response.status}`);
+    },
+  };
+}
+
+/** Read encrypted provider store files (+ .bak) from the matching app volume. */
+export async function readProviderBackup({
+  volumes, storePath, getVolumeKeys, fetchImpl, now, requirePersistent = false,
+}) {
+  const volume = findProviderVolume(volumes, storePath, { requirePersistent });
+  if (!volume) return { volume: null, entries: [] };
+  const keys = await getVolumeKeys(volume);
+  const client = createS3VolumeClient(keys?.s3, { fetchImpl, now });
+  const entries = [];
+  for (const item of providerBackupEntries(volume, storePath)) {
+    const bytes = await client.getObject(item.objectKey);
+    if (bytes === null) continue;
+    entries.push({
+      role: item.role,
+      filename: item.filename,
+      sourceKey: item.objectKey,
+      bytes,
+      byteLength: bytes.length,
+      sha256: sha256Hex(bytes),
+    });
+  }
+  return { volume, entries };
+}
+
+/** Upload backup entries into a newly created persistent volume and read them back. */
+export async function restoreProviderBackup({
+  volumes, storePath, entries, getVolumeKeys, fetchImpl, now, requirePersistent = true,
+}) {
+  const volume = findProviderVolume(volumes, storePath, { requirePersistent });
+  if (!volume) {
+    throw new Error(`未找到包含 ${storePath} 的${requirePersistent ? '持久卷' : '卷'}`);
+  }
+  if (!Array.isArray(entries) || entries.length === 0) return { volume, written: [] };
+  const keys = await getVolumeKeys(volume);
+  const client = createS3VolumeClient(keys?.s3, { fetchImpl, now });
+  const targets = new Map(providerBackupEntries(volume, storePath).map((item) => [item.role, item]));
+  const written = [];
+  for (const entry of entries) {
+    const target = targets.get(entry.role);
+    if (!target) throw new Error(`卷挂载 ${volume.mountPath} 不支持恢复 ${entry.role}`);
+    const bytes = Buffer.isBuffer(entry.bytes) ? entry.bytes : Buffer.from(entry.bytes);
+    const digest = sha256Hex(bytes);
+    await client.putObject(target.objectKey, bytes);
+    const check = await client.getObject(target.objectKey);
+    if (!check || sha256Hex(check) !== digest) {
+      throw new Error(`恢复后校验失败：${target.objectKey}`);
+    }
+    written.push({ role: entry.role, objectKey: target.objectKey, byteLength: bytes.length, sha256: digest });
+  }
+  return { volume, written };
+}
+
+/** Health-gate check: object exists, is readable, and matches the backed-up digest. */
+export async function verifyProviderBackup({
+  volumes, storePath, expected = [], getVolumeKeys, fetchImpl, now, requirePersistent = true,
+}) {
+  const volume = findProviderVolume(volumes, storePath, { requirePersistent });
+  if (!volume) {
+    throw new Error(`未找到包含 ${storePath} 的${requirePersistent ? '持久卷' : '卷'}`);
+  }
+  if (!Array.isArray(expected) || expected.length === 0) return { volume, verified: [] };
+  const keys = await getVolumeKeys(volume);
+  const client = createS3VolumeClient(keys?.s3, { fetchImpl, now });
+  const targets = new Map(providerBackupEntries(volume, storePath).map((item) => [item.role, item]));
+  const verified = [];
+  for (const entry of expected) {
+    const target = targets.get(entry.role);
+    if (!target) throw new Error(`卷挂载 ${volume.mountPath} 不支持校验 ${entry.role}`);
+    const bytes = await client.getObject(target.objectKey);
+    if (bytes === null) throw new Error(`持久卷缺少 ${target.objectKey}`);
+    const digest = sha256Hex(bytes);
+    if (digest !== entry.sha256) throw new Error(`持久卷校验不匹配：${target.objectKey}`);
+    verified.push({ role: entry.role, objectKey: target.objectKey, byteLength: bytes.length, sha256: digest });
+  }
+  return { volume, verified };
+}
+
+/**
+ * Require at least one old provider file unless a first migration explicitly
+ * allows an empty volume. This prevents deleting an app when a backup lookup
+ * unexpectedly finds nothing.
+ */
+export function requireProviderBackupFiles(entries, { allowEmpty = false } = {}) {
+  if (Array.isArray(entries) && entries.length > 0) return entries;
+  if (allowEmpty) return [];
+  throw new Error('旧卷没有找到 provider 配置文件；已中止以避免丢失配置（确认首次部署可设置 CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP=1）');
+}
+
+/** Existing app path vs the path for the recreated app. */
+export function resolveProviderMigrationPaths(values = {}, env = {}) {
+  return {
+    priorStorePath: resolveProviderStorePath(values),
+    storePath: resolveProviderStorePath(values, env),
+  };
+}
+
+/**
+ * Pure dry-run/plan model: backup must use the old app's effective path while
+ * the new app/restore target uses the newly resolved path.
+ */
+export function planProviderMigration({
+  values = {}, env = {}, existing = false, volumes = [], composeIncluded = true,
+} = {}) {
+  const { priorStorePath, storePath } = resolveProviderMigrationPaths(values, env);
+  const backupStorePath = existing ? priorStorePath : storePath;
+  const backupVolume = existing ? findProviderVolume(volumes, backupStorePath) : null;
+  const backupEntries = backupVolume ? providerBackupEntries(backupVolume, backupStorePath) : [];
+  const persistent = providerStoreWithinMount(storePath, PROVIDER_VOLUME_MOUNT);
+  return {
+    priorStorePath,
+    storePath,
+    backupStorePath,
+    backupVolume,
+    backupEntries,
+    persistent,
+    composeIncluded: Boolean(composeIncluded),
+    ok: persistent && Boolean(composeIncluded) && (!existing || Boolean(backupVolume)),
+  };
 }

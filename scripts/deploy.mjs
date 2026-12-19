@@ -5,7 +5,12 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { zipSync } from 'fflate';
-import { collectPackageFiles, dropPendingUpdatesEnabled, goBuildId, packageInclude } from './deploy-lib.mjs';
+import {
+  collectPackageFiles, DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled, findProviderVolume,
+  goBuildId, MAX_PROVIDER_BACKUP_BYTES, packageInclude, planProviderMigration, PROVIDER_VOLUME_MOUNT,
+  providerStoreWithinMount, readProviderBackup, requireProviderBackupFiles, resolveProviderMigrationPaths,
+  restoreProviderBackup, sha256Hex, verifyProviderBackup,
+} from './deploy-lib.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const API = process.env.CLOADY_API ?? 'https://cloady.com/api';
@@ -17,9 +22,13 @@ const env = process.env.CLOADY_ENV ?? 'production';
 const region = process.env.CLOADY_REGION ?? 'jpn1';
 const port = Number(process.env.CLOADY_PORT ?? (goRuntime ? 3000 : 8787));
 const replace = process.argv.includes('--replace') || process.env.CLOADY_REPLACE === '1';
+const dryRun = process.argv.includes('--dry-run') || process.env.CLOADY_DRY_RUN === '1';
+const providerBackupOverride = String(process.env.CLOADY_PROVIDER_BACKUP_FILE ?? '').trim();
 const dropPendingUpdates = dropPendingUpdatesEnabled();
 const log = (...args) => console.log('[deploy]', ...args);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let providerStorePath = '';
+let providerBackup = null;
 
 let resolvedBotToken = String(process.env.TELEGRAM_BOT_TOKEN ?? '');
 const TG_LOG_CHAT = String(process.env.CLOADY_TG_LOG_CHAT ?? '946019147');
@@ -177,6 +186,243 @@ const existing = (workspaceInfo.workspace?.services ?? []).find((item) =>
   (item.slug === appName || item.name === appName) && item.env === env && item.region === region);
 const query = `?env=${env}&region=${region}`;
 
+async function listAppVolumes(slug) {
+  const payload = await api(`/workspaces/${wsSlug}/apps/${slug}/volumes${query}`);
+  return payload?.volumes ?? [];
+}
+
+async function getVolumeKeys(slug, volume) {
+  const params = new URLSearchParams({
+    volume: String(volume.name ?? ''),
+    kind: String(volume.kind ?? 'volume'),
+    env,
+    region,
+  });
+  return api(`/workspaces/${wsSlug}/apps/${slug}/keys?${params.toString()}`);
+}
+
+function writeProviderBackupLocal(app, storePath, entries, volume) {
+  const safeApp = String(app ?? '').replace(/[^a-zA-Z0-9._-]/g, '_') || 'app';
+  const dir = path.join(repo, 'data', 'provider-backups', safeApp);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(dir, 0o700); } catch { /* Windows */ }
+  const basename = path.posix.basename(storePath);
+  for (const stale of [basename, `${basename}.bak`, 'manifest.json']) {
+    try { fs.unlinkSync(path.join(dir, stale)); } catch { /* absent */ }
+  }
+  const manifest = {
+    app,
+    env,
+    region,
+    storePath,
+    sourceVolume: volume ? { name: volume.name, kind: volume.kind, mountPath: volume.mountPath } : null,
+    createdAt: new Date().toISOString(),
+    entries: [],
+  };
+  for (const entry of entries) {
+    const target = path.join(dir, entry.filename);
+    fs.writeFileSync(target, entry.bytes, { mode: 0o600 });
+    try { fs.chmodSync(target, 0o600); } catch { /* Windows */ }
+    manifest.entries.push({
+      role: entry.role,
+      filename: entry.filename,
+      byteLength: entry.byteLength,
+      sha256: entry.sha256,
+    });
+  }
+  const manifestPath = path.join(dir, 'manifest.json');
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), { mode: 0o600 });
+  try { fs.chmodSync(manifestPath, 0o600); } catch { /* Windows */ }
+  const primary = entries.find((entry) => entry.role === 'primary');
+  return { dir, manifest: manifestPath, file: primary ? path.join(dir, primary.filename) : manifestPath };
+}
+
+async function backupProviderStore(appSlug, storePath) {
+  if (providerBackupOverride) {
+    const file = path.resolve(providerBackupOverride);
+    let bytes;
+    try {
+      bytes = fs.readFileSync(file);
+    } catch (e) {
+      throw new Error(`无法读取 CLOADY_PROVIDER_BACKUP_FILE=${file}: ${e.message}`);
+    }
+    if (bytes.length > MAX_PROVIDER_BACKUP_BYTES) throw new Error('显式 provider 备份文件超过大小上限');
+    const filename = path.posix.basename(storePath);
+    const entries = [{
+      role: 'primary', filename, bytes, byteLength: bytes.length, sha256: sha256Hex(bytes),
+    }];
+    const backupFile = `${file}.bak`;
+    if (fs.existsSync(backupFile)) {
+      const backupBytes = fs.readFileSync(backupFile);
+      if (backupBytes.length > MAX_PROVIDER_BACKUP_BYTES) throw new Error('显式 provider .bak 备份文件超过大小上限');
+      entries.push({
+        role: 'backup', filename: `${filename}.bak`, bytes: backupBytes,
+        byteLength: backupBytes.length, sha256: sha256Hex(backupBytes),
+      });
+    }
+    log(`使用显式 provider 加密备份 ${file}（${entries.length} 个文件，内容不打印）`);
+    return { entries, retainedPath: file };
+  }
+
+  const volumes = await listAppVolumes(appSlug);
+  const volume = findProviderVolume(volumes, storePath);
+  if (!volume) {
+    throw new Error(`旧应用没有包含 ${storePath} 的卷或服务文件系统；中止以避免丢失 provider 配置`);
+  }
+  const result = await readProviderBackup({
+    volumes,
+    storePath,
+    getVolumeKeys: (item) => getVolumeKeys(appSlug, item),
+  });
+  if (!result.entries.length) {
+    const allowEmpty = ['1', 'true'].includes(String(process.env.CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP ?? '').trim().toLowerCase());
+    requireProviderBackupFiles(result.entries, { allowEmpty });
+    log(`旧卷 ${volume.kind}/${volume.name}(${volume.mountPath}) 没有 ${storePath}；已显式允许空备份，本轮无需迁移 provider 数据`);
+    return { entries: [], retainedPath: null };
+  }
+  const saved = writeProviderBackupLocal(appSlug, storePath, result.entries, volume);
+  log(`已从旧卷 ${volume.kind}/${volume.name}(${volume.mountPath}) 导出 provider 配置：${result.entries.length} 个文件，内容不打印；本地加密备份 ${saved.file}`);
+  return { entries: result.entries, retainedPath: saved.file };
+}
+
+async function prepareProviderStore({ backupExisting }) {
+  if (!goRuntime) return;
+  const { priorStorePath, storePath } = resolveProviderMigrationPaths(deployBody.values, process.env);
+  providerStorePath = storePath;
+  if (!providerStoreWithinMount(providerStorePath, PROVIDER_VOLUME_MOUNT)) {
+    console.error(`部署中止：PROVIDER_STORE_PATH=${providerStorePath} 不在持久卷 ${PROVIDER_VOLUME_MOUNT} 内；请使用 ${DEFAULT_PROVIDER_STORE_PATH} 或 /data/ 下的路径。旧应用未删除。`);
+    process.exit(2);
+  }
+  deployBody.values.PROVIDER_STORE_PATH = providerStorePath;
+  if (!backupExisting && !providerBackupOverride) return;
+  try {
+    const backupPath = providerBackupOverride || !backupExisting ? providerStorePath : priorStorePath;
+    providerBackup = await backupProviderStore(appName, backupPath);
+  } catch (e) {
+    console.error(`部署中止：备份旧应用 provider 配置失败，旧应用未删除：${e.message}`);
+    process.exit(2);
+  }
+}
+
+async function waitForProviderVolume(slug, storePath, { attempts = 12, delayMs = 5000 } = {}) {
+  let volumes = [];
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    volumes = await listAppVolumes(slug);
+    const volume = findProviderVolume(volumes, storePath, { requirePersistent: true });
+    if (volume) return { volumes, volume };
+    if (attempt < attempts) {
+      log(`等待持久卷 ${PROVIDER_VOLUME_MOUNT} 就绪（${attempt}/${attempts}）…`);
+      await sleep(delayMs);
+    }
+  }
+  const present = volumes.map((item) => `${item.kind}/${item.name}@${item.mountPath}`).join(', ') || '无';
+  throw new Error(`新应用未找到包含 ${storePath} 的持久卷 ${PROVIDER_VOLUME_MOUNT}（现有卷：${present}）；请确认 docker-compose.yml 已随包上传并被 Cloady 识别`);
+}
+
+async function restoreProviderStore(slug, storePath, backup) {
+  const { volume } = await waitForProviderVolume(slug, storePath);
+  if (!backup?.entries?.length) {
+    log(`持久卷就绪：${volume.kind}/${volume.name}(${volume.mountPath})；旧应用没有 ${storePath}，继续初始化`);
+    return { volume, entries: [] };
+  }
+  let lastError = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const volumes = await listAppVolumes(slug);
+      const result = await restoreProviderBackup({
+        volumes,
+        storePath,
+        entries: backup.entries,
+        requirePersistent: true,
+        getVolumeKeys: (item) => getVolumeKeys(slug, item),
+      });
+      const summary = result.written
+        .map((item) => `${item.objectKey}(sha256=${item.sha256.slice(0, 12)}, ${item.byteLength}B)`)
+        .join(', ');
+      log(`已恢复 provider 配置到持久卷 ${result.volume.kind}/${result.volume.name}(${result.volume.mountPath})：${summary}`);
+      return { volume: result.volume, entries: backup.entries };
+    } catch (e) {
+      lastError = e;
+      log(`恢复 provider 配置失败（第 ${attempt}/3 次）：${e.message}`);
+      if (attempt < 3) await sleep(3000);
+    }
+  }
+  throw new Error(`恢复 provider 配置失败：${lastError?.message ?? '未知错误'}；本地加密备份保留在 ${backup.retainedPath}`);
+}
+
+async function verifyProviderStore(slug, storePath, entries) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      const volumes = await listAppVolumes(slug);
+      const result = await verifyProviderBackup({
+        volumes,
+        storePath,
+        expected: entries,
+        requirePersistent: true,
+        getVolumeKeys: (item) => getVolumeKeys(slug, item),
+      });
+      if (entries?.length) {
+        const summary = result.verified
+          .map((item) => `${item.objectKey}(sha256=${item.sha256.slice(0, 12)}, ${item.byteLength}B)`)
+          .join(', ');
+        log(`provider 配置可读校验通过（内容不打印）：${summary}`);
+      } else {
+        log(`持久卷可读校验通过：${result.volume.kind}/${result.volume.name}(${result.volume.mountPath})；当前无 providers.json`);
+      }
+      return;
+    } catch (e) {
+      lastError = e;
+      if (attempt < 5) await sleep(2000);
+    }
+  }
+  throw new Error(`provider 配置健康校验失败：${lastError?.message ?? '未知错误'}`);
+}
+
+async function printDryRunPlan() {
+  const vars = existing ? (await api(`/workspaces/${wsSlug}/apps/${appName}/vars${query}`)).vars ?? [] : [];
+  const plainValues = {};
+  for (const variable of vars) {
+    if (!variable.isSecret) plainValues[variable.key] = variable.value;
+  }
+  const volumes = existing && goRuntime ? await listAppVolumes(appName) : [];
+  const composeIncluded = goRuntime && Object.prototype.hasOwnProperty.call(files, 'docker-compose.yml');
+  const plan = goRuntime
+    ? planProviderMigration({
+      values: plainValues,
+      env: process.env,
+      existing: Boolean(existing),
+      volumes,
+      composeIncluded,
+    })
+    : null;
+  const storePath = plan?.storePath ?? null;
+  const priorStorePath = plan?.priorStorePath ?? null;
+  const volume = plan?.backupVolume ?? null;
+  const persistent = plan?.persistent ?? false;
+  log('dry-run：仅只读查询，不上传/删除/创建任何资源');
+  log(`应用：${appName}（${existing ? `现有 ${existing.source?.type ?? 'unknown'}` : '新建'}，${env}/${region}），build=${BUILD}，打包 ${Object.keys(files).length} 个文件`);
+  if (goRuntime) {
+    log(`provider 存储（新应用）：${storePath}（持久卷 ${PROVIDER_VOLUME_MOUNT} ${persistent ? '内' : '外，部署会中止'}）；docker-compose.yml=${composeIncluded ? '已打包' : '缺失，部署会中止'}`);
+    if (existing) {
+      const pathNote = priorStorePath === storePath
+        ? `路径 ${priorStorePath}`
+        : `旧路径 ${priorStorePath} → 新路径 ${storePath}`;
+      log(`旧应用卷：${volumes.map((item) => `${item.kind}/${item.name}@${item.mountPath}`).join(', ') || '无'}`);
+      if (volume) {
+        log(`备份计划：${pathNote}；从 ${volume.kind}/${volume.name} 读取相对对象 ${volume.objectKey} 及 .bak（仅存在时），新应用通过 compose 挂载 ${PROVIDER_VOLUME_MOUNT} 后恢复到 ${storePath}`);
+      } else {
+        log(`备份计划：${pathNote}；未找到包含旧路径 ${priorStorePath} 的卷，部署会中止（不删除旧应用）`);
+      }
+    } else {
+      log(`将创建 ${PROVIDER_VOLUME_MOUNT} 持久卷并按需恢复 provider 配置`);
+    }
+  }
+  const ok = !goRuntime || plan.ok;
+  log('dry-run 完成，未修改任何资源');
+  process.exit(ok ? 0 : 2);
+}
+
 async function waitForRunning(slug) {
   const deadline = Date.now() + 8 * 60 * 1000;
   let status = 'deploying';
@@ -245,6 +491,7 @@ async function waitForRestart(url, previousStartedAt) {
   log('重启等待超时，继续校验 build（平台会最终完成滚动）');
 }
 
+if (dryRun) await printDryRunPlan();
 if (existing?.source?.type === 'git' && !replace) {
   log(`检测到 git 来源，原地重新部署：${appName}（请确保已 push）`);
   await api(`/workspaces/${wsSlug}/apps/${appName}/redeploy${query}`, { method: 'POST' });
@@ -328,10 +575,14 @@ if (existing) {
     if (variable.isSecret) secretKeys.push(variable.key);
   }
   if (secretKeys.length) deployBody.secretKeys = secretKeys;
+  await prepareProviderStore({ backupExisting: true });
   restoreDomains = (await api(`/workspaces/${wsSlug}/apps/${appName}/domains${query}`)).domains ?? [];
   writeDomains(restoreDomains);
   log(`删除旧应用：${appName}（${vars.length} 个变量，${restoreDomains.length} 个域名将恢复；不申请证书）…`);
   await api(`/workspaces/${wsSlug}/apps/${appName}${query}`, { method: 'DELETE' });
+  if (providerBackup?.retainedPath) {
+    log(`旧应用已删除；如后续创建或恢复失败，加密备份保留在 ${providerBackup.retainedPath}`);
+  }
   for (let i = 0; i < 40; i++) {
     const list = (await api(`/workspaces/${wsSlug}`)).workspace?.services ?? [];
     if (!list.some((item) => (item.slug === appName || item.name === appName) && item.env === env && item.region === region)) break;
@@ -340,15 +591,17 @@ if (existing) {
 } else {
   restoreDomains = readDomains();
   if (restoreDomains.length) log(`从本地记录恢复域名：${restoreDomains.map((d) => d.host).join(', ')}`);
+  await prepareProviderStore({ backupExisting: false });
 }
 
-for (const key of ['TELEGRAM_BOT_TOKEN']) {
+const localSecretKeys = goRuntime ? ['TELEGRAM_BOT_TOKEN', 'PROVIDER_CONFIG_KEY'] : ['TELEGRAM_BOT_TOKEN'];
+for (const key of localSecretKeys) {
   if (!deployBody.values[key] && process.env[key]) {
     deployBody.values[key] = process.env[key];
     if (!Array.isArray(deployBody.secretKeys)) deployBody.secretKeys = [];
     if (!deployBody.secretKeys.includes(key)) deployBody.secretKeys.push(key);
   }
-  if (!deployBody.values[key]) {
+  if (key === 'TELEGRAM_BOT_TOKEN' && !deployBody.values[key]) {
     console.error('部署中止：目标应用和本地环境都缺少 TELEGRAM_BOT_TOKEN');
     process.exit(2);
   }
@@ -361,13 +614,29 @@ for (let attempt = 1; attempt <= 6 && !created; attempt++) {
     created = await api(`/workspaces/${wsSlug}/deploy`, { method: 'POST', body: deployBody });
   } catch (e) {
     log(`创建失败（第 ${attempt} 次）：${e.message}`);
-    if (attempt === 6) throw e;
+    if (attempt === 6) {
+      if (providerBackup?.retainedPath) console.error(`旧应用已删除；加密备份保留在 ${providerBackup.retainedPath}`);
+      throw e;
+    }
     await sleep(15000);
   }
 }
 log('已创建，等待运行…');
 const slug = (created.app ?? created).slug ?? appName;
 const url = await waitForRunning(slug);
+let providerRestore = null;
+if (goRuntime) {
+  try {
+    providerRestore = await restoreProviderStore(slug, providerStorePath, providerBackup);
+  } catch (e) {
+    console.error(`部署中止：${e.message}`);
+    if (providerBackup?.retainedPath) {
+      console.error(`加密备份保留在：${providerBackup.retainedPath}；修复后可用 CLOADY_PROVIDER_BACKUP_FILE=${providerBackup.retainedPath} 重新执行 --replace。`);
+    }
+    log(`新应用已创建：${slug}${url ? ` (${url})` : ''}，但 provider 数据尚未完成恢复。`);
+    process.exit(2);
+  }
+}
 const publicBase = String(process.env.CLOADY_PUBLIC_BASE ?? '').trim() || url;
 const currentVars = (await api(`/workspaces/${wsSlug}/apps/${slug}/vars${query}`)).vars ?? [];
 const upsertVar = async (key, value, isSecret = false) => {
@@ -382,6 +651,7 @@ const upsertVar = async (key, value, isSecret = false) => {
 };
 await upsertVar('TELEGRAM_PUBLIC_BASE', publicBase);
 await upsertVar('PUBLIC_ASSET_BASE', publicBase);
+if (goRuntime && providerStorePath) await upsertVar('PROVIDER_STORE_PATH', providerStorePath);
 const localBotToken = String(process.env.TELEGRAM_BOT_TOKEN ?? '');
 if (localBotToken) await upsertVar('TELEGRAM_BOT_TOKEN', localBotToken, true);
 // Cloady applies variable updates asynchronously; restarting immediately can
@@ -462,6 +732,17 @@ for (const domain of restoreDomains) {
   log(`域名已恢复（不申请证书）：${domain.host}`);
 }
 await verifyVersion(url);
+if (goRuntime) {
+  try {
+    await verifyProviderStore(slug, providerStorePath, providerRestore?.entries ?? []);
+  } catch (e) {
+    console.error(`部署中止：${e.message}`);
+    if (providerBackup?.retainedPath) {
+      console.error(`加密备份保留在：${providerBackup.retainedPath}；可用 CLOADY_PROVIDER_BACKUP_FILE=${providerBackup.retainedPath} 重新执行 --replace。`);
+    }
+    process.exit(2);
+  }
+}
 let deployLogStatus = 'unknown';
 for (let attempt = 0; attempt < 8; attempt++) {
   if (!['sending', 'unknown', 'waiting for public base'].includes(deployLogStatus)) break;
