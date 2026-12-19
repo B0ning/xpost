@@ -43,6 +43,118 @@ function formatCount(value) {
   return String(n);
 }
 
+function authorDisplayName(author) {
+  return String(author?.name || author?.screenName || '未知用户');
+}
+
+function authorHandle(author) {
+  const screenName = String(author?.screenName ?? '').trim();
+  return screenName ? `@${screenName}` : '';
+}
+
+function authorInitial(author) {
+  return Array.from(authorDisplayName(author))[0] || '?';
+}
+
+function tweetShareUrl(tweet) {
+  return safeHttpUrl(tweet?.url) ||
+    `https://x.com/${tweet?.author?.screenName ?? 'i'}/status/${tweet?.id ?? ''}`;
+}
+
+/** Same QR symbol as the export card: level M, light modules on a dark field. */
+function qrMatrix(value) {
+  const qr = qrcode(0, 'M');
+  qr.addData(String(value ?? ''));
+  qr.make();
+  const count = qr.getModuleCount();
+  const rows = [];
+  for (let row = 0; row < count; row++) {
+    const line = [];
+    for (let col = 0; col < count; col++) line.push(qr.isDark(row, col));
+    rows.push(line);
+  }
+  return rows;
+}
+
+function renderQrCanvas(tweet) {
+  const url = tweetShareUrl(tweet);
+  if (!url) return null;
+  let matrix;
+  try {
+    matrix = qrMatrix(url);
+  } catch {
+    return null;
+  }
+  const quiet = 2; // matches the export card QR quiet zone
+  const total = matrix.length + quiet * 2;
+  const cell = Math.max(1, Math.floor(512 / total));
+  const size = cell * total;
+  const canvas = h('canvas', {
+    class: 'qr-canvas',
+    role: 'img',
+    'aria-label': `原帖二维码：${url}`,
+    'data-qr-url': url,
+  });
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = COLORS.bg;
+  ctx.fillRect(0, 0, size, size);
+  ctx.fillStyle = '#ffffff';
+  for (let row = 0; row < matrix.length; row++) {
+    for (let col = 0; col < matrix.length; col++) {
+      if (!matrix[row][col]) continue;
+      ctx.fillRect((col + quiet) * cell, (row + quiet) * cell, cell, cell);
+    }
+  }
+  return canvas;
+}
+
+function renderQrCard(tweet) {
+  const url = tweetShareUrl(tweet);
+  const canvas = renderQrCanvas(tweet);
+  const display = String(url).replace(/^https?:\/\//, '');
+  return h('section', { class: 'qr-card', 'aria-label': '原帖二维码' },
+    canvas ? h('div', { class: 'qr-frame' }, canvas) : null,
+    h('div', { class: 'qr-info' },
+      h('div', { class: 'qr-title' }, '扫码打开原帖'),
+      display ? h('div', { class: 'qr-url muted small', title: url }, display) : null,
+      h('div', { class: 'qr-hint muted small' }, '手机扫描二维码或在浏览器打开'),
+    ),
+  );
+}
+
+function mediaSummaryText(items) {
+  const counts = { photo: 0, video: 0, gif: 0 };
+  for (const item of items ?? []) counts[canvasMediaKind(item)] += 1;
+  const parts = [];
+  if (counts.photo) parts.push(`${counts.photo} 张图片`);
+  if (counts.video) parts.push(`${counts.video} 个视频`);
+  if (counts.gif) parts.push(`${counts.gif} 个 GIF`);
+  return parts.join(' · ');
+}
+
+function mediaLayoutClass(items) {
+  const list = items ?? [];
+  if (list.length <= 1) return 'media--single';
+  const photoCount = list.filter((item) => canvasMediaKind(item) === 'photo').length;
+  const cols = photoCount <= 1 ? 1 : (photoCount === 3 || photoCount >= 5 ? 3 : 2);
+  return `media--cols-${cols}`;
+}
+
+/** Web media stays complete: every item is rendered, never export-card omitted. */
+function renderMediaBlock(items, nodes, extraClass = '') {
+  const list = (items ?? []).filter(Boolean);
+  if (!nodes.length) return null;
+  const summary = mediaSummaryText(list);
+  const photoCount = list.filter((item) => canvasMediaKind(item) === 'photo').length;
+  const mixed = photoCount > 0 && photoCount < list.length;
+  const classes = ['media', mediaLayoutClass(list), mixed ? 'media--mixed' : '', extraClass].filter(Boolean).join(' ');
+  return h('div', { class: classes, 'aria-label': summary ? `媒体：${summary}` : '媒体' },
+    summary ? h('div', { class: 'media-summary muted small' }, summary) : null,
+    ...nodes);
+}
+
 // Design v2 semantic tokens. Canvas uses the 0.5 scale of the 1080 export card;
 // the DOM shares the same colours but keeps its own body size.
 const COLORS = Object.freeze({
@@ -134,65 +246,81 @@ function mediaChips(media, sensitive) {
 }
 
 function renderNestedQuote(quote, depth = 0) {
-  if (!quote?.id || depth >= 2) return null;
+  if ((!quote?.id && !quote?.tombstone) || depth >= 2) return null;
+  if (quote.tombstone) {
+    return h('blockquote', { class: 'quote-nested quote-nested--unavailable' },
+      h('div', { class: 'quote-nested-head' },
+        h('span', { class: 'quote-nested-name muted' }, '原帖不可用'),
+        h('span', { class: 'context-tag' }, `引用 ${depth + 2}`),
+      ),
+    );
+  }
   const author = quote.author ?? {};
   const linkCard = quote.linkCard?.url ? quote.linkCard : null;
   const text = stripLinkCardUrl(decodeEntities(quote.text ?? ''), linkCard);
   const translation = quote.translation
     ? stripLinkCardUrl(decodeEntities(quote.translation), linkCard)
     : '';
-  const media = (quote.media ?? []).slice(0, 4).map((item) => {
-    if ((item.type === 'video' || item.type === 'gif') && item.videoUrl) {
-      return h('div', { class: 'quote-nested-media' }, renderVideoMedia(item, 'quote-nested-video', quote.possiblySensitive));
+  const mediaNodes = (quote.media ?? []).map((item) => {
+    const kind = canvasMediaKind(item);
+    if (kind !== 'photo' && item.videoUrl) {
+      return h('div', { class: 'quote-nested-media quote-nested-media--video' }, renderVideoMedia(item, 'quote-nested-video', quote.possiblySensitive));
     }
     if (!item.thumb && !item.url) return null;
     return h('span', { class: `quote-nested-media${quote.possiblySensitive ? ' is-sensitive' : ''}` },
-      h('img', { src: proxy(mediaImageUrl(item)), alt: '', loading: 'lazy' }),
+      h('img', { src: proxy(mediaImageUrl(item)), alt: item.alt || '', loading: 'lazy' }),
       ...mediaChips(item, quote.possiblySensitive));
-  });
+  }).filter(Boolean);
   return h('blockquote', { class: 'quote-nested' },
     h('div', { class: 'quote-nested-head' },
-      h('a', { class: 'quote-nested-name', href: `/${author.screenName ?? 'i'}/status/${quote.id}` }, author.name ?? author.screenName ?? '引用'),
-      author.screenName ? h('span', { class: 'quote-nested-handle muted' }, `@${author.screenName}`) : null,
+      h('a', { class: 'quote-nested-name', href: `/${author.screenName ?? 'i'}/status/${quote.id}` }, authorDisplayName(author)),
+      authorHandle(author) ? h('span', { class: 'quote-nested-handle muted' }, authorHandle(author)) : null,
       h('span', { class: 'context-tag' }, `引用 ${depth + 2}`),
     ),
     translationBlock(translation, translationIsPartial(quote), 'quote-nested-translation translation'),
     originalBlock(text, Boolean(translation), 'quote-nested-text', 'quote-nested-translation translation original'),
-    media,
+    renderMediaBlock(quote.media, mediaNodes, 'media-nested'),
     renderLinkCard(linkCard),
     renderNestedQuote(quote.quote, depth + 1),
   );
 }
 
 function renderQuoteCard(quote) {
-  if (!quote?.id) return null;
+  if (!quote?.id && !quote?.tombstone) return null;
+  if (quote.tombstone) {
+    return h('blockquote', { class: 'quote-card quote-card--unavailable' },
+      h('span', { class: 'quote-tag' }, '引用 1'),
+      h('div', { class: 'quote-unavailable muted' }, '原帖不可用'),
+    );
+  }
   const author = quote.author ?? {};
   const linkCard = quote.linkCard?.url ? quote.linkCard : null;
   const text = stripLinkCardUrl(decodeEntities(quote.text ?? ''), linkCard);
   const translation = quote.translation
     ? stripLinkCardUrl(decodeEntities(quote.translation), linkCard)
     : '';
-  const media = (quote.media ?? []).slice(0, 4).map((item) => {
-    if ((item.type === 'video' || item.type === 'gif') && item.videoUrl) {
-      return h('div', { class: 'quote-media' }, renderVideoMedia(item, 'quote-video', quote.possiblySensitive));
+  const mediaNodes = (quote.media ?? []).map((item) => {
+    const kind = canvasMediaKind(item);
+    if (kind !== 'photo' && item.videoUrl) {
+      return h('div', { class: 'quote-media quote-media--video' }, renderVideoMedia(item, 'quote-video', quote.possiblySensitive));
     }
     if (!item.thumb && !item.url) return null;
     return h('span', { class: `quote-media${quote.possiblySensitive ? ' is-sensitive' : ''}` },
-      h('img', { src: proxy(mediaImageUrl(item)), alt: '', loading: 'lazy' }),
+      h('img', { src: proxy(mediaImageUrl(item)), alt: item.alt || '', loading: 'lazy' }),
       ...mediaChips(item, quote.possiblySensitive));
-  });
+  }).filter(Boolean);
   return h('blockquote', { class: 'quote-card' },
     h('span', { class: 'quote-tag' }, '引用 1'),
     h('div', { class: 'quote-head' },
-      author.avatar ? h('img', { class: 'quote-avatar', src: proxy(author.avatar), alt: '' }) : h('span', { class: 'quote-avatar' }, (author.name ?? '?').slice(0, 1)),
+      author.avatar ? h('img', { class: 'quote-avatar', src: proxy(author.avatar), alt: authorDisplayName(author) }) : h('span', { class: 'quote-avatar' }, authorInitial(author)),
       h('div', { class: 'quote-author' },
-        h('a', { class: 'quote-name', href: `/${author.screenName ?? 'i'}/status/${quote.id}` }, author.name ?? '', author.verified ? h('span', { class: 'verified' }, '✔') : null),
-        author.screenName ? h('span', { class: 'quote-handle muted' }, `@${author.screenName}`) : null,
+        h('a', { class: 'quote-name', href: `/${author.screenName ?? 'i'}/status/${quote.id}` }, authorDisplayName(author), author.verified ? h('span', { class: 'verified', title: '已认证' }, '✔') : null),
+        authorHandle(author) ? h('span', { class: 'quote-handle muted' }, authorHandle(author)) : null,
       ),
     ),
     translationBlock(translation, translationIsPartial(quote), 'quote-translation translation'),
     originalBlock(text, Boolean(translation), 'quote-text', 'quote-translation translation original'),
-    media,
+    renderMediaBlock(quote.media, mediaNodes, 'media-quote'),
     renderLinkCard(linkCard),
     quote.quote ? h('div', { class: 'quote-nested-wrap' }, renderNestedQuote(quote.quote, 0)) : null,
   );
@@ -412,13 +540,20 @@ function renderArticle(article) {
   );
 }
 
+const STAT_LABELS = { heart: '喜欢', retweet: '转推', reply: '回复', views: '查看', bookmark: '收藏' };
+
 function statsFooter(item) {
   const date = formatDate(item.createdAt);
-  const stat = (type, value) => h('span', { class: 'stat', title: type }, iconSvg(type), h('span', {}, formatCount(value)));
+  const stat = (type, value) => {
+    const label = STAT_LABELS[type] ?? type;
+    const text = formatCount(value);
+    return h('span', { class: 'stat', title: `${label} ${text}`, 'aria-label': `${label} ${text}` },
+      iconSvg(type), h('span', { class: 'stat-value' }, text));
+  };
   return h('footer', { class: 'stats' },
     stat('heart', item.likes ?? 0), stat('retweet', item.retweets ?? 0), stat('reply', item.replies ?? 0),
     stat('views', item.views ?? 0), stat('bookmark', item.bookmarks ?? 0),
-    date ? h('span', { class: 'stat-date muted' }, date) : null,
+    date ? h('time', { class: 'stat-date muted', datetime: item.createdAt || undefined, title: '发布时间' }, date) : null,
   );
 }
 
@@ -435,30 +570,33 @@ function renderParentChain(parent, depth = 0) {
     const translation = current.translation
       ? stripLinkCardUrl(decodeEntities(current.translation), linkCard)
       : '';
-    const media = (current.media ?? []).map((item) => {
-      if ((item.type === 'video' || item.type === 'gif') && item.videoUrl) {
-        return h('div', { class: 'parent-media' }, renderVideoMedia(item, 'parent-video', current.possiblySensitive));
+    const mediaNodes = (current.media ?? []).map((item) => {
+      const kind = canvasMediaKind(item);
+      if (kind !== 'photo' && item.videoUrl) {
+        return h('div', { class: 'parent-media parent-media--video' }, renderVideoMedia(item, 'parent-video', current.possiblySensitive));
       }
       if (!item.thumb && !item.url) return null;
       return h('span', { class: `parent-media${current.possiblySensitive ? ' is-sensitive' : ''}` },
-        h('img', { src: proxy(mediaImageUrl(item)), alt: '', loading: 'lazy' }),
+        h('img', { src: proxy(mediaImageUrl(item)), alt: item.alt || '', loading: 'lazy' }),
         ...mediaChips(item, current.possiblySensitive));
     }).filter(Boolean);
+    const mediaBlock = renderMediaBlock(current.media, mediaNodes, 'media-parent');
+    const handle = authorHandle(author);
     chain.unshift(h('article', { class: 'card card-parent' },
       h('header', { class: 'head' },
-        author.avatar ? h('img', { class: 'avatar avatar-sm', src: proxy(author.avatar), alt: author.name ?? '' })
-          : h('div', { class: 'avatar avatar-fallback avatar-sm' }, (author.name ?? '?').slice(0, 1)),
+        author.avatar ? h('img', { class: 'avatar avatar-sm', src: proxy(author.avatar), alt: authorDisplayName(author) })
+          : h('div', { class: 'avatar avatar-fallback avatar-sm' }, authorInitial(author)),
         h('div', { class: 'author' },
-          h('div', { class: 'name' }, author.name ?? '', author.verified ? h('span', { class: 'verified' }, '✔') : null),
-          h('div', { class: 'handle muted' }, `@${author.screenName ?? ''}`),
+          h('div', { class: 'name' }, authorDisplayName(author), author.verified ? h('span', { class: 'verified', title: '已认证' }, '✔') : null),
+          handle ? h('div', { class: 'handle muted' }, handle) : null,
         ),
         h('span', { class: 'context-tag' }, `回复 ${level}`),
       ),
       translationBlock(translation, translationIsPartial(current)),
       originalBlock(text, Boolean(translation)),
-      media.length ? h('div', { class: 'media' }, ...media) : null,
+      mediaBlock,
       renderLinkCard(linkCard),
-      current.possiblySensitive && !media.length ? h('p', { class: 'sensitive-note' }, '此帖被标记为敏感内容') : null,
+      current.possiblySensitive && !mediaNodes.length ? h('p', { class: 'sensitive-note' }, '此帖被标记为敏感内容') : null,
       statsFooter(current),
     ));
     current = current.parent;
@@ -1027,6 +1165,50 @@ function downloadIcon() {
 function linkIcon() {
   return iconSvgPath(['M10 14a5 5 0 0 0 7.07 0l3.18-3.18a5 5 0 0 0-7.07-7.07L11.75 5.18', 'M14 10a5 5 0 0 0-7.07 0l-3.18 3.18a5 5 0 0 0 7.07 7.07l1.43-1.42'], true);
 }
+
+function copyIcon() {
+  return iconSvgPath(['M9 9h10v12H9z', 'M5 15H3V3h12v2'], true);
+}
+
+function copyIconLabel(button, text, reset = false) {
+  const label = button.querySelector('.action-label');
+  if (!label) return;
+  if (!button.dataset.label) button.dataset.label = label.textContent;
+  clearTimeout(button._copyTimer);
+  label.textContent = text;
+  if (reset) {
+    button._copyTimer = setTimeout(() => {
+      label.textContent = button.dataset.label;
+      delete button.dataset.copied;
+      delete button.dataset.label;
+    }, 1600);
+  }
+}
+
+async function copyTweetLink(url, button) {
+  const value = String(url ?? '');
+  if (!value) return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+    } else {
+      const area = document.createElement('textarea');
+      area.value = value;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.append(area);
+      area.select();
+      const ok = document.execCommand?.('copy');
+      area.remove();
+      if (!ok) throw new Error('copy unavailable');
+    }
+    button.dataset.copied = 'true';
+    copyIconLabel(button, '已复制', true);
+  } catch {
+    copyIconLabel(button, '复制失败', true);
+  }
+}
 const renderCache = new WeakMap();
 
 export function renderImage(tweet, options = {}) {
@@ -1503,18 +1685,12 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
   ctx.fillStyle = COLORS.meta;
   drawHandleText(ctx, `@${tweet.author?.screenName ?? ''}`, nameX, nameY + 20, 14);
 
-  const qrModules = (() => {
-    const qr = qrcode(0, 'M');
-    qr.addData(tweet.url || `https://x.com/${tweet.author?.screenName ?? 'i'}/status/${tweet.id}`);
-    qr.make();
-    const modules = [];
-    for (let row = 0; row < qr.getModuleCount(); row++) {
-      const line = [];
-      for (let col = 0; col < qr.getModuleCount(); col++) line.push(qr.isDark(row, col));
-      modules.push(line);
-    }
-    return modules;
-  })();
+  let qrModules = [];
+  try {
+    qrModules = qrMatrix(tweetShareUrl(tweet));
+  } catch {
+    qrModules = [];
+  }
   const qrX = width - padding - qrSize;
   const qrY = mainHeaderTop;
   const qrQuiet = 2;
@@ -1720,20 +1896,26 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
   return blobs;
 }
 
-/** 页面参数 -f / -s / -T：不取父帖 / 不取引用（子帖）/ 仅译文，与机器人命令一致。 */
-function viewParams() {
+function currentViewState() {
   const params = new URLSearchParams(location.search);
   const flags = (params.get('flags') ?? '').toLowerCase();
-  const truthy = (value) => ['1', 'true', 'yes', 'on'].includes((value ?? '').toLowerCase());
-  const noFather = truthy(params.get('f')) || flags.includes('f');
-  const noSon = truthy(params.get('s')) || flags.includes('s');
-  const translationOnly = truthy(params.get('t')) || truthy(params.get('translationOnly')) || flags.includes('t');
-  const refresh = truthy(params.get('refresh')) || flags.includes('r');
+  const truthy = (value) => ['1', 'true', 'yes', 'on'].includes(String(value ?? '').trim().toLowerCase());
+  return {
+    noFather: truthy(params.get('noFather')) || truthy(params.get('f')) || flags.includes('f'),
+    noSon: truthy(params.get('noSon')) || truthy(params.get('s')) || flags.includes('s'),
+    translationOnly: truthy(params.get('translationOnly')) || truthy(params.get('t')) || flags.includes('t'),
+    refresh: truthy(params.get('refresh')) || flags.includes('r'),
+  };
+}
+
+/** 页面参数 -f / -s / -T：不取父帖 / 不取引用（子帖）/ 仅译文，与机器人命令一致。 */
+function viewParams() {
+  const state = currentViewState();
   const out = new URLSearchParams();
-  if (noFather) out.set('noFather', '1');
-  if (noSon) out.set('noSon', '1');
-  if (translationOnly) out.set('translationOnly', '1');
-  if (refresh) out.set('refresh', '1');
+  if (state.noFather) out.set('noFather', '1');
+  if (state.noSon) out.set('noSon', '1');
+  if (state.translationOnly) out.set('translationOnly', '1');
+  if (state.refresh) out.set('refresh', '1');
   const text = out.toString();
   return text ? `&${text}` : '';
 }
@@ -1809,19 +1991,22 @@ function showExportPreview(tweet, previewBlob, { onConfirm, onError }) {
 }
 
 function showViewer(photos, startIndex, tweet) {
+  if (!photos?.length) return;
   let index = Math.max(0, Math.min(startIndex, photos.length - 1));
   const counter = h('span', { class: 'viewer-counter' });
   const image = h('img', { class: 'viewer-image', alt: '帖子图片' });
-  const prevBtn = h('button', { class: 'viewer-nav viewer-prev', onClick: () => go(-1) }, '‹');
-  const nextBtn = h('button', { class: 'viewer-nav viewer-next', onClick: () => go(1) }, '›');
-  const saveBtn = h('button', { class: 'btn btn-primary' }, '保存 / 分享');
+  const prevBtn = h('button', { class: 'viewer-nav viewer-prev', type: 'button', 'aria-label': '上一张', onClick: () => go(-1) }, '‹');
+  const nextBtn = h('button', { class: 'viewer-nav viewer-next', type: 'button', 'aria-label': '下一张', onClick: () => go(1) }, '›');
+  const saveBtn = h('button', { class: 'btn btn-primary', type: 'button' }, '保存 / 分享');
 
-  const go = (step) => {
-    index = (index + step + photos.length) % photos.length;
+  const show = (next) => {
+    index = (next + photos.length) % photos.length;
     counter.textContent = `${index + 1} / ${photos.length}`;
     const photo = photos[index];
     image.src = proxy(mediaImageUrl(photo));
+    image.alt = photo?.alt || `帖子图片 ${index + 1}`;
   };
+  const go = (step) => show(index + step);
   const save = async () => {
     const photo = photos[index];
     try {
@@ -1851,15 +2036,21 @@ function showViewer(photos, startIndex, tweet) {
     overlay.remove();
     document.body.style.overflow = '';
   };
-  const overlay = h('div', { class: 'viewer-overlay', onClick: (e) => { if (e.target === overlay) close(); } },
-    h('div', { class: 'viewer-bar' }, counter, h('button', { class: 'viewer-close', onClick: close }, '×')),
+  const overlay = h('div', {
+    class: 'viewer-overlay',
+    role: 'dialog',
+    'aria-modal': 'true',
+    'aria-label': '图片查看器',
+    onClick: (e) => { if (e.target === overlay) close(); },
+  },
+    h('div', { class: 'viewer-bar' }, counter, h('button', { class: 'viewer-close', type: 'button', 'aria-label': '关闭查看器', onClick: close }, '×')),
     h('div', { class: 'viewer-stage' }, photos.length > 1 ? prevBtn : null, image, photos.length > 1 ? nextBtn : null),
     h('div', { class: 'viewer-actions' }, saveBtn),
   );
   document.body.append(overlay);
   document.body.style.overflow = 'hidden';
   document.addEventListener('keydown', onKey);
-  go(0);
+  show(index);
 }
 
 /** 服务端代理直出；视频上覆盖真实播放按钮，点击后直接播放。 */
@@ -1871,13 +2062,14 @@ function renderVideoMedia(media, className = '', sensitive = false) {
     preload: 'metadata',
     loop: media.type === 'gif',
     tabindex: '0',
+    'data-media-type': media.type,
     poster: media.thumb ? proxy(mediaImageUrl(media)) : undefined,
     src: videoProxy(media.videoUrl || media.url),
   });
   const play = h('button', {
     class: 'video-play',
     type: 'button',
-    'aria-label': '播放视频',
+    'aria-label': media.type === 'gif' ? '播放 GIF' : '播放视频',
     onClick: (event) => {
       event.preventDefault();
       event.stopPropagation();
@@ -1930,24 +2122,29 @@ function renderCommunityNote(note) {
 
 // ---- 帖子渲染 ----
 function viewToolbar() {
-  const params = new URLSearchParams(location.search);
+  const state = currentViewState();
   const toggles = [
-    ['noFather', '无上文', '不显示父帖（-F）', 'F'],
-    ['noSon', '无引用', '不显示引用子帖（-S）', 'S'],
-    ['translationOnly', '仅译文', '只显示译文，方便存档（-T）', 'T'],
+    ['noFather', 'f', '无上文', '不显示父帖（-F）', 'F'],
+    ['noSon', 's', '无引用', '不显示引用子帖（-S）', 'S'],
+    ['translationOnly', 't', '仅译文', '只显示译文，方便存档（-T）', 'T'],
   ];
-  const chips = toggles.map(([key, label, title, flag]) => h('button', {
+  const toggle = (key, alias) => {
+    const next = new URLSearchParams(location.search);
+    const active = currentViewState()[key];
+    next.delete(key);
+    next.delete(alias);
+    const flags = (next.get('flags') ?? '').toLowerCase().split('').filter((ch) => ch !== alias).join('');
+    if (flags) next.set('flags', flags); else next.delete('flags');
+    if (!active) next.set(key, '1');
+    const query = next.toString();
+    location.href = location.pathname + (query ? `?${query}` : '');
+  };
+  const chips = toggles.map(([key, alias, label, title, flag]) => h('button', {
     type: 'button',
-    class: `view-chip${params.get(key) === '1' ? ' is-active' : ''}`,
+    class: `view-chip${state[key] ? ' is-active' : ''}`,
     title,
-    'aria-pressed': params.get(key) === '1' ? 'true' : 'false',
-    onClick: () => {
-      const next = new URLSearchParams(location.search);
-      if (next.get(key) === '1') next.delete(key);
-      else next.set(key, '1');
-      const query = next.toString();
-      location.href = location.pathname + (query ? `?${query}` : '');
-    },
+    'aria-pressed': state[key] ? 'true' : 'false',
+    onClick: () => toggle(key, alias),
   }, label, h('span', { class: 'view-key' }, `-${flag}`)));
   chips.push(h('button', {
     type: 'button',
@@ -1968,6 +2165,46 @@ function viewToolbar() {
   return h('div', { class: 'view-bar', role: 'group', 'aria-label': '视图选项' }, ...chips);
 }
 
+async function openExportPreview(tweet) {
+  try {
+    let current = window.tweet ?? tweet;
+    if (current.translationPending) {
+      current = await fetchFull(location.pathname).catch(() => current);
+      window.tweet = current;
+    }
+    const previewBlob = await renderImage(current);
+    showExportPreview(current, previewBlob, {
+      onConfirm: async (blobs) => {
+        const ext = blobs[0].type === 'image/jpeg' ? '.jpg' : '.png';
+        const base = imageFilename(current).replace(/\.png$/, '');
+        if (blobs.length === 1 && matchMedia('(pointer: coarse)').matches) {
+          const file = new File([blobs[0]], `${base}${ext}`, { type: blobs[0].type });
+          if (navigator.canShare?.({ files: [file] })) {
+            try {
+              await navigator.share({ files: [file] });
+              return;
+            } catch (error) {
+              if (error?.name === 'AbortError') return;
+            }
+          }
+        }
+        for (const [index, blob] of blobs.entries()) {
+          const filename = `${base}${blobs.length > 1 ? `-${index + 1}` : ''}${ext}`;
+          const href = URL.createObjectURL(blob);
+          const link = h('a', { href, download: filename });
+          document.body.append(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(href), 1000);
+        }
+      },
+      onError: (e) => alert(`生成图片失败：${e.message}`),
+    });
+  } catch (e) {
+    alert(`生成图片失败：${e.message}`);
+  }
+}
+
 function renderTweet(tweet) {
   const linkCard = tweet.linkCard?.url ? tweet.linkCard : null;
   const text = stripLinkCardUrl(decodeEntities(tweet.text), linkCard);
@@ -1975,95 +2212,113 @@ function renderTweet(tweet) {
     ? stripLinkCardUrl(decodeEntities(tweet.translation), linkCard)
     : '';
   const author = tweet.author ?? {};
-  const photos = (tweet.media ?? []).filter((item) => item.type === 'photo');
-  state.photos = photos;
-  let photoIndex = 0;
-
-  const mediaNodes = (tweet.media ?? []).map((media) => {
-    const sensitive = Boolean(tweet.possiblySensitive);
-    if ((media.type === 'video' || media.type === 'gif') && media.videoUrl) {
-      return h('div', { class: 'video-item' },
-        renderVideoMedia(media, '', sensitive),
-        h('a', { class: 'video-download', href: `/api/video?u=${encodeURIComponent(media.downloadUrl || media.videoUrl)}&download=1&name=${encodeURIComponent(videoFilename(tweet))}`, download: videoFilename(tweet) }, '下载视频'),
-      );
-    }
-    const index = photoIndex++;
-    return h('button', { class: `media-item${sensitive ? ' is-sensitive' : ''}`, type: 'button', onClick: () => showViewer(photos, index, tweet) },
-      h('img', { src: proxy(mediaImageUrl(media)), alt: media.alt || '', loading: 'lazy' }),
-      ...mediaChips(media, sensitive));
+  const sensitive = Boolean(tweet.possiblySensitive);
+  const mediaList = tweet.media ?? [];
+  const gallery = mediaList.filter((item) => {
+    const kind = canvasMediaKind(item);
+    if (kind !== 'photo' && item.videoUrl) return false;
+    return Boolean(mediaImageUrl(item));
   });
+  state.photos = gallery;
+
+  const mediaNodes = [];
+  const renderedMedia = [];
+  for (const media of mediaList) {
+    const kind = canvasMediaKind(media);
+    if (kind !== 'photo' && media.videoUrl) {
+      renderedMedia.push(media);
+      mediaNodes.push(h('div', { class: `video-item${kind === 'gif' ? ' video-item--gif' : ''}`, 'data-media-kind': kind },
+        renderVideoMedia(media, '', sensitive),
+        h('a', {
+          class: 'video-download',
+          href: `/api/video?u=${encodeURIComponent(media.downloadUrl || media.videoUrl || media.url)}&download=1&name=${encodeURIComponent(videoFilename(tweet))}`,
+          download: videoFilename(tweet),
+          'aria-label': '下载视频',
+        }, '下载视频'),
+      ));
+      continue;
+    }
+    const imageUrl = mediaImageUrl(media);
+    if (!imageUrl) continue;
+    renderedMedia.push(media);
+    const index = gallery.indexOf(media);
+    mediaNodes.push(h('button', {
+      class: `media-item${sensitive ? ' is-sensitive' : ''}`,
+      type: 'button',
+      'aria-label': `查看图片 ${index + 1}/${gallery.length}`,
+      onClick: () => showViewer(gallery, index, tweet),
+    },
+      h('img', { src: proxy(imageUrl), alt: media.alt || '', loading: 'lazy' }),
+      ...mediaChips(media, sensitive)));
+  }
+  const mediaBlock = renderMediaBlock(renderedMedia, mediaNodes, 'media-main');
 
   const stats = statsFooter(tweet);
-
   const chain = renderParentChain(tweet.parent);
   const trace = tweet.traceId ? h('div', { class: 'card-trace', title: '解析日志编号' }, `#${tweet.traceId}`) : null;
+  const quote = renderQuoteCard(tweet.quote);
+  const quoteOmitted = tweet.quoteOmitted > 0 && tweet.quote
+    ? h('p', { class: 'quote-omitted-note muted small' }, `另有 ${tweet.quoteOmitted} 层引用未显示`)
+    : null;
+  const handle = authorHandle(author);
+  const shareUrl = tweetShareUrl(tweet);
+  const exportBtn = h('button', {
+    class: 'btn btn-primary fab js-export',
+    type: 'button',
+    title: '导出成图片（-P）',
+    'aria-label': '导出图片',
+    onClick: () => openExportPreview(tweet),
+  }, downloadIcon(), h('span', { class: 'action-label' }, '导出图片'));
+  const originalLink = h('a', {
+    class: 'btn btn-ghost fab',
+    href: shareUrl,
+    target: '_blank',
+    rel: 'noreferrer noopener',
+    title: '查看原帖',
+    'aria-label': '查看原帖',
+  }, linkIcon(), h('span', { class: 'action-label' }, '查看原帖'));
+  const copyBtn = h('button', {
+    class: 'btn btn-ghost fab js-copy',
+    type: 'button',
+    title: '复制原帖链接',
+    'aria-label': '复制原帖链接',
+    onClick: () => copyTweetLink(shareUrl, copyBtn),
+  }, copyIcon(), h('span', { class: 'action-label' }, '复制链接'));
+
   return h('div', { class: 'thread-wrap' },
     viewToolbar(),
-    chain.length ? h('div', { class: 'thread' }, ...chain) : null,
-    h('article', { class: 'card card-main' },
-    h('header', { class: 'head' },
-      author.avatar ? h('img', { class: 'avatar', src: proxy(author.avatar), alt: author.name ?? '' })
-        : h('div', { class: 'avatar avatar-fallback' }, (author.name ?? '?').slice(0, 1)),
-      h('div', { class: 'author' },
-        h('div', { class: 'name' }, author.name ?? '', author.verified ? h('span', { class: 'verified', title: '已认证' }, '✔') : null),
-        h('div', { class: 'handle muted' }, `@${author.screenName ?? ''}`),
+    h('div', { class: 'content-grid' },
+      h('div', { class: 'main-col' },
+        chain.length ? h('div', { class: 'thread' }, ...chain) : null,
+        h('article', { class: 'card card-main' },
+          h('header', { class: 'head' },
+            author.avatar ? h('img', { class: 'avatar', src: proxy(author.avatar), alt: authorDisplayName(author) })
+              : h('div', { class: 'avatar avatar-fallback' }, authorInitial(author)),
+            h('div', { class: 'author' },
+              h('div', { class: 'name' }, authorDisplayName(author), author.verified ? h('span', { class: 'verified', title: '已认证' }, '✔') : null),
+              handle ? h('div', { class: 'handle muted' }, handle) : null,
+            ),
+          ),
+          tweet.translationPending ? h('div', { class: 'pending muted small', role: 'status' }, '译文补全中…') : null,
+          translationBlock(translation, translationIsPartial(tweet)),
+          originalBlock(text, Boolean(translation)),
+          mediaBlock,
+          renderLinkCard(linkCard),
+          renderArticle(tweet.article),
+          renderPoll(tweet.poll),
+          renderCommunityNote(tweet.communityNote),
+          tweet.possiblySensitive && !mediaNodes.length ? h('p', { class: 'sensitive-note' }, '此帖被标记为敏感内容') : null,
+          quote,
+          quoteOmitted,
+          stats,
+        ),
+        trace,
+      ),
+      h('aside', { class: 'side-rail', 'aria-label': '原帖信息与操作' },
+        renderQrCard(tweet),
+        h('div', { class: 'side-actions' }, exportBtn, originalLink, copyBtn),
       ),
     ),
-    tweet.translationPending ? h('div', { class: 'pending muted small' }, '译文补全中…') : null,
-    translationBlock(translation, translationIsPartial(tweet)),
-    originalBlock(text, Boolean(translation)),
-    mediaNodes.length ? h('div', { class: 'media' }, ...mediaNodes) : null,
-    renderLinkCard(linkCard),
-    renderArticle(tweet.article),
-    renderPoll(tweet.poll),
-    renderCommunityNote(tweet.communityNote),
-    tweet.possiblySensitive && !mediaNodes.length ? h('p', { class: 'sensitive-note' }, '此帖被标记为敏感内容') : null,
-    renderQuoteCard(tweet.quote),
-      stats,
-      h('div', { class: 'float-actions' },
-        h('button', { class: 'btn btn-primary fab js-export', title: '导出成图片', 'aria-label': '导出成图片', onClick: async () => {
-          try {
-            let current = window.tweet ?? tweet;
-            if (current.translationPending) {
-              current = await fetchFull(location.pathname).catch(() => current);
-              window.tweet = current;
-            }
-            const previewBlob = await renderImage(current);
-            showExportPreview(current, previewBlob, {
-              onConfirm: async (blobs) => {
-                const ext = blobs[0].type === 'image/jpeg' ? '.jpg' : '.png';
-                const base = imageFilename(current).replace(/\.png$/, '');
-                if (blobs.length === 1 && matchMedia('(pointer: coarse)').matches) {
-                  const file = new File([blobs[0]], `${base}${ext}`, { type: blobs[0].type });
-                  if (navigator.canShare?.({ files: [file] })) {
-                    try {
-                      await navigator.share({ files: [file] });
-                      return;
-                    } catch (error) {
-                      if (error?.name === 'AbortError') return;
-                    }
-                  }
-                }
-                for (const [index, blob] of blobs.entries()) {
-                  const filename = `${base}${blobs.length > 1 ? `-${index + 1}` : ''}${ext}`;
-                  const href = URL.createObjectURL(blob);
-                  const link = h('a', { href, download: filename });
-                  document.body.append(link);
-                  link.click();
-                  link.remove();
-                  setTimeout(() => URL.revokeObjectURL(href), 1000);
-                }
-              },
-              onError: (e) => alert(`生成图片失败：${e.message}`),
-            });
-          } catch (e) {
-            alert(`生成图片失败：${e.message}`);
-          }
-        } }, downloadIcon()),
-        h('a', { class: 'btn btn-ghost fab', href: safeHttpUrl(tweet.url) || `https://x.com/${tweet.author?.screenName ?? 'i'}/status/${tweet.id}`, target: '_blank', rel: 'noreferrer', title: '查看原帖', 'aria-label': '查看原帖' }, linkIcon()),
-      ),
-    ),
-    trace,
   );
 }
 let cardRevision = 0;
