@@ -73,6 +73,8 @@ node scripts/deploy.mjs --replace
 - `DEPLOY_NOTES.md` 只写**本次**部署的更新、修复和移除项；部署脚本把它作为 `DEPLOY_NOTES` 注入应用，并把已发送的条目记到 `.deploy-notes-sent`，发送前剔除重复条目，因此更新日志不会跨版本重复。应用启动后向 UID `946019147` 发送一次本次更新与部署信息（地址、build），并通过 `/api/health` 的 `deployLog` 暴露发送状态。
 - 部署脚本修复了旧 `BUILD` 变量覆盖新构建号的问题，并注入 `PUBLIC_DIR`、`FONT_FILE`、`FONT_FILE_SEMIBOLD`、`DEPLOY_LOG_CHAT`、`DEPLOY_NOTES`，不恢复已废弃的 Telegraph/Node 变量。
 - `--replace` 会删除并重建同名应用，保留 Bot token 和自定义域名，但不重新申请证书；新端点先作为 `PUBLIC_ASSET_BASE`/`TELEGRAM_PUBLIC_BASE`，重启后生效。
+- 部署脚本设置 webhook 时默认 `drop_pending_updates: false`，不会丢弃待处理的 Telegram 更新；仅在显式设置 `CLOADY_DROP_PENDING_UPDATES=1` 或 `true`（忽略大小写/空白）时才清空，无需再手工包装 `fetch`。
+- Go 部署的 `build` 是打包内容（`go/`、`public/`、字体等）的稳定 sha256 前 12 位（`go-...`），可用 `BUILD_ID` 覆盖。
 - 部署后校验 `/api/version` 的 `build`；`fixx.cc.cd` 的 TLS 证书仍需单独恢复。
 
 ## 主题

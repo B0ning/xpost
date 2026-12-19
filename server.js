@@ -1016,7 +1016,12 @@ server.listen(PORT, HOST, () => {
     .catch(() => console.warn('[card] renderer unavailable'));
 });
   if (TG_TOKEN && TG_BASE) {
-    setWebhook({ token: TG_TOKEN, base: TG_BASE, secret: webhookSecret(TG_TOKEN) })
+    setWebhook({
+      token: TG_TOKEN,
+      base: TG_BASE,
+      secret: webhookSecret(TG_TOKEN),
+      dropPendingUpdates: ['1', 'true'].includes(String(process.env.CLOADY_DROP_PENDING_UPDATES ?? '').trim().toLowerCase()),
+    })
       .then(() => console.log('[telegram] webhook configured'))
       .catch((e) => console.warn(`[telegram] webhook setup failed: ${e.message}`));
   }

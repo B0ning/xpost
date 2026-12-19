@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { zipSync } from 'fflate';
+import { collectPackageFiles, dropPendingUpdatesEnabled, goBuildId, packageInclude } from './deploy-lib.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const API = process.env.CLOADY_API ?? 'https://cloady.com/api';
@@ -16,6 +17,7 @@ const env = process.env.CLOADY_ENV ?? 'production';
 const region = process.env.CLOADY_REGION ?? 'jpn1';
 const port = Number(process.env.CLOADY_PORT ?? (goRuntime ? 3000 : 8787));
 const replace = process.argv.includes('--replace') || process.env.CLOADY_REPLACE === '1';
+const dropPendingUpdates = dropPendingUpdatesEnabled();
 const log = (...args) => console.log('[deploy]', ...args);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -129,9 +131,11 @@ if (!token) {
   process.exit(1);
 }
 
-// 与服务端 /api/version 的 BUILD 算法一致：相关源文件内容 sha256 前 12 位。
+// Go 部署使用打包内容哈希：同输入稳定，go/、public/、字体等变化会改变 build。
+const include = packageInclude(goRuntime);
+const files = collectPackageFiles(repo, include);
 const BUILD = goRuntime
-  ? (process.env.BUILD_ID ?? `go-${Date.now().toString(36)}`)
+  ? goBuildId(files, process.env.BUILD_ID)
   : (() => {
       const hash = crypto.createHash('sha256');
       for (const file of ['server.js', 'lib/twitter.js', 'lib/translate.js', 'lib/page.js', 'lib/media-urls.js', 'lib/telegram.js', 'lib/rich-message.js', 'lib/image-host.js', 'lib/server-card.js', 'lib/card-worker.js', 'public/tweet.js', 'public/style.css', 'public/tweet.html', 'public/index.html', 'package.json', 'package-lock.json', 'assets/fonts/NotoSansSC.ttf']) {
@@ -256,32 +260,7 @@ if (existing && !replace) {
   process.exit(2);
 }
 
-// ---- 打包（server.js / lib / public / package.json / package-lock.json）----
-const include = goRuntime
-  ? ['Dockerfile', 'go', 'public',
-    'assets/fonts/PingFangSC-Medium.ttf', 'assets/fonts/PingFangSC-Semibold.ttf',
-    'assets/fonts/NotoSansSC-Medium.ttf',
-    'assets/fonts/NotoSansKR-Regular.ttf', 'assets/fonts/NotoSansArabic-Regular.ttf',
-    'assets/fonts/NotoSansThai-Regular.ttf', 'assets/fonts/NotoSansDevanagari-Regular.ttf',
-    'assets/fonts/NotoSansKannada-Regular.ttf', 'assets/fonts/NotoEmoji-Regular.ttf']
-  : ['server.js', 'lib', 'public', 'assets', 'package.json', 'package-lock.json'];
-const files = {};
-for (const item of include) {
-  const full = path.join(repo, item);
-  if (!fs.existsSync(full)) continue;
-  const stat = fs.statSync(full);
-  if (stat.isFile()) files[item] = new Uint8Array(fs.readFileSync(full));
-  else {
-    const walk = (dir, prefix = '') => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const child = path.join(dir, entry.name);
-        if (entry.isDirectory()) walk(child, `${prefix}${entry.name}/`);
-        else files[`${prefix}${entry.name}`] = new Uint8Array(fs.readFileSync(child));
-      }
-    };
-    walk(full, item.endsWith('/') ? item : `${item}/`);
-  }
-}
+// ---- 打包（使用上方已收集的 include/files）----
 const zip = zipSync(files, { level: 6 });
 log(`打包：${Object.keys(files).length} 个文件，${(zip.length / 1024).toFixed(1)} KB，build=${BUILD}`);
 
@@ -456,7 +435,7 @@ if (botToken) {
         url: `${publicBase}/tg/webhook`,
         secret_token: secret,
         allowed_updates: ['inline_query', 'callback_query', 'chosen_inline_result', 'message'],
-        drop_pending_updates: true,
+        drop_pending_updates: dropPendingUpdates,
       }),
       signal: AbortSignal.timeout(20_000),
     });

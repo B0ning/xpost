@@ -15,6 +15,9 @@ import {
   setWebhook, handleInlineUpdate, handleChosenInlineResult, handleCallbackQuery, handleMessageUpdate,
 } from '../lib/telegram.js';
 import { startMockUpstream, getFreePort } from './mock-upstream.mjs';
+import {
+  collectPackageFiles, dropPendingUpdatesEnabled, goBuildId, hashPackageFiles, packageInclude,
+} from '../scripts/deploy-lib.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -935,9 +938,10 @@ test('setWebhook 订阅 chosen_inline_result 并沿用同一 secret', async () =
   const config = webhookConfig({ token: 'test-token', base: 'https://xpost.cloady.io/' });
   assert.equal(config.url, 'https://xpost.cloady.io/tg/webhook');
   assert.deepEqual(config.allowed_updates, ['inline_query', 'callback_query', 'chosen_inline_result', 'message']);
-  assert.equal(config.drop_pending_updates, true);
+  assert.equal(config.drop_pending_updates, false);
   assert.equal(config.secret_token, webhookSecret('test-token'));
   assert.equal(webhookConfig({ token: 'test-token', base: 'https://x', secret: 's3cret' }).secret_token, 's3cret');
+  assert.equal(webhookConfig({ token: 'test-token', base: 'https://x', dropPendingUpdates: true }).drop_pending_updates, true);
 
   let captured = null;
   await setWebhook({
@@ -951,6 +955,41 @@ test('setWebhook 订阅 chosen_inline_result 并沿用同一 secret', async () =
   assert.equal(captured.token, 'test-token');
   assert.equal(captured.method, 'setWebhook');
   assert.deepEqual(captured.payload.allowed_updates, ['inline_query', 'callback_query', 'chosen_inline_result', 'message']);
+  assert.equal(captured.payload.drop_pending_updates, false);
+});
+
+test('部署脚本仅在显式开关下丢弃待处理更新', () => {
+  assert.equal(dropPendingUpdatesEnabled({}), false);
+  assert.equal(dropPendingUpdatesEnabled({ CLOADY_DROP_PENDING_UPDATES: '0' }), false);
+  assert.equal(dropPendingUpdatesEnabled({ CLOADY_DROP_PENDING_UPDATES: '' }), false);
+  assert.equal(dropPendingUpdatesEnabled({ CLOADY_DROP_PENDING_UPDATES: '1' }), true);
+  assert.equal(dropPendingUpdatesEnabled({ CLOADY_DROP_PENDING_UPDATES: 'true' }), true);
+});
+
+test('Go 部署 include 打包断言包含运行时与字体且不混入旧 Node 入口', () => {
+  const files = collectPackageFiles(ROOT, packageInclude(true));
+  for (const file of [
+    'Dockerfile', 'go/go.mod', 'go/cmd/xpostd/main.go', 'public/index.html',
+    'assets/fonts/PingFangSC-Medium.ttf', 'assets/fonts/PingFangSC-Semibold.ttf',
+    'assets/fonts/NotoEmoji-Regular.ttf',
+  ]) {
+    assert.ok(file in files, `Go 部署包缺少 ${file}`);
+  }
+  assert.ok(!('server.js' in files), 'Go 部署包不应包含旧 server.js');
+});
+
+test('Go build 标识来自稳定的打包内容哈希', () => {
+  const files = {
+    'go/main.go': new TextEncoder().encode('package main'),
+    'public/tweet.js': new TextEncoder().encode('const version = 1;'),
+  };
+  const first = goBuildId(files, '');
+  assert.match(first, /^go-[0-9a-f]{12}$/);
+  assert.equal(hashPackageFiles(files), hashPackageFiles({ ...files }));
+  assert.equal(goBuildId({ ...files }, ''), first);
+  assert.notEqual(goBuildId({ ...files, 'go/main.go': new TextEncoder().encode('package main ') }, ''), first);
+  assert.notEqual(goBuildId({ ...files, 'public/tweet.js': new TextEncoder().encode('const version = 2;') }, ''), first);
+  assert.equal(goBuildId(files, 'custom-build'), 'custom-build');
 });
 
 test('server webhook 分发 chosen_inline_result', () => {

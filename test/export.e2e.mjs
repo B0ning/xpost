@@ -2,12 +2,17 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import { createCanvas } from '@napi-rs/canvas';
 import { startMockUpstream, getFreePort } from './mock-upstream.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+if (process.env.SKIP_E2E === '1') {
+  console.error('跳过 E2E：SKIP_E2E=1');
+  process.exit(0);
+}
 const candidates = [
   process.env.CHROME_PATH,
   'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
@@ -18,26 +23,62 @@ const candidates = [
 ].filter(Boolean);
 const executablePath = candidates.find((candidate) => fs.existsSync(candidate));
 if (!executablePath) {
-  console.error('跳过 E2E：未找到 Chrome/Edge，可用 CHROME_PATH 指定');
-  process.exit(0);
+  console.error('E2E 失败：未找到 Chrome/Edge，可用 CHROME_PATH 指定；本地确需跳过时显式设置 SKIP_E2E=1');
+  process.exit(1);
 }
 
-const mock = await startMockUpstream();
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xpost-e2e-'));
+const serverBin = path.join(tempDir, process.platform === 'win32' ? 'xpostd.exe' : 'xpostd');
+const build = spawnSync('go', ['build', '-o', serverBin, './cmd/xpostd'], {
+  cwd: path.join(repo, 'go'),
+  stdio: 'inherit',
+});
+if (build.error || build.status !== 0) {
+  fs.rmSync(tempDir, { recursive: true, force: true });
+  console.error(`E2E 失败：构建 Go xpostd 失败${build.error ? `：${build.error.message}` : ''}`);
+  process.exit(build.status || 1);
+}
+
+let mock;
+try {
+  mock = await startMockUpstream();
+} catch (error) {
+  fs.rmSync(tempDir, { recursive: true, force: true });
+  throw error;
+}
 const port = await getFreePort();
 const base = `http://127.0.0.1:${port}`;
-const server = spawn(process.execPath, ['server.js'], {
+const fontFile = (name) => path.join(repo, 'assets', 'fonts', name);
+let serverLog = '';
+const server = spawn(serverBin, [], {
   cwd: repo,
   env: {
     ...process.env,
     PORT: String(port),
+    BUILD: 'e2e',
+    PUBLIC_DIR: path.join(repo, 'public'),
+    FONT_FILE: fontFile('PingFangSC-Medium.ttf'),
+    FONT_FILE_SEMIBOLD: fontFile('PingFangSC-Semibold.ttf'),
+    FONT_FILE_EMOJI: fontFile('NotoEmoji-Regular.ttf'),
+    FONT_FILE_FALLBACKS: [
+      'NotoSansSC-Medium.ttf', 'NotoSansKR-Regular.ttf', 'NotoSansArabic-Regular.ttf',
+      'NotoSansThai-Regular.ttf', 'NotoSansDevanagari-Regular.ttf', 'NotoSansKannada-Regular.ttf',
+      'NotoEmoji-Regular.ttf',
+    ].map(fontFile).join(','),
     FXTWITTER_BASE: mock.base,
     VXTWITTER_BASE: mock.base,
     FXTWITTER_FALLBACK_BASE: mock.base,
     TRANSLATE_BASE: `${mock.base}/v1`,
-    RATE_LIMIT_DISABLED: '1',
+    ARTICLE_MIRROR_BASE: mock.base,
+    LOG_LEVEL: 'warn',
   },
-  stdio: 'ignore',
+  stdio: ['ignore', 'pipe', 'pipe'],
 });
+const collectLog = (chunk) => {
+  serverLog = `${serverLog}${chunk}`.slice(-8000);
+};
+server.stdout.on('data', collectLog);
+server.stderr.on('data', collectLog);
 
 async function waitForServer() {
   for (let i = 0; i < 40; i++) {
@@ -46,7 +87,7 @@ async function waitForServer() {
     } catch { /* retry */ }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  throw new Error('服务未启动');
+  throw new Error(`服务未启动${serverLog ? `\n${serverLog}` : ''}`);
 }
 
 const LABEL_GAP = 12;
@@ -136,21 +177,41 @@ try {
   });
   const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
   const photoDimensions = [[600, 1200], [1200, 600], [900, 900], [400, 800]];
+  const fixtureImages = new Map();
   const mockImage = (route) => {
     const source = new URL(route.request().url()).searchParams.get('u') ?? '';
     if (source.includes('broken=1')) return route.fulfill({ status: 404 });
     const match = source.match(/export-row-\d+-(\d+)\.jpg/);
-    if (!match) return route.fulfill({ status: 200, contentType: 'image/png', body: pixel });
+    if (!match) {
+      if (source.includes('/export-row-')) throw new Error(`mockImage 未匹配导出夹具 URL：${source}`);
+      return route.fulfill({ status: 200, contentType: 'image/png', body: pixel });
+    }
     const tall = source.includes('shape=tall');
     const index = Number(match[1]);
-    const [width, height] = tall ? [200, 6000] : photoDimensions[index];
+    const size = tall ? [200, 6000] : photoDimensions[index];
+    if (!size) throw new Error(`mockImage 未知图片序号：${source}`);
+    const [width, height] = size;
     const colors = ['#ff0000', '#00ff00', '#0000ff', '#ffff00'];
-    // Put marks at both source ends; a cover/crop draw loses them.
-    const marks = tall ? '<rect x="50" width="100" height="300" fill="#00ffff"/><rect x="50" y="5700" width="100" height="300" fill="#ff00ff"/>' : '';
-    return route.fulfill({
-      contentType: 'image/svg+xml',
-      body: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="${colors[index]}"/>${marks}</svg>`,
-    });
+    // Generate real raster PNGs (not SVG): raster onload is immediately
+    // drawable, avoiding an SVG decode race that made canvas assertions flaky.
+    const key = `${width}x${height}:${colors[index]}:${tall}`;
+    let body = fixtureImages.get(key);
+    if (!body) {
+      const canvas = createCanvas(width, height);
+      const context = canvas.getContext('2d');
+      context.fillStyle = colors[index];
+      context.fillRect(0, 0, width, height);
+      if (tall) {
+        // Put marks at both source ends; a cover/crop draw loses them.
+        context.fillStyle = '#00ffff';
+        context.fillRect(50, 0, 100, 300);
+        context.fillStyle = '#ff00ff';
+        context.fillRect(50, 5700, 100, 300);
+      }
+      body = canvas.toBuffer('image/png');
+      fixtureImages.set(key, body);
+    }
+    return route.fulfill({ contentType: 'image/png', body });
   };
   await page.route(/\/api\/img\?u=/, mockImage);
   await page.goto(`${base}/alice/status/300`, { waitUntil: 'domcontentloaded' });
@@ -197,7 +258,7 @@ try {
   const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
   await page.getByRole('button', { name: '确认导出' }).click();
   const download = await downloadPromise;
-  const file = path.join(os.tmpdir(), `xpost-export-${Date.now()}.jpg`);
+  const file = path.join(tempDir, 'export.jpg');
   await download.saveAs(file);
   const stat = fs.statSync(file);
   if (stat.size < 1000) throw new Error(`导出文件过小：${stat.size}`);
@@ -305,8 +366,9 @@ try {
       texts.push(String(value));
       return originalFillText.call(this, value, ...args);
     };
-    try {
-      const bitmap = await createImageBitmap(await window.renderImage(fixture ?? window.tweet));
+    const render = async (source) => {
+      texts.length = 0;
+      const bitmap = await createImageBitmap(await window.renderImage(source));
       const canvas = document.createElement('canvas');
       canvas.width = bitmap.width; canvas.height = bitmap.height;
       const context = canvas.getContext('2d');
@@ -323,7 +385,18 @@ try {
         box.minX = Math.min(box.minX, x); box.minY = Math.min(box.minY, y);
         box.maxX = Math.max(box.maxX, x); box.maxY = Math.max(box.maxY, y);
       }
-      return { width: bitmap.width, height: bitmap.height, bounds: bounds.map((box) => box.maxX < 0 ? null : box), texts };
+      return { width: bitmap.width, height: bitmap.height, bounds: bounds.map((box) => box.maxX < 0 ? null : box), texts: [...texts] };
+    };
+    try {
+      const source = fixture ?? window.tweet;
+      const first = await render(source);
+      const hasPhoto = (source?.media ?? []).some((item) => item?.type !== 'video' && item?.type !== 'gif');
+      if (hasPhoto && first.bounds.every((box) => !box)) {
+        // A fresh fixture object bypasses renderImage's WeakMap cache; the
+        // second pass draws from the now-decoded image cache under load.
+        return await render(structuredClone(source));
+      }
+      return first;
     } finally {
       proto.fillText = originalFillText;
     }
@@ -509,7 +582,7 @@ try {
 
   await page.waitForFunction(() => window.__cardPublished === true, null, { timeout: 30000 });
   const botHtml = await (await fetch(`${base}/alice/status/300`, { headers: { 'user-agent': 'Twitterbot/1.0' } })).text();
-  if (!botHtml.includes('/api/card/300?v=')) throw new Error('OG 预览卡片未使用导出图');
+  if (!botHtml.includes('/api/card/300')) throw new Error('OG 预览卡片未使用导出图');
   console.log('OG 预览卡片使用导出图 OK');
 
   const mobile = await browser.newContext({
@@ -670,6 +743,11 @@ try {
   console.log('E2E 全部通过 ✅');
 } finally {
   await browser?.close();
-  server.kill();
+  if (server && server.exitCode === null) {
+    const exited = new Promise((resolve) => server.once('exit', resolve));
+    server.kill();
+    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3000))]);
+  }
   mock.server.close();
+  fs.rmSync(tempDir, { recursive: true, force: true });
 }

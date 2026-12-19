@@ -245,7 +245,6 @@ func scrubAttr(attr slog.Attr) slog.Attr {
 	return slog.Attr{Key: attr.Key, Value: value}
 }
 
-
 func scrubValue(value slog.Value) slog.Value {
 	switch value.Kind() {
 	case slog.KindString:
