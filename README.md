@@ -72,7 +72,10 @@ node scripts/deploy.mjs --replace
 
 - `DEPLOY_NOTES.md` 只写**本次**部署的更新、修复和移除项；部署脚本把它作为 `DEPLOY_NOTES` 注入应用，并把已发送的条目记到 `.deploy-notes-sent`，发送前剔除重复条目，因此更新日志不会跨版本重复。应用启动后向 UID `946019147` 发送一次本次更新与部署信息（地址、build），并通过 `/api/health` 的 `deployLog` 暴露发送状态。
 - 部署脚本修复了旧 `BUILD` 变量覆盖新构建号的问题，并注入 `PUBLIC_DIR`、`FONT_FILE`、`FONT_FILE_SEMIBOLD`、`DEPLOY_LOG_CHAT`、`DEPLOY_NOTES`，不恢复已废弃的 Telegraph/Node 变量。
-- `--replace` 会删除并重建同名应用，保留 Bot token 和自定义域名，但不重新申请证书；新端点先作为 `PUBLIC_ASSET_BASE`/`TELEGRAM_PUBLIC_BASE`，重启后生效。
+- `--replace` 会删除并重建同名应用，保留 Bot token、自定义域名和加密 provider 配置，但不重新申请证书；新端点先作为 `PUBLIC_ASSET_BASE`/`TELEGRAM_PUBLIC_BASE`，重启后生效。
+- Go 部署包包含 `docker-compose.yml`，创建应用时声明持久卷 `xpost-provider-data:/data`（Cloady 的卷只在创建时固定，删除应用会永久删除卷/数据）。`PROVIDER_STORE_PATH` 默认 `/data/providers.json`；已有自定义值时保留，但必须位于 `/data/` 下，否则脚本在删除旧应用前中止。
+- `--replace` 在删除旧应用前通过 Cloady 卷凭据（S3）读取旧应用实际路径（已有变量优先，否则默认 `/data/providers.json`，不受本地新路径覆盖影响）下的加密 `providers.json`/`.bak`，保存到本地 `data/provider-backups/<app>/`（已忽略、0600）；创建新应用和持久卷后恢复到新应用的 `PROVIDER_STORE_PATH`，重启并校验对象可读且摘要一致（不打印内容）。旧卷找不到任何 provider 文件时默认 fail closed、不删除旧应用；确认首次迁移需显式设置 `CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP=1`（或提供 `CLOADY_PROVIDER_BACKUP_FILE`）。若删除后创建/恢复失败，本地加密备份会保留，可使用 `CLOADY_PROVIDER_BACKUP_FILE=<providers.json>` 重新执行恢复。
+- 只读演练：`node scripts/deploy.mjs --replace --dry-run`（仅查询 workspace/卷，不上传、不删除、不创建）。
 - 部署脚本设置 webhook 时默认 `drop_pending_updates: false`，不会丢弃待处理的 Telegram 更新；仅在显式设置 `CLOADY_DROP_PENDING_UPDATES=1` 或 `true`（忽略大小写/空白）时才清空，无需再手工包装 `fetch`。
 - Go 部署的 `build` 是打包内容（`go/`、`public/`、字体等）的稳定 sha256 前 12 位（`go-...`），可用 `BUILD_ID` 覆盖。
 - 部署后校验 `/api/version` 的 `build`；`fixx.cc.cd` 的 TLS 证书仍需单独恢复。

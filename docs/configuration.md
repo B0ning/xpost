@@ -43,6 +43,14 @@
 | `PUBLIC_ASSET_BASE` | `TELEGRAM_PUBLIC_BASE` | 覆盖卡片/媒体基址；适合 CDN 或独立域名 |
 | `IMGBB_API_KEY` | 空 | 导出图上传 ImgBB 的 key；缺失时回退 Uguu/Catbox |
 
+### Provider 配置存储
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PROVIDER_STORE_PATH` | `/data/providers.json` | AI Provider 加密配置文件路径；必须位于 `docker-compose.yml` 声明的 `/data` 持久卷内。部署脚本在无自定义值时写入该默认值 |
+| `PROVIDER_CONFIG_KEY` | 无（secret） | Provider 文件 AES-256-GCM 密钥，32 字节 base64；现有应用的该变量会作为 secret 保留，本地环境提供时会注入为新应用的 secret（不打印） |
+| `ALLOW_PRIVATE_AI_BASE` | 未设置 | `1` 或 `true` 时允许本地/私网 OpenAI 兼容端点（链路本地仍拒绝） |
+
 ### 部署脚本（Cloady）
 
 | 变量 | 默认值 | 说明 |
@@ -58,6 +66,9 @@
 | `CLOADY_MEMORY` | 现有值或 `1` | 内存规格（平台单位） |
 | `CLOADY_PUBLIC_BASE` | 空（使用本次部署的新端点） | bot 的公网基址；填有有效证书的稳定域名时才应覆盖 |
 | `CLOADY_REPLACE` | 未设置 | `1` 等价于 `--replace` |
+| `CLOADY_DRY_RUN` | 未设置 | `1` 等价于 `--dry-run`：只读打印迁移计划后退出 |
+| `CLOADY_PROVIDER_BACKUP_FILE` | 空 | 显式指定本地加密 `providers.json` 备份用于新卷恢复（失败重试/回滚） |
+| `CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP` | 未设置 | `1` 或 `true` 时允许旧卷没有 `providers.json` 而继续首次部署；默认 fail closed 不删除旧应用 |
 
 ## Token 与密钥
 
@@ -79,27 +90,33 @@ CLOADY_TOKEN=$(cat .cloady-token) npm run deploy -- --replace
 说明：
 
 - 当前应用来源是 **upload**，所以更新必须 `--replace`。
-- `--replace` 会先读取现有应用的变量（secret 会 reveal）和自定义域名，然后删除旧应用、上传新包、创建同名应用，再恢复变量和域名。
-- 删除重建会清空容器内 `data/`：导出卡缓存会丢失；它是可重建数据。
+- `--replace` 会先读取现有应用的变量（secret 会 reveal）和自定义域名；Go 部署还会在删除前只读查询旧卷并导出加密 provider 配置。旧应用没有 `PROVIDER_STORE_PATH` 变量时按默认 `/data/providers.json` 读取；本地 env 自定义路径只用于重建后的新应用。
+- Cloady API/文档事实：卷、服务与数据在创建时固定，`DELETE /apps/{app}` 会永久删除数据/卷；`DeployAppBody` 没有附加卷字段；备份 API 只能恢复**当前**应用的卷，不能跨重建恢复；卷凭据 API `GET /keys?volume=<name>&kind=volume|service` 提供 S3/SFTP 访问。
+- 因此 Go 上传包带 `docker-compose.yml`，在新应用创建时声明 `xpost-provider-data:/data`；脚本在删除前用 S3 读取旧持久卷（或旧服务文件系统 `data/`）的 `providers.json`/`.bak`，写入本地 `data/provider-backups/<app>/`（已忽略、0600，内容不打印），新应用创建并运行后上传到新 `/data` 卷、读回校验摘要，再重启并做最终可读校验。
+- 旧卷没有找到 `providers.json` 时默认 fail closed、不删除旧应用；确认首次部署需显式设置 `CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP=1` 或提供 `CLOADY_PROVIDER_BACKUP_FILE`。此后 `PROVIDER_STORE_PATH` 下的文件在每次 `--replace` 中保留。
+- 删除重建仍会清空容器内可重建缓存（导出卡缓存等）；只有 `/data` 持久卷和脚本恢复的 provider 文件会保留。
 - 域名恢复不会重新申请证书。
 - 创建新应用后，部署脚本把 `TELEGRAM_PUBLIC_BASE` 设为 `CLOADY_PUBLIC_BASE` 或本次新端点，然后重启 `app` 服务并等待 `startedAt` 变化，确保卡片 URL 和 webhook 使用新地址。
 - 如果应用来源是 git，`npm run deploy` 会自动原地 redeploy，无需 `--replace`；但当前项目不是这条路径。
+- 只读演练：`CLOADY_TOKEN=$(cat .cloady-token) CLOADY_APP=xpost CLOADY_RUNTIME=go CLOADY_PORT=3000 CLOADY_REGION=usw1 node scripts/deploy.mjs --replace --dry-run`。不会上传/删除/创建任何资源。
+- 失败回滚：删除前检查（卷匹配、S3 读取、路径校验）失败时旧应用不动；删除后创建/恢复失败时本地加密备份保留，修好后可用 `CLOADY_PROVIDER_BACKUP_FILE=data/provider-backups/<app>/providers.json` 重新执行 `--replace`。
 
 ### 部署脚本做了什么
 
-1. 计算源码 `build`：`server.js`、`lib/*`、`public/*`、`package.json`、`package-lock.json`、`NotoSansSC.ttf` 的 sha256 前 12 位。
-2. 打包 `server.js`、`lib/`、`public/`、`assets/`、`package.json`、`package-lock.json`。
-3. 上传 zip，创建/重建应用，启动命令 `node server.js`。
-4. 注入 `HOST=0.0.0.0`、`PORT`、`NODE_ENV=production`。
-5. 创建后写入 `TELEGRAM_PUBLIC_BASE`；如果本地有 `TELEGRAM_BOT_TOKEN`，同时写入 bot token。
-6. 重启 `app` 服务，等待 `/api/version` 的 `startedAt` 变化；恢复自定义域名。
-7. 如果本地有 bot token，设置 webhook（`allowed_updates: inline_query, callback_query, chosen_inline_result, message`）；最后轮询 `/api/version` 校验 build。
+1. 计算源码 `build`：Go 用打包内容哈希；Node 用相关文件 sha256 前 12 位。Go 包包含 `Dockerfile`、`docker-compose.yml`、`go/`、`public/` 与字体。
+2. 上传 zip，创建/重建应用；Go 由 compose 声明 `/data` 持久卷。
+3. 旧应用存在时读取变量（secret reveal）与域名；Go 另在删除前备份旧卷里的加密 `providers.json`/`.bak` 到本地。
+4. 创建新应用后（Go）等待 `/data` 持久卷就绪、恢复 provider 文件并读回校验；写入 `PROVIDER_STORE_PATH`（无自定义时 `/data/providers.json`）、`TELEGRAM_PUBLIC_BASE` 等变量。
+5. 重启 `app` 服务，等待 `/api/version` 的 `startedAt` 变化；恢复自定义域名。
+6. 如果本地有 bot token，设置 webhook（`allowed_updates: inline_query, callback_query, chosen_inline_result, message`）；轮询 `/api/version` 校验 build。
+7. Go 最终通过 Cloady 卷凭据读回 `providers.json`/`.bak` 校验存在、可读与摘要一致（不打印内容，无旧文件时校验持久卷存在）。
 
 部署中止条件：
 
 - 缺少 `CLOADY_TOKEN`。
 - 目标是 upload 来源但没有 `--replace`。
 - 目标应用和本地环境都没有 `TELEGRAM_BOT_TOKEN`。
+- Go 的 `PROVIDER_STORE_PATH` 不在 `/data/` 持久卷内，或旧应用没有匹配卷导致无法确认 provider 配置安全。
 - 8 分钟内未达到 `running`。
 - 线上 `build` 不匹配。
 
