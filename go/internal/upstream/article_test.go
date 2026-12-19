@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -134,6 +135,30 @@ func TestResolveArticleIDRejectsOversizedMirror(t *testing.T) {
 	server := fake.server(t)
 	if _, err := fake.client(server).ResolveArticleID(context.Background(), testArticleID); err == nil {
 		t.Fatal("a response over the byte cap must not resolve")
+	}
+}
+
+func TestResolveArticleIDSearchFetchFailureIsFetch(t *testing.T) {
+	fake := &articleMirrorFake{
+		searchCode: http.StatusForbidden,
+		page:       `<p>no results for this search</p>`,
+	}
+	server := fake.server(t)
+	_, err := fake.client(server).ResolveArticleID(context.Background(), testArticleID)
+	if !errors.Is(err, ErrFetch) || errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want ErrFetch when search fails transiently", err)
+	}
+}
+
+func TestResolveArticleIDRealNotFoundStaysNotFound(t *testing.T) {
+	fake := &articleMirrorFake{
+		searchCode: http.StatusNotFound,
+		page:       `<p>no results for this search</p>`,
+	}
+	server := fake.server(t)
+	_, err := fake.client(server).ResolveArticleID(context.Background(), testArticleID)
+	if !errors.Is(err, ErrNotFound) || errors.Is(err, ErrFetch) {
+		t.Fatalf("err = %v, want ErrNotFound for a real 404", err)
 	}
 }
 

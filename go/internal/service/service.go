@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"xpost/internal/logging"
@@ -22,10 +23,13 @@ var (
 )
 
 type Config struct {
-	Upstream    *upstream.Client
-	Translator  *translate.Translator
-	BaseTTL     time.Duration
-	FullTTL     time.Duration
+	Upstream   *upstream.Client
+	Translator *translate.Translator
+	BaseTTL    time.Duration
+	FullTTL    time.Duration
+	// PartialTTL bounds how long a Full result missing translation, quote or
+	// parent enrichment is reused before those subtasks are retried.
+	PartialTTL  time.Duration
 	MaxCache    int
 	FullBudget  time.Duration
 	QuoteDepth  int
@@ -49,8 +53,9 @@ type Service struct {
 }
 
 type cacheEntry struct {
-	tweet *model.Tweet
-	at    time.Time
+	tweet   *model.Tweet
+	at      time.Time
+	partial bool
 }
 
 type baseCall struct {
@@ -60,9 +65,10 @@ type baseCall struct {
 }
 
 type fullCall struct {
-	done  chan struct{}
-	tweet *model.Tweet
-	err   error
+	done    chan struct{}
+	tweet   *model.Tweet
+	err     error
+	partial bool
 }
 
 type articleEntry struct {
@@ -76,6 +82,9 @@ func New(cfg Config) *Service {
 	}
 	if cfg.FullTTL <= 0 {
 		cfg.FullTTL = 10 * time.Minute
+	}
+	if cfg.PartialTTL <= 0 {
+		cfg.PartialTTL = 30 * time.Second
 	}
 	if cfg.MaxCache <= 0 {
 		cfg.MaxCache = 1000
@@ -176,21 +185,29 @@ func (s *Service) Invalidate(id string) {
 	s.articleMu.Unlock()
 }
 
-// CachedFull returns a fully parsed post without touching the network. The
-// Telegram inline handler uses it to answer with the final Rich Message (and no
-// temporary button) when the post was already parsed.
+// CachedFull returns a cached full parse without touching the network.
+// Entries missing enrichment are only reused within PartialTTL, so callers
+// see them briefly without treating them as complete for FullTTL.
 func (s *Service) CachedFull(id string) *model.Tweet {
 	s.fullMu.Lock()
 	defer s.fullMu.Unlock()
 	hit, ok := s.fullEntries[id]
-	if !ok || time.Since(hit.at) >= s.cfg.FullTTL {
+	if !ok {
+		return nil
+	}
+	ttl := s.cfg.FullTTL
+	if hit.partial {
+		ttl = s.cfg.PartialTTL
+	}
+	if time.Since(hit.at) >= ttl {
 		return nil
 	}
 	return clone(hit.tweet)
 }
 
 func (s *Service) Full(ctx context.Context, id string) (*model.Tweet, error) {
-	return s.full(ctx, id, s.cfg.ParentDepth, map[string]bool{})
+	tweet, _, err := s.full(ctx, id, s.cfg.ParentDepth, map[string]bool{})
+	return tweet, err
 }
 
 // Present returns the tweet as one view should display it. Thread pruning and
@@ -339,21 +356,27 @@ func (s *Service) attachParents(ctx context.Context, tweet *model.Tweet, depth i
 	s.attachParents(ctx, parent, depth-1, seen)
 }
 
-func (s *Service) full(ctx context.Context, id string, parentDepth int, seen map[string]bool) (*model.Tweet, error) {
+func (s *Service) full(ctx context.Context, id string, parentDepth int, seen map[string]bool) (*model.Tweet, bool, error) {
 	s.fullMu.Lock()
-	if hit, ok := s.fullEntries[id]; ok && time.Since(hit.at) < s.cfg.FullTTL {
-		s.fullMu.Unlock()
-		logging.Debug(ctx, "full cache hit", "id", id)
-		return clone(hit.tweet), nil
+	if hit, ok := s.fullEntries[id]; ok {
+		ttl := s.cfg.FullTTL
+		if hit.partial {
+			ttl = s.cfg.PartialTTL
+		}
+		if time.Since(hit.at) < ttl {
+			s.fullMu.Unlock()
+			logging.Debug(ctx, "full cache hit", "id", id, "partial", hit.partial)
+			return clone(hit.tweet), hit.partial, nil
+		}
 	}
 	if call, ok := s.fullFlight[id]; ok {
 		s.fullMu.Unlock()
 		select {
 		case <-call.done:
-			logging.Debug(ctx, "full shared", "id", id)
-			return clone(call.tweet), call.err
+			logging.Debug(ctx, "full shared", "id", id, "partial", call.partial)
+			return clone(call.tweet), call.partial, call.err
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 	}
 	call := &fullCall{done: make(chan struct{})}
@@ -361,12 +384,12 @@ func (s *Service) full(ctx context.Context, id string, parentDepth int, seen map
 	s.fullMu.Unlock()
 
 	started := time.Now()
-	tweet, err := s.buildFull(ctx, id, parentDepth, seen)
+	tweet, partial, err := s.buildFull(ctx, id, parentDepth, seen)
 	s.fullMu.Lock()
 	if err == nil {
-		s.storeFullLocked(id, tweet)
+		s.storeFullLocked(id, tweet, partial)
 	}
-	call.tweet, call.err = tweet, err
+	call.tweet, call.err, call.partial = tweet, err, partial
 	delete(s.fullFlight, id)
 	close(call.done)
 	s.fullMu.Unlock()
@@ -375,21 +398,22 @@ func (s *Service) full(ctx context.Context, id string, parentDepth int, seen map
 		quote, parent, translated = tweet.Quote != nil, tweet.Parent != nil, tweet.Translation != ""
 	}
 	logging.Debug(ctx, "full parsed", "id", id, "quote", quote, "parent", parent,
-		"translated", translated, "duration_ms", time.Since(started).Milliseconds(), "err", err)
-	return clone(tweet), err
+		"translated", translated, "partial", partial, "duration_ms", time.Since(started).Milliseconds(), "err", err)
+	return clone(tweet), partial, err
 }
 
-func (s *Service) buildFull(parent context.Context, id string, parentDepth int, seen map[string]bool) (*model.Tweet, error) {
+func (s *Service) buildFull(parent context.Context, id string, parentDepth int, seen map[string]bool) (*model.Tweet, bool, error) {
 	ctx, cancel := context.WithTimeout(parent, s.cfg.FullBudget)
 	defer cancel()
 	base, err := s.Base(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	tweet := clone(base)
 	seen[id] = true
 	trace.Log(ctx, "language", "lang=%s translate=%v", tweet.Lang,
 		translate.ShouldTranslate(tweet.Text, tweet.Lang))
+	var partial atomic.Bool
 	var wg sync.WaitGroup
 
 	if s.cfg.Translator != nil && translate.ShouldTranslate(tweet.Text, tweet.Lang) {
@@ -400,6 +424,7 @@ func (s *Service) buildFull(parent context.Context, id string, parentDepth int, 
 				tweet.Translation = translation
 				trace.Log(ctx, "translate", "main ok runes=%d", len([]rune(translation)))
 			} else {
+				partial.Store(true)
 				trace.Log(ctx, "translate", "main failed: %v", err)
 			}
 		}()
@@ -411,8 +436,12 @@ func (s *Service) buildFull(parent context.Context, id string, parentDepth int, 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			s.enrichQuote(ctx, tweet, s.cfg.QuoteDepth)
-			s.translateQuoteTree(ctx, tweet)
+			if !s.enrichQuote(ctx, tweet, s.cfg.QuoteDepth) {
+				partial.Store(true)
+			}
+			if !s.translateQuoteTree(ctx, tweet) {
+				partial.Store(true)
+			}
 		}()
 	}
 
@@ -420,46 +449,57 @@ func (s *Service) buildFull(parent context.Context, id string, parentDepth int, 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if parent, err := s.full(ctx, tweet.ReplyingTo.ID, parentDepth-1, seen); err == nil {
-				tweet.Parent = parent
+			parentTweet, parentPartial, err := s.full(ctx, tweet.ReplyingTo.ID, parentDepth-1, seen)
+			if err != nil {
+				partial.Store(true)
+				return
+			}
+			tweet.Parent = parentTweet
+			if parentPartial {
+				partial.Store(true)
 			}
 		}()
 	}
 
 	wg.Wait()
-	return tweet, nil
+	return tweet, partial.Load(), nil
 }
 
-func (s *Service) enrichQuote(ctx context.Context, tweet *model.Tweet, depth int) {
+func (s *Service) enrichQuote(ctx context.Context, tweet *model.Tweet, depth int) bool {
 	cursor := tweet
 	seen := map[string]bool{}
 	for level := 0; level < depth && cursor.Quote != nil; level++ {
 		current := cursor.Quote
 		if current.ID == "" || seen[current.ID] {
-			return
+			return true
 		}
 		seen[current.ID] = true
 		raw, err := s.cfg.Upstream.FetchStatus(ctx, current.ID)
 		if err != nil {
-			return
+			return false
 		}
 		full := model.Normalize(raw)
 		full.Translation = current.Translation
 		cursor.Quote = full
 		cursor = full
 	}
+	return true
 }
 
-func (s *Service) translateQuoteTree(ctx context.Context, tweet *model.Tweet) {
+func (s *Service) translateQuoteTree(ctx context.Context, tweet *model.Tweet) bool {
+	ok := true
 	cursor := tweet.Quote
 	for level := 0; cursor != nil && level < s.cfg.QuoteDepth; level++ {
 		if s.cfg.Translator != nil && cursor.Text != "" && cursor.Translation == "" && translate.ShouldTranslate(cursor.Text, cursor.Lang) {
 			if translation, err := s.cfg.Translator.Translate(ctx, cursor.Text); err == nil {
 				cursor.Translation = translation
+			} else {
+				ok = false
 			}
 		}
 		cursor = cursor.Quote
 	}
+	return ok
 }
 
 func (s *Service) resolveArticle(ctx context.Context, articleID string) (string, error) {
@@ -474,18 +514,18 @@ func (s *Service) resolveArticle(ctx context.Context, articleID string) (string,
 	s.articleMu.Unlock()
 
 	id, err := s.cfg.Upstream.ResolveArticleID(ctx, articleID)
-	s.articleMu.Lock()
-	if len(s.article) > 200 {
-		for key := range s.article {
-			delete(s.article, key)
-			break
-		}
-	}
-	s.article[articleID] = articleEntry{id: id, at: time.Now()}
-	s.articleMu.Unlock()
 	if err != nil {
+		if !errors.Is(err, upstream.ErrNotFound) {
+			return "", err
+		}
+		s.articleMu.Lock()
+		s.storeArticleLocked(articleID, "")
+		s.articleMu.Unlock()
 		return "", ErrNotFound
 	}
+	s.articleMu.Lock()
+	s.storeArticleLocked(articleID, id)
+	s.articleMu.Unlock()
 	return id, nil
 }
 
@@ -499,14 +539,24 @@ func (s *Service) storeBaseLocked(id string, tweet *model.Tweet) {
 	s.base[id] = cacheEntry{tweet: clone(tweet), at: time.Now()}
 }
 
-func (s *Service) storeFullLocked(id string, tweet *model.Tweet) {
+func (s *Service) storeFullLocked(id string, tweet *model.Tweet, partial bool) {
 	if len(s.fullEntries) >= s.cfg.MaxCache {
 		for key := range s.fullEntries {
 			delete(s.fullEntries, key)
 			break
 		}
 	}
-	s.fullEntries[id] = cacheEntry{tweet: clone(tweet), at: time.Now()}
+	s.fullEntries[id] = cacheEntry{tweet: clone(tweet), at: time.Now(), partial: partial}
+}
+
+func (s *Service) storeArticleLocked(articleID, id string) {
+	if len(s.article) > 200 {
+		for key := range s.article {
+			delete(s.article, key)
+			break
+		}
+	}
+	s.article[articleID] = articleEntry{id: id, at: time.Now()}
 }
 
 // TranslateArticle fills Article.Translation on demand. Long-form posts are where
