@@ -449,6 +449,234 @@ func TestArticleLinkLeavesNoDoubleBlankParagraph(t *testing.T) {
 	}
 }
 
+// A pure article carrier's body is only the article URL, which the article
+// block owns. The author separator must not be doubled before the block.
+func TestArticleCarrierHasSingleAuthorGap(t *testing.T) {
+	const articleID = "2120892917719961600"
+	tweet := &model.Tweet{
+		ID: "1", URL: "https://x.com/waveking1314/status/1",
+		Text:   "https://x.com/i/article/" + articleID,
+		Author: model.Author{Name: "WaveKing", ScreenName: "waveking1314"},
+		Article: &model.Article{
+			ID: articleID, Title: "如何用 Fable 5.2 全天候开发交易策略",
+			Body: []model.ArticleBlock{
+				{Type: "p", Text: "第一段"},
+				{Type: "heading", Text: "小标题"},
+				{Type: "list", Text: "项一"},
+			},
+		},
+	}
+	html := BuildWith(tweet, Options{})
+	want := `<p><b>WaveKing (@waveking1314)</b></p><p>&nbsp;</p><blockquote><p><b>长文章</b></p>`
+	if !strings.Contains(html, want) {
+		t.Fatalf("author/article separator wrong: %s", html)
+	}
+	if strings.Contains(html, "<p>&nbsp;</p><p>&nbsp;</p>") {
+		t.Fatalf("article carrier doubled the blank paragraph: %s", html)
+	}
+	for _, block := range []string{
+		`<p>第一段</p>`, `<h4>小标题</h4>`, `<ul><li>项一</li></ul>`,
+		`全文：<a href="https://x.com/i/article/` + articleID + `">x.com</a>`,
+	} {
+		if !strings.Contains(html, block) {
+			t.Fatalf("article block %q missing: %s", block, html)
+		}
+	}
+}
+
+// When the post still has body text after the article URL is stripped, the
+// article keeps its normal one-paragraph gap from that body.
+func TestArticleBodyKeepsSingleGap(t *testing.T) {
+	tweet := &model.Tweet{
+		ID: "1", URL: "https://x.com/a/status/1",
+		Text:   "正文内容 https://x.com/i/article/9",
+		Author: model.Author{Name: "A", ScreenName: "a"},
+		Article: &model.Article{
+			ID: "9", Title: "文", Body: []model.ArticleBlock{{Type: "p", Text: "文章正文"}},
+		},
+	}
+	html := BuildWith(tweet, Options{})
+	if !strings.Contains(html, `<p>正文内容</p><p>&nbsp;</p><blockquote><p><b>长文章</b></p>`) {
+		t.Fatalf("body/article separator wrong: %s", html)
+	}
+	if strings.Contains(html, `<p>正文内容</p><blockquote>`) {
+		t.Fatalf("body/article separator missing: %s", html)
+	}
+	if strings.Contains(html, "<p>&nbsp;</p><p>&nbsp;</p>") {
+		t.Fatalf("body/article doubled the blank paragraph: %s", html)
+	}
+}
+
+// With no author line, the article block still starts from a single blank
+// paragraph and keeps its content.
+func TestArticleCarrierWithoutAuthor(t *testing.T) {
+	const articleID = "9"
+	tweet := &model.Tweet{
+		ID: "1", URL: "https://x.com/i/status/1",
+		Text: "https://x.com/i/article/" + articleID,
+		Article: &model.Article{
+			ID: articleID, Title: "文章", Body: []model.ArticleBlock{{Type: "p", Text: "文章正文"}},
+		},
+	}
+	html := BuildWith(tweet, Options{})
+	want := `<details><summary>点我看全文</summary><p>&nbsp;</p><blockquote><p><b>长文章</b></p>`
+	if !strings.Contains(html, want) {
+		t.Fatalf("authorless article separator wrong: %s", html)
+	}
+	if strings.Contains(html, "<p>&nbsp;</p><p>&nbsp;</p>") {
+		t.Fatalf("authorless article doubled the blank paragraph: %s", html)
+	}
+	for _, block := range []string{
+		`<h3><a href="https://x.com/i/article/9">文章</a></h3>`,
+		`<p>文章正文</p>`,
+		`全文：<a href="https://x.com/i/article/9">x.com</a>`,
+	} {
+		if !strings.Contains(html, block) {
+			t.Fatalf("authorless article block %q missing: %s", block, html)
+		}
+	}
+}
+
+// Media written after the author line needs its own gap before the article;
+// omitting that media reuses the author line's separator instead of adding one.
+func TestMediaBeforeArticleGap(t *testing.T) {
+	newTweet := func() *model.Tweet {
+		return &model.Tweet{
+			ID: "1", URL: "https://x.com/a/status/1",
+			Author:  model.Author{Name: "A", ScreenName: "a"},
+			Media:   []model.Media{{Type: "photo", URL: "https://pbs.twimg.com/media/a.jpg"}},
+			Article: &model.Article{ID: "9", Title: "文章", Body: []model.ArticleBlock{{Type: "p", Text: "文章正文"}}},
+		}
+	}
+	t.Run("media included", func(t *testing.T) {
+		html := BuildWith(newTweet(), Options{IncludeMedia: true})
+		want := `<figure><img src="https://pbs.twimg.com/media/a.jpg"/></figure><p>&nbsp;</p><blockquote><p><b>长文章</b></p>`
+		if !strings.Contains(html, want) {
+			t.Fatalf("media/article separator wrong: %s", html)
+		}
+		if strings.Contains(html, "<p>&nbsp;</p><p>&nbsp;</p>") {
+			t.Fatalf("media/article doubled the blank paragraph: %s", html)
+		}
+	})
+	t.Run("media omitted", func(t *testing.T) {
+		html := BuildWith(newTweet(), Options{IncludeMedia: false})
+		want := `<p><b>A (@a)</b></p><p>&nbsp;</p><blockquote><p><b>长文章</b></p>`
+		if !strings.Contains(html, want) {
+			t.Fatalf("media-omitted article separator wrong: %s", html)
+		}
+		if strings.Contains(html, "<figure>") || strings.Contains(html, "pbs.twimg.com/media/a.jpg") {
+			t.Fatalf("media omitted option still rendered media: %s", html)
+		}
+		if strings.Contains(html, "<p>&nbsp;</p><p>&nbsp;</p>") {
+			t.Fatalf("media-omitted article doubled the blank paragraph: %s", html)
+		}
+	})
+}
+
+// A body containing only whitespace around the article URL collapses away and
+// must not add a second blank paragraph before the article block.
+func TestWhitespaceArticleCarrierHasSingleGap(t *testing.T) {
+	tweet := &model.Tweet{
+		ID: "1", URL: "https://x.com/a/status/1",
+		Text:   "\n  \nhttps://x.com/i/article/9\n \n",
+		Author: model.Author{Name: "A", ScreenName: "a"},
+		Article: &model.Article{
+			ID: "9", Title: "文章", Body: []model.ArticleBlock{{Type: "p", Text: "文章正文"}},
+		},
+	}
+	html := BuildWith(tweet, Options{})
+	want := `<p><b>A (@a)</b></p><p>&nbsp;</p><blockquote><p><b>长文章</b></p>`
+	if !strings.Contains(html, want) {
+		t.Fatalf("whitespace article separator wrong: %s", html)
+	}
+	if strings.Contains(html, "<p>&nbsp;</p><p>&nbsp;</p>") {
+		t.Fatalf("whitespace article doubled the blank paragraph: %s", html)
+	}
+	if !strings.Contains(html, `<h3><a href="https://x.com/i/article/9">文章</a></h3>`) ||
+		!strings.Contains(html, `<p>文章正文</p>`) {
+		t.Fatalf("whitespace article content missing: %s", html)
+	}
+}
+
+// Article blocks in parent and quote context follow the same single-gap rule.
+func TestContextArticleGaps(t *testing.T) {
+	article := func(id, title string) *model.Article {
+		return &model.Article{
+			ID: id, Title: title,
+			Body: []model.ArticleBlock{{Type: "p", Text: title + "正文"}},
+		}
+	}
+	for _, tc := range []struct {
+		name                  string
+		parentText, quoteText string
+		wantParent, wantQuote string
+	}{
+		{
+			name:       "article only",
+			parentText: "https://x.com/i/article/8",
+			quoteText:  "https://x.com/i/article/9",
+			wantParent: `<p><b>⤷ 上文 1 · Parent (@parent)</b></p><p>&nbsp;</p><blockquote><p><b>长文章</b></p>`,
+			wantQuote:  `<p><b>⤷ 引用 1 · Quote (@quote)</b></p><p>&nbsp;</p><blockquote><p><b>长文章</b></p>`,
+		},
+		{
+			name:       "body and article",
+			parentText: "父帖正文 https://x.com/i/article/8",
+			quoteText:  "引用正文 https://x.com/i/article/9",
+			wantParent: `<p>父帖正文</p><p>&nbsp;</p><blockquote><p><b>长文章</b></p>`,
+			wantQuote:  `<p>引用正文</p><p>&nbsp;</p><blockquote><p><b>长文章</b></p>`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tweet := &model.Tweet{
+				ID: "1", Text: "主帖", Author: model.Author{Name: "Main", ScreenName: "main"},
+				Parent: &model.Tweet{
+					ID: "2", Text: tc.parentText, Author: model.Author{Name: "Parent", ScreenName: "parent"},
+					Article: article("8", "父文章"),
+				},
+				Quote: &model.Tweet{
+					ID: "3", Text: tc.quoteText, Author: model.Author{Name: "Quote", ScreenName: "quote"},
+					Article: article("9", "引文章"),
+				},
+			}
+			html := BuildWith(tweet, Options{})
+			for _, want := range []string{tc.wantParent, tc.wantQuote} {
+				if !strings.Contains(html, want) {
+					t.Fatalf("context article separator missing %q: %s", want, html)
+				}
+			}
+			if strings.Contains(html, "<p>&nbsp;</p><p>&nbsp;</p>") {
+				t.Fatalf("context article doubled the blank paragraph: %s", html)
+			}
+		})
+	}
+}
+
+// Safe mode also uses the author paragraph as the article gap instead of
+// emitting two consecutive blank paragraphs.
+func TestSafeArticleCarrierHasSingleGap(t *testing.T) {
+	const articleID = "9"
+	tweet := &model.Tweet{
+		ID: "1", URL: "https://x.com/a/status/1",
+		Text:   "https://x.com/i/article/" + articleID,
+		Author: model.Author{Name: "A", ScreenName: "a"},
+		Article: &model.Article{
+			ID: articleID, Title: "文章", Body: []model.ArticleBlock{{Type: "p", Text: "正文"}},
+		},
+	}
+	html := BuildWith(tweet, Options{Safe: true})
+	want := `<p><b>A (@a)</b></p><p>&nbsp;</p><p><b>长文章</b></p>`
+	if !strings.Contains(html, want) {
+		t.Fatalf("safe author/article separator wrong: %s", html)
+	}
+	if strings.Contains(html, "<p>&nbsp;</p><p>&nbsp;</p>") {
+		t.Fatalf("safe article doubled the blank paragraph: %s", html)
+	}
+	if !strings.Contains(html, `<b><a href="https://x.com/i/article/9">文章</a></b>`) ||
+		!strings.Contains(html, `<p>正文</p>`) {
+		t.Fatalf("safe article content lost: %s", html)
+	}
+}
+
 // An article link renders the article itself: title above the fold, the full
 // body inside it, and the carrying post under it. No export card, no media.
 func TestBuildArticleOnlyStructure(t *testing.T) {
