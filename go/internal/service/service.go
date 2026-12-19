@@ -3,7 +3,9 @@ package service
 import (
 	"context"
 	"errors"
+	"hash/fnv"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,9 +39,11 @@ type Config struct {
 }
 
 type Service struct {
-	// translateMu serializes lazy article translation; the tweet it lives on is a
-	// shared cache entry, not a per-request copy.
-	translateMu sync.Mutex
+	// translateMu guards the per-article translation flight and result maps only;
+	// translation work runs outside it so different articles proceed in parallel.
+	translateMu      sync.Mutex
+	translateCalls   map[articleTranslateKey]*articleTranslateCall
+	translateResults map[articleTranslateKey]articleTranslation
 
 	cfg         Config
 	baseMu      sync.Mutex
@@ -76,6 +80,23 @@ type articleEntry struct {
 	at time.Time
 }
 
+type articleTranslateKey struct {
+	id  string
+	sig string
+	ptr *model.Article
+}
+
+type articleTranslation struct {
+	blocks []model.ArticleBlock
+	title  string
+}
+
+type articleTranslateCall struct {
+	done   chan struct{}
+	owner  *model.Article
+	result articleTranslation
+}
+
 func New(cfg Config) *Service {
 	if cfg.BaseTTL <= 0 {
 		cfg.BaseTTL = 10 * time.Minute
@@ -103,7 +124,9 @@ func New(cfg Config) *Service {
 	return &Service{
 		cfg: cfg, base: map[string]cacheEntry{}, baseFlight: map[string]*baseCall{},
 		fullEntries: map[string]cacheEntry{}, fullFlight: map[string]*fullCall{},
-		article: map[string]articleEntry{},
+		article:          map[string]articleEntry{},
+		translateCalls:   map[articleTranslateKey]*articleTranslateCall{},
+		translateResults: map[articleTranslateKey]articleTranslation{},
 	}
 }
 
@@ -565,7 +588,9 @@ func (s *Service) storeArticleLocked(articleID, id string) {
 //
 // The article is filled through a local copy and published with one assignment,
 // so a reader never observes a half-translated article and two concurrent callers
-// cannot race on the same struct.
+// cannot race on the same struct. Concurrent callers for the same article share
+// one in-flight translation, while different articles proceed in parallel;
+// completed results are reused across clones of the same article.
 func (s *Service) TranslateArticle(ctx context.Context, article *model.Article) {
 	s.translateArticleWithin(ctx, article, 0)
 }
@@ -587,13 +612,131 @@ func (s *Service) translateArticleWithin(ctx context.Context, article *model.Art
 		ctx, cancel = context.WithTimeout(ctx, budget)
 		defer cancel()
 	}
-	// Serialize per article: concurrent callers would otherwise write the same
-	// struct, and the cached tweet is shared between the inline and chat paths.
-	s.translateMu.Lock()
-	defer s.translateMu.Unlock()
-	if len(article.Translation) == len(article.Body) && article.TranslatedTitle != "" {
+	key := articleTranslateKeyFor(article)
+	for {
+		s.translateMu.Lock()
+		if articleTranslationComplete(article) {
+			s.translateMu.Unlock()
+			return
+		}
+		if result, ok := s.translateResults[key]; ok {
+			applyArticleTranslation(article, result)
+			s.translateMu.Unlock()
+			return
+		}
+		if call, ok := s.translateCalls[key]; ok {
+			s.translateMu.Unlock()
+			select {
+			case <-call.done:
+				s.translateMu.Lock()
+				if articleTranslationComplete(article) {
+					s.translateMu.Unlock()
+					return
+				}
+				if result, ok := s.translateResults[key]; ok {
+					applyArticleTranslation(article, result)
+					s.translateMu.Unlock()
+					return
+				}
+				if _, newer := s.translateCalls[key]; newer {
+					s.translateMu.Unlock()
+					continue
+				}
+				if call.owner != article {
+					applyArticleTranslation(article, call.result)
+				}
+				s.translateMu.Unlock()
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+		call := &articleTranslateCall{done: make(chan struct{}), owner: article}
+		s.translateCalls[key] = call
+		s.translateMu.Unlock()
+
+		result := s.translateArticleContent(ctx, article)
+		complete := articleTranslationResultComplete(article, result)
+		s.translateMu.Lock()
+		applyArticleTranslation(article, result)
+		call.result = result
+		if complete {
+			s.storeArticleTranslationLocked(key, result)
+		}
+		if s.translateCalls[key] == call {
+			delete(s.translateCalls, key)
+			close(call.done)
+		}
+		s.translateMu.Unlock()
 		return
 	}
+}
+
+func articleTranslateKeyFor(article *model.Article) articleTranslateKey {
+	if id := strings.TrimSpace(article.ID); id != "" {
+		hash := fnv.New64a()
+		_, _ = hash.Write([]byte(article.Title))
+		for _, block := range article.Body {
+			_, _ = hash.Write([]byte{0})
+			_, _ = hash.Write([]byte(block.Type))
+			_, _ = hash.Write([]byte{0})
+			_, _ = hash.Write([]byte(block.Text))
+		}
+		return articleTranslateKey{id: id, sig: strconv.FormatUint(hash.Sum64(), 16)}
+	}
+	return articleTranslateKey{ptr: article}
+}
+
+func articleTranslationComplete(article *model.Article) bool {
+	return articleTranslationResultComplete(article, articleTranslation{
+		blocks: article.Translation,
+		title:  article.TranslatedTitle,
+	})
+}
+
+func articleTranslationResultComplete(article *model.Article, result articleTranslation) bool {
+	if len(result.blocks) != len(article.Body) {
+		return false
+	}
+	if translate.ShouldTranslate(article.Title, "") && strings.TrimSpace(result.title) == "" {
+		return false
+	}
+	for index, block := range article.Body {
+		if !translate.ShouldTranslate(block.Text, "") {
+			continue
+		}
+		translated := strings.TrimSpace(result.blocks[index].Text)
+		if translated == "" || translated == block.Text {
+			return false
+		}
+	}
+	return true
+}
+
+func applyArticleTranslation(article *model.Article, result articleTranslation) {
+	if len(result.blocks) != len(article.Body) {
+		return
+	}
+	article.Translation = append([]model.ArticleBlock(nil), result.blocks...)
+	if result.title != "" {
+		article.TranslatedTitle = result.title
+	}
+}
+
+func (s *Service) storeArticleTranslationLocked(key articleTranslateKey, result articleTranslation) {
+	if key.ptr != nil {
+		return
+	}
+	if len(s.translateResults) >= 200 {
+		for existing := range s.translateResults {
+			delete(s.translateResults, existing)
+			break
+		}
+	}
+	s.translateResults[key] = result
+}
+
+func (s *Service) translateArticleContent(ctx context.Context, article *model.Article) articleTranslation {
 	body := article.Body
 	title := article.Title
 	translated := make([]model.ArticleBlock, len(body))
@@ -608,7 +751,11 @@ func (s *Service) translateArticleWithin(ctx context.Context, article *model.Art
 		wg.Add(1)
 		go func(i int, source, kind string) {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() { <-sem }()
 			output, err := s.cfg.Translator.Translate(ctx, source)
 			if err != nil || output == "" {
@@ -621,7 +768,11 @@ func (s *Service) translateArticleWithin(ctx context.Context, article *model.Art
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() { <-sem }()
 			if output, err := s.cfg.Translator.Translate(ctx, title); err == nil && output != "" {
 				translatedTitle = output
@@ -629,10 +780,7 @@ func (s *Service) translateArticleWithin(ctx context.Context, article *model.Art
 		}()
 	}
 	wg.Wait()
-	article.Translation = translated
-	if translatedTitle != "" {
-		article.TranslatedTitle = translatedTitle
-	}
+	return articleTranslation{blocks: translated, title: translatedTitle}
 }
 
 func NeedsMore(tweet *model.Tweet) bool {
