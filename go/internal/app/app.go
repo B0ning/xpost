@@ -1071,51 +1071,71 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 	s.flights[key] = call
 	s.cardMu.Unlock()
 
-	// One deadline covers the slot wait, parse/fallback, article translation,
-	// media fetches and rendering/encoding for this request.
-	ctx, cancel := context.WithTimeout(parent, s.cardTimeout())
-	defer cancel()
-	if err := s.acquireCardSlot(ctx); err != nil {
-		s.cardMu.Lock()
-		call.entry, call.err = nil, err
-		delete(s.flights, key)
-		close(call.done)
-		s.cardMu.Unlock()
-		s.metrics.cardsFailed.Add(1)
-		return nil, err
-	}
-	defer s.releaseCardSlot()
-	var entry *cardEntry
-	var err error
-	if policy == linkPanel {
-		entry, err = s.renderLinkPanel(ctx, id, root)
-	} else {
-		entry, err = s.renderCard(ctx, id, view, policy)
-	}
-	if err != nil {
-		s.metrics.cardsFailed.Add(1)
-		// A later request may have a cached thread with richer metadata for
-		// this owner. An earlier miss must not prevent it from rendering.
-		if policy != linkPanel {
-			s.rememberFailure(key, err)
+	// The shared flight is detached from the first caller's cancellation so
+	// other waiters can still receive the card. It stays bounded by the total
+	// card deadline and releases its slot without that caller.
+	opCtx, opCancel := context.WithTimeout(context.WithoutCancel(parent), s.cardTimeout())
+	callerCtx, callerCancel := context.WithTimeout(parent, s.cardTimeout())
+	defer callerCancel()
+	go func() {
+		defer opCancel()
+		if err := s.acquireCardSlot(opCtx); err != nil {
+			s.metrics.cardsFailed.Add(1)
+			s.cardMu.Lock()
+			call.entry, call.err = nil, err
+			if s.flights[key] == call {
+				delete(s.flights, key)
+				close(call.done)
+			}
+			s.cardMu.Unlock()
+			return
 		}
-	} else {
-		s.metrics.cardsDone.Add(1)
-	}
-
-	s.cardMu.Lock()
-	if err == nil {
-		if existing, ok := cache[key]; ok && existing.at.After(entry.at) {
-			entry = existing
+		defer s.releaseCardSlot()
+		var entry *cardEntry
+		var err error
+		if policy == linkPanel {
+			entry, err = s.renderLinkPanel(opCtx, id, root)
 		} else {
-			putCardCacheEntry(cache, key, entry, maxEntries, maxBytes, time.Now())
+			entry, err = s.renderCard(opCtx, id, view, policy)
 		}
+		if err != nil {
+			s.metrics.cardsFailed.Add(1)
+			// A later request may have a cached thread with richer metadata for
+			// this owner. An earlier miss must not prevent it from rendering.
+			if policy != linkPanel {
+				s.rememberFailure(key, err)
+			}
+		} else {
+			s.metrics.cardsDone.Add(1)
+		}
+
+		s.cardMu.Lock()
+		if err == nil {
+			if existing, ok := cache[key]; ok && existing.at.After(entry.at) {
+				entry = existing
+			} else {
+				putCardCacheEntry(cache, key, entry, maxEntries, maxBytes, time.Now())
+			}
+		}
+		call.entry, call.err = entry, err
+		if s.flights[key] == call {
+			delete(s.flights, key)
+			close(call.done)
+		}
+		s.cardMu.Unlock()
+	}()
+
+	select {
+	case <-call.done:
+		return call.entry, call.err
+	case <-callerCtx.Done():
+		if errors.Is(callerCtx.Err(), context.DeadlineExceeded) && parent.Err() == nil {
+			// The shared flight uses the same card budget; wait for its cleanup
+			// so the slot and flight are released before returning the timeout.
+			<-call.done
+		}
+		return nil, callerCtx.Err()
 	}
-	call.entry, call.err = entry, err
-	delete(s.flights, key)
-	close(call.done)
-	s.cardMu.Unlock()
-	return entry, err
 }
 
 func (s *server) cardTimeout() time.Duration {
