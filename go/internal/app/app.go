@@ -80,15 +80,18 @@ type Config struct {
 	PublicDir      string
 	AllowedHosts   map[string]struct{}
 	UpstreamClient *http.Client
-	StartedAt      time.Time
-	Tweets         *service.Service
-	Cards          *card.Renderer
-	CardTimeout    time.Duration
-	PublicBase     string
-	TelegramToken  string
-	Traces         *trace.Store
-	DeployLogChat  string
-	DeployNotes    string
+	// VideoClient streams long video bodies; it keeps transport timeouts but
+	// deliberately has no whole-request Timeout.
+	VideoClient   *http.Client
+	StartedAt     time.Time
+	Tweets        *service.Service
+	Cards         *card.Renderer
+	CardTimeout   time.Duration
+	PublicBase    string
+	TelegramToken string
+	Traces        *trace.Store
+	DeployLogChat string
+	DeployNotes   string
 }
 
 func ConfigFromEnv() Config {
@@ -98,28 +101,14 @@ func ConfigFromEnv() Config {
 	}
 	port := env("PORT", "3000")
 	return Config{
-		Port:         port,
-		Build:        env("BUILD", "dev"),
-		Version:      env("VERSION", "0.1.0"),
-		PublicDir:    strings.TrimSpace(os.Getenv("PUBLIC_DIR")),
-		AllowedHosts: hosts,
-		UpstreamClient: &http.Client{
-			Timeout: 15 * time.Second,
-			Transport: &http.Transport{
-				DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-				TLSHandshakeTimeout:   8 * time.Second,
-				ResponseHeaderTimeout: 10 * time.Second,
-				MaxIdleConnsPerHost:   4,
-				IdleConnTimeout:       30 * time.Second,
-			},
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 4 || req.URL.Scheme != "https" || !hostAllowed(hosts, req.URL.Hostname()) {
-					return fmt.Errorf("media redirect not allowed")
-				}
-				return nil
-			},
-		},
-		StartedAt: time.Now(),
+		Port:           port,
+		Build:          env("BUILD", "dev"),
+		Version:        env("VERSION", "0.1.0"),
+		PublicDir:      strings.TrimSpace(os.Getenv("PUBLIC_DIR")),
+		AllowedHosts:   hosts,
+		UpstreamClient: newUpstreamClient(hosts, 15*time.Second),
+		VideoClient:    newUpstreamClient(hosts, 0),
+		StartedAt:      time.Now(),
 		Tweets: service.New(service.Config{
 			Upstream:   upstream.New(upstream.ConfigFromEnv()),
 			Translator: translate.New(translate.ConfigFromEnv()),
@@ -153,11 +142,16 @@ func New(cfg Config) http.Handler {
 	if cfg.Cards == nil {
 		cfg.Cards = card.New(card.Config{AllowedHosts: cfg.AllowedHosts})
 	}
-	if cfg.UpstreamClient == nil {
-		cfg.UpstreamClient = &http.Client{Timeout: 15 * time.Second}
-	}
 	if len(cfg.AllowedHosts) == 0 {
 		cfg.AllowedHosts = defaultImageHosts()
+	}
+	if cfg.UpstreamClient == nil {
+		cfg.UpstreamClient = newUpstreamClient(cfg.AllowedHosts, 15*time.Second)
+	}
+	if cfg.VideoClient == nil {
+		stream := *cfg.UpstreamClient
+		stream.Timeout = 0
+		cfg.VideoClient = &stream
 	}
 	if cfg.Traces == nil {
 		cfg.Traces = trace.NewStore(400, 128)
@@ -1618,6 +1612,25 @@ func isBot(r *http.Request) bool {
 	return botPattern.MatchString(r.Header.Get("user-agent"))
 }
 
+func newUpstreamClient(hosts map[string]struct{}, timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   8 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+			MaxIdleConnsPerHost:   4,
+			IdleConnTimeout:       30 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 4 || req.URL.Scheme != "https" || !hostAllowed(hosts, req.URL.Hostname()) {
+				return fmt.Errorf("media redirect not allowed")
+			}
+			return nil
+		},
+	}
+}
+
 func (s *server) static(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.PublicDir == "" {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "not found")
@@ -1689,7 +1702,7 @@ func (s *server) video(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Header.Set("user-agent", userAgent)
 	req.Header.Set("referer", "https://x.com/")
-	resp, err := s.cfg.UpstreamClient.Do(req)
+	resp, err := s.cfg.VideoClient.Do(req)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "UPSTREAM_ERROR", "video fetch failed")
 		return

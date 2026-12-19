@@ -26,7 +26,7 @@ flowchart LR
 
 ## 上游抓取
 
-`internal/upstream` 主用 FxTwitter，延迟 900ms 并发 vxTwitter；FxTwitter 404 直接 404，非 404 失败再试备用域。单次超时默认 6s。
+`internal/upstream` 主用 FxTwitter：404 直接返回；非 404 失败或等待超过 900ms（`VX_FALLBACK_AFTER`）后并发启动 vxTwitter（非 404 失败时同时启动 Fx 备用域），先成功者胜并取消败者；单个镜像请求超时默认 6s（`TWITTER_FETCH_TIMEOUT`），单次 `FetchStatus` 总预算默认 10s（`TWITTER_FETCH_BUDGET`）；文章反查最多验证 4 个候选，总预算默认 15s（`TWITTER_ARTICLE_BUDGET`）。
 
 ## 请求路径
 
@@ -57,7 +57,7 @@ flowchart LR
 
 ## 媒体管线
 
-图片/视频代理只允许配置的 HTTPS 主机（默认 pbs.twimg.com、video.twimg.com、i.ytimg.com 等），最多 4 次重定向；图片类型白名单；上游失败先重试一次，仍失败返回 502 且不缓存，不再返回纯色占位。视频支持 Range，HLS 分片重写回本站。
+图片/视频代理只允许配置的 HTTPS 主机（默认 pbs.twimg.com、video.twimg.com、i.ytimg.com 等），最多 4 次重定向；图片类型白名单；上游失败先重试一次，仍失败返回 502 且不缓存，不再返回纯色占位。图片代理保留 15s 总超时；视频代理使用独立流式 client（无总超时，保留 Dial/TLS/ResponseHeaderTimeout 与请求 ctx 取消），支持 Range/206；HLS 分片重写回本站。
 
 ## 可观测性
 
