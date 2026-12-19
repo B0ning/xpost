@@ -30,9 +30,11 @@ import (
 
 	_ "golang.org/x/image/webp"
 
+	"xpost/internal/admin"
 	"xpost/internal/card"
 	"xpost/internal/logging"
 	"xpost/internal/model"
+	"xpost/internal/provider"
 	"xpost/internal/service"
 	"xpost/internal/telegram"
 	"xpost/internal/trace"
@@ -92,6 +94,14 @@ type Config struct {
 	Traces        *trace.Store
 	DeployLogChat string
 	DeployNotes   string
+
+	// Admin surface. AdminPassword empty keeps /admin/* at 404. ProviderStoreErr
+	// is surfaced through /admin/api/session instead of preventing startup.
+	AdminPassword    string
+	ProviderStore    provider.ProviderStore
+	ProviderStoreErr error
+	ChainTester      admin.ChainTester
+	AdminNow         func() time.Time
 }
 
 func ConfigFromEnv() Config {
@@ -100,6 +110,16 @@ func ConfigFromEnv() Config {
 		hosts[host] = struct{}{}
 	}
 	port := env("PORT", "3000")
+	adminPassword := admin.PasswordFromEnv()
+	var providerStore provider.ProviderStore
+	var providerStoreErr error
+	if adminPassword != "" {
+		if store, err := provider.OpenFromEnv(); err != nil {
+			providerStoreErr = err
+		} else {
+			providerStore = store
+		}
+	}
 	return Config{
 		Port:           port,
 		Build:          env("BUILD", "dev"),
@@ -126,6 +146,10 @@ func ConfigFromEnv() Config {
 		TelegramToken: strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
 		DeployLogChat: strings.TrimSpace(os.Getenv("DEPLOY_LOG_CHAT")),
 		DeployNotes:   strings.TrimSpace(os.Getenv("DEPLOY_NOTES")),
+
+		AdminPassword:    adminPassword,
+		ProviderStore:    providerStore,
+		ProviderStoreErr: providerStoreErr,
 	}
 }
 
@@ -201,8 +225,23 @@ func New(cfg Config) http.Handler {
 	mux.HandleFunc("GET /{user}/status/{id}", s.tweetPage)
 	mux.HandleFunc("GET /i/article/{id}", s.articlePage)
 	mux.HandleFunc("GET /favicon.ico", s.favicon)
+	adminHandler := admin.New(admin.Config{
+		Password:    cfg.AdminPassword,
+		PublicBase:  cfg.PublicBase,
+		Store:       cfg.ProviderStore,
+		StoreErr:    cfg.ProviderStoreErr,
+		ChainTester: cfg.ChainTester,
+		Now:         cfg.AdminNow,
+	})
 	mux.HandleFunc("/", s.static)
-	return s.log(mux)
+	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/admin" || strings.HasPrefix(r.URL.Path, "/admin/") {
+			adminHandler.ServeHTTP(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	return s.log(root)
 }
 
 type server struct {
