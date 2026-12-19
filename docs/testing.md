@@ -3,13 +3,16 @@
 ## 命令
 
 ```bash
-cd go && go test ./...        # 单元 + 集成（推荐，当前生产栈）
-npm test                      # 旧 Node 参考实现的测试，仅保留作回归参考
-npm run test:e2e              # 浏览器导出图 E2E（需要 Chrome/Edge）
+npm run verify                # 完整门禁：gofmt、Go 单测、race、Linux 构建、Node 单测、浏览器 E2E
+npm run verify -- --quick     # 快速门禁：gofmt、Go 单测、Node 单测
+npm run test:e2e              # 单独跑浏览器导出图 E2E（需要 Chrome/Edge）
 node test/web-review.e2e.mjs  # 网页端审查 E2E：PC/手机布局、二维码、完整媒体与标签
 ```
 
-Go 测试不访问外网：上游、翻译、媒体都用本地注入或 mock。`npm test` / `npm run test:e2e` / `node test/web-review.e2e.mjs` 针对 `public/` 与遗留 `server.js`，在迁移完成前保留。网页端审查 E2E 的截图保存在 `test-results/web-review/`。
+`scripts/verify.mjs` 是本地和 CI 的统一入口；默认 `verify` 按 gofmt → Go 单测 → race → Linux 构建 → Node 单测 → 浏览器 E2E 顺序全跑，失败时退出非 0；`--quick` 只跑 gofmt → Go 单测 → Node 单测。
+`test/export.e2e.mjs` 会用本地 mock 上游启动编译出的 Go `xpostd`（不是遗留 `server.js`），下载文件写入独立的 `xpost-e2e-*` 临时目录并在结束时清理。找不到 Chrome/Edge 时默认失败；本地显式设置 `SKIP_E2E=1` 时 `verify` 会同时跳过 export 与 web-review 浏览器 E2E 并打印说明。`verify` 在未跳过时会一并执行已合入的 `test/web-review.e2e.mjs`（网页端审查 E2E 的截图保存在 `test-results/web-review/`）。
+
+Go 测试不访问外网：上游、翻译、媒体都用本地注入或 mock。`npm test` 仍保留旧 Node 参考实现的回归测试；`node test/web-review.e2e.mjs` 当前仍针对 `public/` 与遗留 `server.js`，在迁移完成前保留。
 
 ## Go 测试文件
 
@@ -23,6 +26,17 @@ Go 测试不访问外网：上游、翻译、媒体都用本地注入或 mock。
 | `internal/upstream` | FxTwitter/vxTwitter 归一化、超时、重试、404 |
 | `internal/translate` | 翻译调用、超时、失败重试、回显检测 |
 | `internal/textutil` | CJK/Latin 空格、UAX #14 断行 |
+
+## 单独运行
+
+```bash
+cd go && go test ./...        # 单元 + 集成
+cd go && go test -race -count=1 ./internal/telegram ./internal/service ./internal/upstream ./internal/trace ./internal/translate
+cd go && GOOS=linux go build ./...
+npm test
+SKIP_E2E=1 npm run verify      # 仅本地显式跳过两个浏览器 E2E（仍跑其余门禁）
+SKIP_E2E=1 npm run test:e2e    # 仅本地显式跳过导出 E2E
+```
 
 ## 新增测试约定
 

@@ -14,7 +14,9 @@
     "test": "node --test test/xpost.test.js test/server-card.test.js test/edge-cases.test.js",
     "deploy": "node scripts/deploy.mjs",
     "test:e2e": "node test/export.e2e.mjs",
-    "test:all": "npm test && npm run test:e2e"
+    "test:all": "npm test && npm run test:e2e",
+    "verify": "node scripts/verify.mjs",
+    "verify:quick": "node scripts/verify.mjs --quick"
   },
   "dependencies": {
     "@napi-rs/canvas": "^1.1.1",
