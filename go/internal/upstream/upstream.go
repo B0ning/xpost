@@ -99,10 +99,14 @@ func (c *Client) ResolveArticleID(ctx context.Context, articleID string) (string
 	if !allDigits(articleID) || len(articleID) < 5 {
 		return "", ErrNotFound
 	}
+	transient := false
 	for _, base := range []string{c.cfg.FXBase, c.cfg.FXFallback} {
 		query := fmt.Sprintf("%s/2/search?q=%s&count=10", strings.TrimRight(base, "/"), url.QueryEscape(articleID))
 		var payload map[string]any
 		if err := c.getJSON(ctx, query, &payload); err != nil {
+			if !errors.Is(err, ErrNotFound) {
+				transient = true
+			}
 			continue
 		}
 		results, _ := payload["results"].([]any)
@@ -117,8 +121,15 @@ func (c *Client) ResolveArticleID(ctx context.Context, articleID string) (string
 			}
 		}
 	}
-	if id, ok := c.resolveArticleViaMirror(ctx, articleID); ok {
+	id, err := c.resolveArticleViaMirror(ctx, articleID)
+	if err == nil {
 		return id, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		transient = true
+	}
+	if transient {
+		return "", ErrFetch
 	}
 	return "", ErrNotFound
 }
@@ -140,24 +151,34 @@ const (
 // mirror page is the only keyless route. Every candidate is verified through
 // FetchStatus: a search page also links posts that merely mention the article,
 // and a wrong link would render someone else's post.
-func (c *Client) resolveArticleViaMirror(ctx context.Context, articleID string) (string, bool) {
+func (c *Client) resolveArticleViaMirror(ctx context.Context, articleID string) (string, error) {
 	started := time.Now()
 	page, err := c.fetchArticleMirror(ctx, articleID)
 	if err != nil {
 		logging.Debug(ctx, "article mirror failed", "article", articleID, "err", err,
 			"duration_ms", time.Since(started).Milliseconds())
-		return "", false
+		return "", err
 	}
+	transient := false
 	for _, postID := range articlePostIDs(page) {
 		status, err := c.FetchStatus(ctx, postID)
-		if err != nil || articleIDOf(status) != articleID {
+		if err != nil {
+			if !errors.Is(err, ErrNotFound) {
+				transient = true
+			}
+			continue
+		}
+		if articleIDOf(status) != articleID {
 			continue
 		}
 		logging.Info(ctx, "article mirror resolved", "article", articleID, "id", postID,
 			"duration_ms", time.Since(started).Milliseconds())
-		return postID, true
+		return postID, nil
 	}
-	return "", false
+	if transient {
+		return "", ErrFetch
+	}
+	return "", ErrNotFound
 }
 
 // fetchArticleMirror reads the search page for one article id. Only the
