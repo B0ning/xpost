@@ -13,12 +13,16 @@ type progressStyle struct {
 	empty string
 }
 
+// Every style keeps all progressWidth cells visible so Telegram's HTML
+// whitespace collapsing cannot make some bars look shorter or fuller than
+// their percentage. Progress updates change the fill/empty characters and the
+// number together; the bracket content always stays at full width.
 var progressStyles = []progressStyle{
 	{fill: "#", empty: "-"},
 	{fill: "=", empty: "."},
 	{fill: "+", empty: "-"},
-	{fill: "#", empty: " "},
-	{fill: "-", empty: " "},
+	{fill: "#", empty: "."},
+	{fill: "-", empty: "."},
 }
 
 func styleFor(id string) progressStyle {

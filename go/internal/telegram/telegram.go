@@ -376,6 +376,19 @@ func (h *Handler) handleInline(ctx context.Context, inline map[string]any) error
 		"description":           "发送后自动解析。",
 		"input_message_content": content,
 	}
+	// Warm Telegram's media URL cache with the export card the final edit will
+	// reference. Without this, a cold inline final edit spends seconds fetching
+	// the card image and can leave the client stuck on the placeholder even
+	// though Telegram returned ok. Only status results have an export card:
+	// articles resolve to a different post ID, -p sends the non-album photo
+	// card, and an empty PublicBase cannot build an absolute URL.
+	if target.kind == "status" && h.cfg.PublicBase != "" {
+		if target.photo {
+			result["thumbnail_url"] = h.cardURL(target.id, target.view())
+		} else {
+			result["thumbnail_url"] = h.telegramCardURL(target.id, target.view())
+		}
+	}
 	if link != "" {
 		result["reply_markup"] = map[string]any{
 			"inline_keyboard": [][]map[string]string{{{

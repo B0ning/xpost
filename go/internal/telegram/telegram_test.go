@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -295,6 +296,133 @@ func htmlFooter(html string) string {
 		return ""
 	}
 	return "<footer>" + body + "</footer>"
+}
+
+// The inline result thumbnail points at the future export card so Telegram
+// fetches and caches its media before the final inline edit. A cold card fetch
+// during that edit can take seconds and leave the client on the placeholder.
+func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		query string
+		want  string
+		photo bool
+	}{
+		{"default", "https://x.com/alice/status/123456", "https://xpost.test/api/card/123456?telegram=album", false},
+		{"father flag", "https://x.com/alice/status/123456 -f", "https://xpost.test/api/card/123456?noFather=1&telegram=album", false},
+		{"son flag", "https://x.com/alice/status/123456 -s", "https://xpost.test/api/card/123456?noSon=1&telegram=album", false},
+		{"translation flag", "https://x.com/alice/status/123456 -t", "https://xpost.test/api/card/123456?translationOnly=1&telegram=album", false},
+		{"refresh flag", "https://x.com/alice/status/123456 -r", "https://xpost.test/api/card/123456?telegram=album", false},
+		{"father and son flags", "https://x.com/alice/status/123456 -fs", "https://xpost.test/api/card/123456?noFather=1&noSon=1&telegram=album", false},
+		{"photo flag", "https://x.com/alice/status/123456 -p", "https://xpost.test/api/card/123456", true},
+		{"photo with view flags", "https://x.com/alice/status/123456 -pfs", "https://xpost.test/api/card/123456?noFather=1&noSon=1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &roundTripFake{}
+			handler := newTestHandlerWithClient(t, mediaStatus, &http.Client{Transport: rt})
+			if err := handler.Handle(ctx, map[string]any{"inline_query": map[string]any{
+				"id": "q-thumb", "query": tc.query,
+			}}); err != nil {
+				t.Fatalf("inline query: %v", err)
+			}
+			payload := rt.last("answerInlineQuery")
+			results, _ := payload["results"].([]any)
+			if len(results) != 1 {
+				t.Fatalf("results = %#v", payload["results"])
+			}
+			result := objectOf(results[0])
+			if got := text(result["thumbnail_url"]); got != tc.want {
+				t.Fatalf("thumbnail_url = %q, want %q", got, tc.want)
+			}
+			if result["reply_markup"] == nil {
+				t.Fatal("inline result lost its temporary keyboard")
+			}
+			placeholder := richHTML(objectOf(result["input_message_content"]))
+			if !strings.Contains(placeholder, "] 12%</p>") {
+				t.Fatalf("inline placeholder lost progress: %q", placeholder)
+			}
+
+			const inlineID = "im-thumb"
+			if err := handler.Handle(ctx, map[string]any{"chosen_inline_result": map[string]any{
+				"result_id": result["id"], "inline_message_id": inlineID, "query": tc.query,
+			}}); err != nil {
+				t.Fatalf("chosen inline: %v", err)
+			}
+			if keyboard := rt.find("editMessageReplyMarkup"); len(keyboard) != 0 {
+				t.Fatalf("chosen inline sent a separate keyboard edit: %#v", keyboard)
+			}
+			if tc.photo {
+				mediaCalls := rt.find("editMessageMedia")
+				if len(mediaCalls) != 1 {
+					t.Fatalf("editMessageMedia calls = %d, want 1", len(mediaCalls))
+				}
+				final := mediaCalls[0].payload
+				if got := text(objectOf(final["media"])["media"]); got != tc.want {
+					t.Fatalf("final photo media = %q, want prefetched %q", got, tc.want)
+				}
+				if final["inline_message_id"] != inlineID {
+					t.Fatalf("final photo target = %#v", final)
+				}
+				assertEmptyKeyboard(t, final)
+				if edits := rt.find("editMessageText"); len(edits) != 0 {
+					t.Fatalf("photo delivery sent unexpected rich edits: %#v", edits)
+				}
+				return
+			}
+			edits := rt.find("editMessageText")
+			if len(edits) != 1 {
+				t.Fatalf("editMessageText calls = %d, want one final edit with no delayed follow-up", len(edits))
+			}
+			final := edits[0].payload
+			if final["inline_message_id"] != inlineID || payloadIsProgress(final) {
+				t.Fatalf("final edit = %#v", final)
+			}
+			assertEmptyKeyboard(t, final)
+			doc := richHTML(final)
+			if !strings.Contains(html.UnescapeString(doc), `src="`+tc.want+`"`) {
+				t.Fatalf("final rich card does not match prefetched thumbnail %q: %s", tc.want, doc)
+			}
+			if htmlFooter(placeholder) != htmlFooter(doc) {
+				t.Fatalf("candidate footer %q changed in final %q", htmlFooter(placeholder), htmlFooter(doc))
+			}
+		})
+	}
+
+	t.Run("article", func(t *testing.T) {
+		rt := &roundTripFake{}
+		handler := newTestHandlerWithClient(t, mediaStatus, &http.Client{Transport: rt})
+		if err := handler.Handle(ctx, map[string]any{"inline_query": map[string]any{
+			"id": "q-article", "query": "https://x.com/i/article/123456",
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		results, _ := rt.last("answerInlineQuery")["results"].([]any)
+		if len(results) != 1 || objectOf(results[0])["thumbnail_url"] != nil {
+			t.Fatalf("article inline result should not prewarm a status card: %#v", results)
+		}
+		if objectOf(results[0])["reply_markup"] == nil {
+			t.Fatalf("article inline result lost its temporary keyboard: %#v", results[0])
+		}
+	})
+
+	t.Run("empty public base", func(t *testing.T) {
+		rt := &roundTripFake{}
+		handler := newTestHandlerWithClient(t, mediaStatus, &http.Client{Transport: rt})
+		handler.cfg.PublicBase = ""
+		if err := handler.Handle(ctx, map[string]any{"inline_query": map[string]any{
+			"id": "q-thumb", "query": "https://x.com/alice/status/123456",
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		results, _ := rt.last("answerInlineQuery")["results"].([]any)
+		if len(results) != 1 || objectOf(results[0])["thumbnail_url"] != nil {
+			t.Fatalf("empty PublicBase must not emit a relative thumbnail URL: %#v", results)
+		}
+		if objectOf(results[0])["reply_markup"] == nil {
+			t.Fatalf("inline result lost its temporary keyboard: %#v", results[0])
+		}
+	})
 }
 
 // A fast chosen inline lookup clears the transport-only keyboard in the final
@@ -625,6 +753,28 @@ func TestSplitQueryStripsTrackingParams(t *testing.T) {
 	}
 	if got := linkOnly("https://x.com/a/status/123456?s=20&t=abc 说得好"); got != "https://x.com/a/status/123456" {
 		t.Fatalf("linkOnly = %q", got)
+	}
+}
+
+func TestProgressBarsKeepFullWidthAndMatchedCells(t *testing.T) {
+	for index, style := range progressStyles {
+		for _, pct := range []int{0, 12, 35, 68, 90, 100} {
+			doc := progressHTML(style, float64(pct)/100, "", "")
+			line := strings.TrimSuffix(strings.TrimPrefix(doc, "<p>["), fmt.Sprintf("] %d%%</p>", pct))
+			cells := []rune(line)
+			if len(cells) != progressWidth {
+				t.Fatalf("style %d pct %d: bar %q has %d cells, want %d", index, pct, line, len(cells), progressWidth)
+			}
+			filled := (progressWidth*pct + 50) / 100
+			if got := strings.Count(string(cells[:filled]), style.fill); got != filled {
+				t.Fatalf("style %d pct %d: filled cells %d, want %d in %q", index, pct, got, filled, line)
+			}
+			for _, cell := range cells[filled:] {
+				if string(cell) != style.empty {
+					t.Fatalf("style %d pct %d: empty cell %q in %q", index, pct, string(cell), line)
+				}
+			}
+		}
 	}
 }
 
