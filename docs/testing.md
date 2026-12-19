@@ -6,9 +6,10 @@
 cd go && go test ./...        # 单元 + 集成（推荐，当前生产栈）
 npm test                      # 旧 Node 参考实现的测试，仅保留作回归参考
 npm run test:e2e              # 浏览器导出图 E2E（需要 Chrome/Edge）
+node test/web-review.e2e.mjs  # 网页端审查 E2E：PC/手机布局、二维码、完整媒体与标签
 ```
 
-Go 测试不访问外网：上游、翻译、媒体都用本地注入或 mock。`npm test` / `npm run test:e2e` 针对 `public/` 与遗留 `server.js`，在迁移完成前保留。
+Go 测试不访问外网：上游、翻译、媒体都用本地注入或 mock。`npm test` / `npm run test:e2e` / `node test/web-review.e2e.mjs` 针对 `public/` 与遗留 `server.js`，在迁移完成前保留。网页端审查 E2E 的截图保存在 `test-results/web-review/`。
 
 ## Go 测试文件
 
