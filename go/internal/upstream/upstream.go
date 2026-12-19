@@ -22,6 +22,16 @@ var (
 	ErrFetch    = errors.New("twitter upstream failed")
 )
 
+const (
+	defaultFetchTimeout    = 6 * time.Second
+	defaultFetchBudget     = 10 * time.Second
+	defaultVXFallbackAfter = 900 * time.Millisecond
+	defaultArticleBudget   = 15 * time.Second
+	// maxArticleCandidates caps how many linked posts one mirror page may make
+	// us verify; the rest are ignored to avoid serial FetchStatus amplification.
+	maxArticleCandidates = 4
+)
+
 type Config struct {
 	FXBase     string
 	VXBase     string
@@ -31,6 +41,10 @@ type Config struct {
 	ArticleMirror string
 	Timeout       time.Duration
 	VXFallback    time.Duration
+	// Budget bounds one FetchStatus call across primary, hedge, fallback and
+	// retries. ArticleBudget bounds ResolveArticleID including candidate checks.
+	Budget        time.Duration
+	ArticleBudget time.Duration
 	HTTPClient    *http.Client
 }
 
@@ -40,8 +54,10 @@ func ConfigFromEnv() Config {
 		VXBase:        env("VXTWITTER_BASE", "https://api.vxtwitter.com"),
 		FXFallback:    env("FXTWITTER_FALLBACK_BASE", "https://fxtwitter.dpdns.org"),
 		ArticleMirror: env("ARTICLE_MIRROR_BASE", "https://meppp.com/"),
-		Timeout:       durationEnv("TWITTER_FETCH_TIMEOUT", 6*time.Second),
-		VXFallback:    durationEnv("VX_FALLBACK_AFTER", 900*time.Millisecond),
+		Timeout:       durationEnv("TWITTER_FETCH_TIMEOUT", defaultFetchTimeout),
+		VXFallback:    durationEnv("VX_FALLBACK_AFTER", defaultVXFallbackAfter),
+		Budget:        durationEnv("TWITTER_FETCH_BUDGET", defaultFetchBudget),
+		ArticleBudget: durationEnv("TWITTER_ARTICLE_BUDGET", defaultArticleBudget),
 		HTTPClient:    &http.Client{Timeout: 20 * time.Second},
 	}
 }
@@ -51,10 +67,27 @@ type Client struct {
 }
 
 func New(cfg Config) *Client {
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = defaultFetchTimeout
+	}
+	if cfg.VXFallback <= 0 {
+		cfg.VXFallback = defaultVXFallbackAfter
+	}
+	if cfg.Budget <= 0 {
+		cfg.Budget = defaultFetchBudget
+	}
+	if cfg.ArticleBudget <= 0 {
+		cfg.ArticleBudget = defaultArticleBudget
+	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: 20 * time.Second}
 	}
 	return &Client{cfg: cfg}
+}
+
+type fetchResult struct {
+	status map[string]any
+	err    error
 }
 
 func (c *Client) FetchStatus(ctx context.Context, id string) (map[string]any, error) {
@@ -63,35 +96,119 @@ func (c *Client) FetchStatus(ctx context.Context, id string) (map[string]any, er
 		return nil, ErrNotFound
 	}
 	started := time.Now()
-	primary, primaryErr := c.fetchFx(ctx, c.cfg.FXBase, id)
-	if primaryErr == nil {
-		if quoteNeedsEnrichment(primary) {
-			if vx, err := c.fetchVX(ctx, id); err == nil && hasQuote(vx) {
-				primary["quote"] = vx["quote"]
+	opCtx, cancelOp := context.WithTimeout(ctx, c.cfg.Budget)
+	defer cancelOp()
+	tasksCtx, cancelTasks := context.WithCancel(opCtx)
+	defer cancelTasks()
+
+	primaryCh := make(chan fetchResult, 1)
+	go func() {
+		status, err := c.fetchFx(tasksCtx, c.cfg.FXBase, id)
+		primaryCh <- fetchResult{status: status, err: err}
+	}()
+
+	var (
+		vxCh, fallbackCh chan fetchResult
+		vxStarted        bool
+		fallbackStarted  bool
+		primaryDone      bool
+		vxDone           bool
+		fallbackDone     bool
+		primaryErr       error
+	)
+	startVX := func() {
+		if vxStarted {
+			return
+		}
+		vxStarted = true
+		vxCh = make(chan fetchResult, 1)
+		go func() {
+			status, err := c.fetchVX(tasksCtx, id)
+			vxCh <- fetchResult{status: status, err: err}
+		}()
+	}
+	startFallback := func() {
+		if fallbackStarted {
+			return
+		}
+		fallbackStarted = true
+		fallbackCh = make(chan fetchResult, 1)
+		go func() {
+			status, err := c.fetchFx(tasksCtx, c.cfg.FXFallback, id)
+			fallbackCh <- fetchResult{status: status, err: err}
+		}()
+	}
+	fail := func() (map[string]any, error) {
+		cancelTasks()
+		err := primaryErr
+		if err == nil {
+			err = opCtx.Err()
+		}
+		if err == nil {
+			err = ErrFetch
+		}
+		logging.Warn(opCtx, "upstream failed", "id", id, "err", err,
+			"duration_ms", time.Since(started).Milliseconds())
+		return nil, ErrFetch
+	}
+	hedge := time.NewTimer(c.cfg.VXFallback)
+	defer hedge.Stop()
+
+	for {
+		var hedgeC <-chan time.Time
+		if !primaryDone && !vxStarted {
+			hedgeC = hedge.C
+		}
+		select {
+		case <-opCtx.Done():
+			return fail()
+		case <-hedgeC:
+			startVX()
+		case result := <-primaryCh:
+			primaryDone = true
+			primaryErr = result.err
+			if result.err == nil {
+				cancelTasks()
+				if quoteNeedsEnrichment(result.status) {
+					if vx, err := c.fetchVX(opCtx, id); err == nil && hasQuote(vx) {
+						result.status["quote"] = vx["quote"]
+					}
+				}
+				logging.Debug(opCtx, "upstream hit", "id", id, "mirror", "fx",
+					"duration_ms", time.Since(started).Milliseconds())
+				return result.status, nil
+			}
+			if errors.Is(result.err, ErrNotFound) {
+				cancelTasks()
+				logging.Debug(opCtx, "upstream not found", "id", id, "mirror", "fx",
+					"duration_ms", time.Since(started).Milliseconds())
+				return nil, ErrNotFound
+			}
+			// A non-404 failure races both backups immediately instead of
+			// waiting for the hedge timer or trying them serially.
+			startFallback()
+			startVX()
+		case result := <-vxCh:
+			vxDone = true
+			if result.err == nil {
+				cancelTasks()
+				logging.Info(opCtx, "upstream fallback hit", "id", id, "mirror", "vx",
+					"duration_ms", time.Since(started).Milliseconds())
+				return result.status, nil
+			}
+		case result := <-fallbackCh:
+			fallbackDone = true
+			if result.err == nil {
+				cancelTasks()
+				logging.Info(opCtx, "upstream fallback hit", "id", id, "mirror", "fx-fallback",
+					"duration_ms", time.Since(started).Milliseconds())
+				return result.status, nil
 			}
 		}
-		logging.Debug(ctx, "upstream hit", "id", id, "mirror", "fx",
-			"duration_ms", time.Since(started).Milliseconds())
-		return primary, nil
+		if primaryDone && vxStarted && fallbackStarted && vxDone && fallbackDone {
+			return fail()
+		}
 	}
-	if errors.Is(primaryErr, ErrNotFound) {
-		logging.Debug(ctx, "upstream not found", "id", id, "mirror", "fx",
-			"duration_ms", time.Since(started).Milliseconds())
-		return nil, primaryErr
-	}
-	if fallback, err := c.fetchFx(ctx, c.cfg.FXFallback, id); err == nil {
-		logging.Info(ctx, "upstream fallback hit", "id", id, "mirror", "fx-fallback",
-			"duration_ms", time.Since(started).Milliseconds())
-		return fallback, nil
-	}
-	if vx, err := c.fetchVX(ctx, id); err == nil {
-		logging.Info(ctx, "upstream fallback hit", "id", id, "mirror", "vx",
-			"duration_ms", time.Since(started).Milliseconds())
-		return vx, nil
-	}
-	logging.Warn(ctx, "upstream failed", "id", id, "err", primaryErr,
-		"duration_ms", time.Since(started).Milliseconds())
-	return nil, ErrFetch
 }
 
 func (c *Client) ResolveArticleID(ctx context.Context, articleID string) (string, error) {
@@ -99,8 +216,17 @@ func (c *Client) ResolveArticleID(ctx context.Context, articleID string) (string
 	if !allDigits(articleID) || len(articleID) < 5 {
 		return "", ErrNotFound
 	}
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.ArticleBudget)
+	defer cancel()
+	if ctx.Err() != nil {
+		return "", ErrFetch
+	}
 	transient := false
 	for _, base := range []string{c.cfg.FXBase, c.cfg.FXFallback} {
+		if ctx.Err() != nil {
+			transient = true
+			break
+		}
 		query := fmt.Sprintf("%s/2/search?q=%s&count=10", strings.TrimRight(base, "/"), url.QueryEscape(articleID))
 		var payload map[string]any
 		if err := c.getJSON(ctx, query, &payload); err != nil {
@@ -125,7 +251,7 @@ func (c *Client) ResolveArticleID(ctx context.Context, articleID string) (string
 	if err == nil {
 		return id, nil
 	}
-	if !errors.Is(err, ErrNotFound) {
+	if !errors.Is(err, ErrNotFound) || ctx.Err() != nil {
 		transient = true
 	}
 	if transient {
@@ -160,11 +286,24 @@ func (c *Client) resolveArticleViaMirror(ctx context.Context, articleID string) 
 		return "", err
 	}
 	transient := false
-	for _, postID := range articlePostIDs(page) {
+	candidates := articlePostIDs(page)
+	if len(candidates) > maxArticleCandidates {
+		logging.Debug(ctx, "article candidates capped", "article", articleID,
+			"found", len(candidates), "limit", maxArticleCandidates)
+		candidates = candidates[:maxArticleCandidates]
+	}
+	for _, postID := range candidates {
+		if ctx.Err() != nil {
+			transient = true
+			break
+		}
 		status, err := c.FetchStatus(ctx, postID)
 		if err != nil {
 			if !errors.Is(err, ErrNotFound) {
 				transient = true
+			}
+			if ctx.Err() != nil {
+				break
 			}
 			continue
 		}
@@ -174,6 +313,9 @@ func (c *Client) resolveArticleViaMirror(ctx context.Context, articleID string) 
 		logging.Info(ctx, "article mirror resolved", "article", articleID, "id", postID,
 			"duration_ms", time.Since(started).Milliseconds())
 		return postID, nil
+	}
+	if ctx.Err() != nil {
+		transient = true
 	}
 	if transient {
 		return "", ErrFetch
@@ -283,6 +425,9 @@ func (c *Client) fetchFx(ctx context.Context, base, id string) (map[string]any, 
 func (c *Client) fetchVX(ctx context.Context, id string) (map[string]any, error) {
 	var lastErr error
 	for _, path := range []string{"/i/status/", "/2/status/"} {
+		if ctx.Err() != nil {
+			return nil, ErrFetch
+		}
 		target := strings.TrimRight(c.cfg.VXBase, "/") + path + url.PathEscape(id)
 		var payload map[string]any
 		if err := c.getJSON(ctx, target, &payload); err != nil {
@@ -298,6 +443,9 @@ func (c *Client) fetchVX(ctx context.Context, id string) (map[string]any, error)
 }
 
 func (c *Client) getJSON(ctx context.Context, target string, result *map[string]any) error {
+	if ctx.Err() != nil {
+		return ErrFetch
+	}
 	started := time.Now()
 	host := hostOf(target)
 	requestCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
@@ -365,6 +513,9 @@ func (c *Client) doWithRetry(ctx context.Context, req *http.Request) (*http.Resp
 		resp, err := c.cfg.HTTPClient.Do(current)
 		if err != nil {
 			lastErr = err
+			if ctx.Err() != nil {
+				return nil, attempts, ErrFetch
+			}
 			continue
 		}
 		if resp.StatusCode < 500 {

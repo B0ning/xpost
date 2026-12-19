@@ -25,8 +25,10 @@
 | `FXTWITTER_BASE` | `https://api.fxtwitter.com` | FxTwitter 主接口 |
 | `VXTWITTER_BASE` | `https://api.vxtwitter.com` | vxTwitter 兜底 |
 | `FXTWITTER_FALLBACK_BASE` | `https://fxtwitter.dpdns.org` | FxTwitter 备用域 |
-| `TWITTER_FETCH_TIMEOUT` | `6000` | 单次上游超时（ms） |
-| `VX_FALLBACK_AFTER` | `900` | 主接口并发启动 vx 的延迟（ms） |
+| `TWITTER_FETCH_TIMEOUT` | `6000` | 单个上游镜像请求超时（ms） |
+| `VX_FALLBACK_AFTER` | `900` | 主接口等待多久后并发启动 vx hedge（ms） |
+| `TWITTER_FETCH_BUDGET` | `10000` | 单次 `FetchStatus` 总预算，含 hedge/备用域/重试（ms） |
+| `TWITTER_ARTICLE_BUDGET` | `15000` | 文章反查（搜索/镜像/候选验证）总预算（ms） |
 | `TRANSLATE_BASE` | `https://index-translate.bilibili.com/v1` | OpenAI 兼容翻译端点 |
 | `TRANSLATE_KEY` | `sk-index` | 翻译鉴权 |
 | `TRANSLATE_MODEL` | `Index-Translate-35B-A3B` | 翻译模型；可选 `Index-Nailong-9B`、`Index-Translate-9B` 等 |
