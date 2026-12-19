@@ -2322,24 +2322,35 @@ function renderTweet(tweet) {
   );
 }
 let cardRevision = 0;
+let cardUpload = Promise.resolve();
+// If full enrichment is still running, publish the quick card after this
+// fallback delay so slow translations do not leave the OG card empty forever.
+const cardPublishFallbackDelay = 10_000;
 
 /** 生成导出图并缓存到服务端，供 OG/聊天预览卡片直接使用；文本内容不变。 */
 async function publishCard(tweet) {
+  const revision = ++cardRevision;
   try {
-    const revision = ++cardRevision;
     const payload = await renderImage(tweet, { mime: 'image/jpeg', quality: 0.94, scale: 3 });
     if (!payload || payload.size > 8 * 1024 * 1024) return;
     const bitmap = await createImageBitmap(payload);
     if (revision !== cardRevision) return;
-    // Upload under the page's view so a "-f" export cannot replace the full card.
-    const response = await fetch(`/api/card/${tweet.id}?w=${bitmap.width}&h=${bitmap.height}${viewParams()}`, {
-      method: 'POST',
-      headers: { 'content-type': payload.type },
-      body: payload,
+    // Serialize uploads so an older partial card can never land after a newer
+    // full card, even when two uploads overlap.
+    const upload = cardUpload.catch(() => {}).then(async () => {
+      if (revision !== cardRevision) return;
+      // Upload under the page's view so a "-f" export cannot replace the full card.
+      const response = await fetch(`/api/card/${tweet.id}?w=${bitmap.width}&h=${bitmap.height}${viewParams()}`, {
+        method: 'POST',
+        headers: { 'content-type': payload.type },
+        body: payload,
+      });
+      if (revision === cardRevision) window.__cardPublished = response.ok;
     });
-    window.__cardPublished = response.ok;
+    cardUpload = upload;
+    await upload;
   } catch {
-    window.__cardPublished = false;
+    if (revision === cardRevision) window.__cardPublished = false;
   }
 }
 
@@ -2365,17 +2376,28 @@ async function boot() {
   window.renderImage = renderImage;
   document.title = `${tweet.author?.name ?? ''} (@${tweet.author?.screenName ?? ''})`;
   window.__cardPublished = false;
-  publishCard(tweet);
-
   if (tweet.translationPending) {
+    let fallbackPublished = false;
+    const publishPartial = () => {
+      if (fallbackPublished || !container.isConnected) return;
+      fallbackPublished = true;
+      publishCard(tweet);
+    };
+    const fallbackTimer = setTimeout(publishPartial, cardPublishFallbackDelay);
     fetchFull(path)
       .then((full) => {
+        clearTimeout(fallbackTimer);
         if (!container.isConnected) return;
         window.tweet = full;
         container.replaceChildren(renderTweet(full));
         publishCard(full);
       })
-      .catch(() => { /* 保留基础渲染 */ });
+      .catch(() => {
+        clearTimeout(fallbackTimer);
+        publishPartial();
+      });
+  } else {
+    publishCard(tweet);
   }
 }
 
