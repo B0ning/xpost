@@ -1,0 +1,741 @@
+// AI Provider 管理页面 E2E：Go xpostd + 临时加密 ProviderStore + 本地 mock Provider。
+// 覆盖未认证/404/限流、登录、Provider/分组 CRUD/排序/启停、只写密钥、单 Provider/
+// 整链测试、版本冲突、退出失效、PC 1440 与手机 390 布局、无公开入口与密钥泄漏检查。
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
+import { getFreePort } from './mock-upstream.mjs';
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const shotDir = path.join(repo, 'test-results', 'admin-providers');
+fs.mkdirSync(shotDir, { recursive: true });
+
+if (process.env.SKIP_E2E === '1') {
+  console.error('跳过 E2E：SKIP_E2E=1');
+  process.exit(0);
+}
+
+const candidates = [
+  process.env.CHROME_PATH,
+  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+].filter(Boolean);
+const executablePath = candidates.find((candidate) => fs.existsSync(candidate));
+if (!executablePath) {
+  console.error('E2E 失败：未找到 Chrome/Edge，可用 CHROME_PATH 指定；本地确需跳过时显式设置 SKIP_E2E=1');
+  process.exit(1);
+}
+
+const adminPassword = 'e2e-admin-pass-2026';
+const seedKey = 'sk-e2e-legacy-seed-7f3a1b';
+const providerKey = 'sk-e2e-provider-new-91c4d2';
+const storeKey = Buffer.alloc(32, 11).toString('base64');
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xpost-admin-e2e-'));
+const serverBin = path.join(tempDir, process.platform === 'win32' ? 'xpostd.exe' : 'xpostd');
+const fontFile = (name) => path.join(repo, 'assets', 'fonts', name);
+
+let browser;
+let providerMock;
+let mainServer;
+let disabledServer;
+let mainBase;
+let disabledBase;
+let mainLogs = '';
+let disabledLogs = '';
+const capturedRequests = [];
+const capturedResponses = [];
+const pageErrors = [];
+const consoleLines = [];
+
+function startProviderMock(expectedKey) {
+  return new Promise((resolve, reject) => {
+    const requests = [];
+    const server = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (chunk) => {
+        raw += chunk;
+        if (raw.length > 65536) req.destroy();
+      });
+      req.on('end', () => {
+        let payload = null;
+        try {
+          payload = JSON.parse(raw || '{}');
+        } catch {
+          payload = null;
+        }
+        const authorization = String(req.headers.authorization || '');
+        const record = {
+          method: req.method,
+          path: req.url,
+          model: payload?.model ?? '',
+          authorized: authorization === `Bearer ${expectedKey}`,
+          hasAuthHeader: authorization.startsWith('Bearer '),
+        };
+        requests.push(record);
+        if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end('{"error":"not found"}');
+          return;
+        }
+        if (record.model === 'fail-model') {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'upstream-secret-body', detail: 'do-not-display' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: 'mock translated text' } }] }));
+      });
+    });
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      resolve({ server, port, base: `http://127.0.0.1:${port}`, requests });
+    });
+  });
+}
+
+function stopProcess(proc) {
+  return new Promise((resolve) => {
+    if (!proc || proc.exitCode !== null) {
+      resolve();
+      return;
+    }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    proc.once('exit', finish);
+    try {
+      proc.kill();
+    } catch {
+      finish();
+      return;
+    }
+    setTimeout(() => {
+      if (!done) {
+        try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+        finish();
+      }
+    }, 3000);
+  });
+}
+
+function closeServer(server) {
+  return new Promise((resolve) => {
+    if (!server) {
+      resolve();
+      return;
+    }
+    server.close(() => resolve());
+  });
+}
+
+async function waitForServer(base, getLogs) {
+  for (let i = 0; i < 80; i += 1) {
+    try {
+      if ((await fetch(`${base}/api/health`)).ok) return;
+    } catch { /* retry */ }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  const logs = getLogs ? getLogs() : '';
+  throw new Error(`Go 服务未启动${logs ? `\n${logs.slice(-2000)}` : ''}`);
+}
+
+async function startGoServer({ port, base, providerBase, disabled, name }) {
+  const env = {
+    ...process.env,
+    PORT: String(port),
+    BUILD: 'e2e-admin',
+    PUBLIC_DIR: path.join(repo, 'public'),
+    TELEGRAM_PUBLIC_BASE: base,
+    PUBLIC_ASSET_BASE: base,
+    ALLOW_PRIVATE_AI_BASE: '1',
+    LOG_LEVEL: 'info',
+    FONT_FILE: fontFile('PingFangSC-Medium.ttf'),
+    FONT_FILE_SEMIBOLD: fontFile('PingFangSC-Semibold.ttf'),
+    FONT_FILE_EMOJI: fontFile('NotoEmoji-Regular.ttf'),
+  };
+  env['ADMIN_PASSWORD'] = disabled ? '' : adminPassword;
+  if (!disabled) {
+    env.PROVIDER_STORE_PATH = path.join(tempDir, `providers-${name}.json`);
+    env.PROVIDER_CONFIG_KEY = storeKey;
+    env.TRANSLATE_BASE = `${providerBase}/v1`;
+    env.TRANSLATE_KEY = seedKey;
+    env.TRANSLATE_MODEL = 'legacy-model';
+    env.TRANSLATE_TIMEOUT = '5000';
+  } else {
+    delete env.PROVIDER_STORE_PATH;
+    delete env.PROVIDER_CONFIG_KEY;
+    delete env.TRANSLATE_KEY;
+    delete env.TRANSLATE_BASE;
+  }
+  const proc = spawn(serverBin, [], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let logs = '';
+  const collect = (chunk) => {
+    logs = `${logs}${chunk.toString()}`.slice(-20000);
+  };
+  proc.stdout.on('data', collect);
+  proc.stderr.on('data', collect);
+  await waitForServer(base, () => logs);
+  return {
+    proc,
+    logs: () => logs,
+  };
+}
+
+async function waitContains(page, selector, text, timeout = 6000) {
+  await page.waitForFunction(
+    ({ selector, text }) => {
+      const node = document.querySelector(selector);
+      return Boolean(node && node.textContent.includes(text));
+    },
+    { selector, text },
+    { timeout },
+  );
+}
+
+async function selectProvider(page, name) {
+  const button = page.locator('[data-testid="sidebar-tree"] [data-action="select-provider"]').filter({ hasText: name }).first();
+  await button.click();
+  await page.locator('[data-testid="provider-editor"]').waitFor({ state: 'visible' });
+}
+
+async function selectGroup(page, name) {
+  const button = page.locator('[data-testid="sidebar-tree"] [data-action="select-group"]').filter({ hasText: name }).first();
+  await button.click();
+  await page.locator('[data-testid="group-editor"]').waitFor({ state: 'visible' });
+}
+
+async function saveAndWait(page, expectedRevision) {
+  const responsePromise = page.waitForResponse((response) => (
+    response.url().endsWith('/admin/api/providers') && response.request().method() === 'PUT'
+  ));
+  await page.locator('[data-testid="save-btn"]').click();
+  const response = await responsePromise;
+  assert.equal(response.status(), 200, `保存失败，HTTP ${response.status()}`);
+  await page.waitForFunction(
+    (revision) => document.querySelector('[data-testid="revision-label"]')?.textContent === `rev ${revision}`,
+    expectedRevision,
+  );
+  await waitContains(page, '[data-testid="save-status"]', '已保存');
+  await page.waitForFunction(() => document.querySelector('[data-testid="save-btn"]')?.disabled === true);
+}
+
+async function apiProviders(page) {
+  return page.evaluate(async () => {
+    const response = await fetch('/admin/api/providers');
+    return { status: response.status, text: await response.text() };
+  });
+}
+
+let buildFailed = false;
+try {
+  const build = spawnSync('go', ['build', '-o', serverBin, './cmd/xpostd'], {
+    cwd: path.join(repo, 'go'),
+    stdio: 'inherit',
+  });
+  if (build.error || build.status !== 0) {
+    buildFailed = true;
+    console.error(`E2E 失败：构建 Go xpostd 失败${build.error ? `：${build.error.message}` : ''}`);
+    process.exitCode = build.status || 1;
+  }
+
+  if (!buildFailed) {
+    providerMock = await startProviderMock(providerKey);
+    const mainPort = await getFreePort();
+    const disabledPort = await getFreePort();
+    mainBase = `http://127.0.0.1:${mainPort}`;
+    disabledBase = `http://127.0.0.1:${disabledPort}`;
+
+    mainServer = await startGoServer({
+      port: mainPort, base: mainBase, providerBase: providerMock.base, disabled: false, name: 'main',
+    });
+    mainLogs = mainServer.logs();
+    disabledServer = await startGoServer({
+      port: disabledPort, base: disabledBase, providerBase: null, disabled: true, name: 'disabled',
+    });
+    disabledLogs = disabledServer.logs();
+
+    browser = await chromium.launch({ executablePath, headless: true });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    page.on('pageerror', (error) => pageErrors.push(String(error)));
+    page.on('console', (message) => consoleLines.push(message.text()));
+    page.on('request', (request) => {
+      if (!request.url().startsWith(`${mainBase}/admin/api/`)) return;
+      capturedRequests.push({
+        method: request.method(),
+        url: request.url(),
+        body: request.postData() || '',
+      });
+    });
+    const responseTasks = new Set();
+    page.on('response', (response) => {
+      if (!response.url().startsWith(`${mainBase}/admin/api/`)) return;
+      const task = response.text().then((text) => {
+        capturedResponses.push({ url: response.url(), status: response.status(), text });
+      }).catch(() => {}).finally(() => responseTasks.delete(task));
+      responseTasks.add(task);
+    });
+    const flushResponses = async () => {
+      while (responseTasks.size) {
+        await Promise.all([...responseTasks]);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    };
+
+    // 无公开入口：首页与帖子页均不链接管理页。
+    const homeHtml = await (await fetch(`${mainBase}/`)).text();
+    assert.ok(!homeHtml.includes('/admin/providers'), '首页不应出现管理页入口');
+    const tweetHtml = await (await fetch(`${mainBase}/alice/status/300`)).text();
+    assert.ok(!tweetHtml.includes('/admin/providers'), '帖子页不应出现管理页入口');
+
+    await page.goto(`${mainBase}/admin/providers`, { waitUntil: 'domcontentloaded' });
+    await page.locator('#login-view').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('meta[name="robots"]').getAttribute('content'), 'noindex,nofollow');
+    assert.equal(await page.locator('#workspace-view').isVisible(), false);
+    const unauth = await page.evaluate(async () => {
+      const response = await fetch('/admin/api/providers');
+      return { status: response.status, body: await response.text() };
+    });
+    assert.equal(unauth.status, 401);
+    assert.ok(unauth.body.includes('UNAUTHENTICATED'));
+    const unauthHtml = await page.content();
+    assert.ok(!unauthHtml.includes('Legacy Translate'));
+    assert.ok(!unauthHtml.includes('provider-editor'));
+
+    // 错误口令。
+    await page.fill('#login-form input', 'wrong-password-value');
+    const [wrongResponse] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/admin/api/login') && response.request().method() === 'POST'),
+      page.click('#login-submit'),
+    ]);
+    assert.equal(wrongResponse.status(), 401);
+    await waitContains(page, '#login-error', '口令不正确');
+    assert.equal(await page.locator('#workspace-view').isVisible(), false);
+
+    // 正确登录。
+    await page.fill('#login-form input', adminPassword);
+    const [loginResponse] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/admin/api/login') && response.request().method() === 'POST'),
+      page.click('#login-submit'),
+    ]);
+    assert.equal(loginResponse.status(), 200);
+    await page.locator('#workspace-view').waitFor({ state: 'visible' });
+    await page.locator('[data-testid="sidebar-tree"] [data-action="select-provider"]').filter({ hasText: 'Legacy Translate' }).waitFor();
+    assert.equal(await page.locator('[data-testid="revision-label"]').textContent(), 'rev 0');
+    assert.equal(await page.locator('[data-testid="provider-name"]').inputValue(), 'Legacy Translate');
+    assert.equal(await page.locator('#provider-api-key').inputValue(), '');
+    assert.ok((await page.locator('body').innerText()).includes('已配置'));
+    assert.ok(!(await page.content()).includes(seedKey));
+    const legacyPayload = await apiProviders(page);
+    assert.ok(!legacyPayload.text.includes(seedKey));
+    assert.ok(!legacyPayload.text.includes('"api_key"'));
+
+    // 新增 Provider A（写密钥）。
+    await page.click('[data-testid="add-provider-btn"]');
+    await page.locator('[data-testid="provider-editor"]').waitFor({ state: 'visible' });
+    await page.fill('[data-testid="provider-name"]', 'E2E Provider A');
+    await page.fill('[data-testid="provider-base-url"]', `${providerMock.base}/v1`);
+    await page.fill('[data-testid="provider-model"]', 'ok-model');
+    await page.fill('[data-testid="provider-timeout"]', '5000');
+    await page.fill('[data-testid="provider-attempts"]', '2');
+    await page.fill('[data-testid="provider-temperature"]', '0.2');
+    await page.fill('[data-testid="provider-api-key"]', providerKey);
+    await waitContains(page, '[data-testid="save-status"]', '有未保存更改');
+    await saveAndWait(page, 1);
+    assert.equal(await page.locator('#provider-api-key').inputValue(), '');
+    assert.equal(await page.locator('[data-testid="clear-key-btn"]').count(), 1);
+    assert.ok(!(await page.content()).includes(providerKey));
+    assert.ok((await page.locator('[data-testid="sidebar-tree"]').innerText()).includes('E2E Provider A'));
+    assert.ok((await page.locator('[data-testid="key-status"]').textContent()).includes('已配置'));
+
+    // 新增 Provider B（不写密钥）。
+    await page.click('[data-testid="add-provider-btn"]');
+    await page.locator('[data-testid="provider-editor"]').waitFor({ state: 'visible' });
+    await page.fill('[data-testid="provider-name"]', 'E2E Provider B');
+    await page.fill('[data-testid="provider-base-url"]', `${providerMock.base}/v1`);
+    await page.fill('[data-testid="provider-model"]', 'fail-model');
+    await page.fill('[data-testid="provider-timeout"]', '3000');
+    await page.fill('[data-testid="provider-attempts"]', '1');
+    await page.fill('[data-testid="provider-temperature"]', '0');
+    await saveAndWait(page, 2);
+    assert.equal(await page.locator('#provider-api-key').inputValue(), '');
+    await waitContains(page, '[data-testid="key-status"]', '未配置');
+    assert.ok((await page.locator('[data-testid="sidebar-tree"]').innerText()).includes('E2E Provider B'));
+
+    // 分组 CRUD、组内顺序与分组顺序。
+    await page.click('[data-testid="add-group-btn"]');
+    await page.locator('[data-testid="group-editor"]').waitFor({ state: 'visible' });
+    await page.fill('[data-testid="group-name"]', 'E2E Group');
+    await page.selectOption('[data-testid="group-add-provider-select"]', { label: 'E2E Provider A' });
+    await page.click('[data-testid="group-add-provider-btn"]');
+    await page.selectOption('[data-testid="group-add-provider-select"]', { label: 'E2E Provider B' });
+    await page.click('[data-testid="group-add-provider-btn"]');
+    let order = await page.locator('[data-testid="group-provider-order"] .order-name').allTextContents();
+    assert.deepEqual(order, ['E2E Provider A', 'E2E Provider B']);
+    await page.getByRole('button', { name: '上移 E2E Provider B' }).click();
+    order = await page.locator('[data-testid="group-provider-order"] .order-name').allTextContents();
+    assert.deepEqual(order, ['E2E Provider B', 'E2E Provider A']);
+    await page.getByRole('button', { name: '上移分组 E2E Group' }).click();
+    const groupNames = await page.locator('[data-testid="sidebar-tree"] .group-select .group-name-text').allTextContents();
+    assert.deepEqual(groupNames, ['E2E Group', 'Default']);
+    await saveAndWait(page, 3);
+
+    const rev3 = JSON.parse((await apiProviders(page)).text);
+    assert.deepEqual(rev3.effectiveChain.map((step) => step.providerName), ['E2E Provider B', 'E2E Provider A', 'Legacy Translate']);
+    assert.deepEqual(rev3.effectiveChain.map((step) => step.groupName), ['E2E Group', 'E2E Group', 'Default']);
+
+    // 单 Provider 失败分类（不泄漏上游响应）。
+    await selectProvider(page, 'E2E Provider B');
+    const [testBResponse] = await Promise.all([
+      page.waitForResponse((response) => response.url().includes('/admin/api/providers/') && response.url().endsWith('/test')),
+      page.click('[data-testid="test-provider-btn"]'),
+    ]);
+    assert.equal(testBResponse.status(), 200);
+    const testBData = JSON.parse(await testBResponse.text());
+    assert.equal(testBData.ok, false);
+    assert.equal(testBData.category, 'auth');
+    assert.equal(testBData.code, 'PROVIDER_TEST_FAILED');
+    await waitContains(page, '[data-testid="provider-test-result"]', '测试失败');
+    assert.ok((await page.locator('[data-testid="provider-test-result"]').innerText()).includes('认证失败'));
+    assert.ok(!(await page.content()).includes('upstream-secret-body'));
+    const failureCall = providerMock.requests.filter((item) => item.model === 'fail-model').at(-1);
+    assert.ok(failureCall && failureCall.authorized === false);
+
+    // Provider 启停与生效链更新。
+    await page.getByRole('button', { name: '停用 E2E Provider B' }).click();
+    await waitContains(page, '[data-testid="save-status"]', '有未保存更改');
+    await saveAndWait(page, 4);
+    const rev4 = JSON.parse((await apiProviders(page)).text);
+    assert.deepEqual(rev4.effectiveChain.map((step) => step.providerName), ['E2E Provider A', 'Legacy Translate']);
+    await page.getByRole('button', { name: '启用 E2E Provider B' }).click();
+    await saveAndWait(page, 5);
+    const rev5 = JSON.parse((await apiProviders(page)).text);
+    assert.deepEqual(rev5.effectiveChain.map((step) => step.providerName), ['E2E Provider B', 'E2E Provider A', 'Legacy Translate']);
+
+    // 复制（不复制密钥）与删除。
+    await selectProvider(page, 'E2E Provider A');
+    await page.click('[data-testid="duplicate-provider-btn"]');
+    await page.locator('[data-testid="provider-editor"]').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('[data-testid="provider-name"]').inputValue(), 'E2E Provider A 副本');
+    await waitContains(page, '[data-testid="key-status"]', '未配置');
+    assert.equal(await page.locator('[data-testid="clear-key-btn"]').count(), 0);
+    await saveAndWait(page, 6);
+    const rev6 = JSON.parse((await apiProviders(page)).text);
+    assert.equal(rev6.providers.length, 4);
+    assert.ok(rev6.providers.some((item) => item.name === 'E2E Provider A 副本' && item.hasApiKey === false));
+    await selectProvider(page, 'E2E Provider A 副本');
+    await page.click('[data-testid="delete-provider-btn"]');
+    await saveAndWait(page, 7);
+    const rev7 = JSON.parse((await apiProviders(page)).text);
+    assert.equal(rev7.providers.length, 3);
+    assert.ok(!rev7.providers.some((item) => item.name === 'E2E Provider A 副本'));
+
+    // 编辑 Provider A：留空密钥保持不变。
+    await selectProvider(page, 'E2E Provider A');
+    await page.fill('[data-testid="provider-name"]', 'E2E Provider A2');
+    assert.equal(await page.locator('#provider-api-key').inputValue(), '');
+    await saveAndWait(page, 8);
+    const rev8 = JSON.parse((await apiProviders(page)).text);
+    const providerA = rev8.providers.find((item) => item.name === 'E2E Provider A2');
+    assert.ok(providerA && providerA.hasApiKey === true);
+    const providerB = rev8.providers.find((item) => item.name === 'E2E Provider B');
+    assert.ok(providerB && providerB.hasApiKey === false);
+    const preserveRequest = capturedRequests.filter((item) => item.method === 'PUT' && item.url.endsWith('/admin/api/providers')).at(-1);
+    const preserveBody = JSON.parse(preserveRequest.body);
+    const preserveInput = preserveBody.providers.find((item) => item.id === providerA.id);
+    assert.ok(!Object.prototype.hasOwnProperty.call(preserveInput, 'api_key'), '留空密钥保存时不应发送 api_key');
+    assert.ok(!(await page.content()).includes(providerKey));
+    assert.ok(!(await page.content()).includes(seedKey));
+
+    // 单 Provider 测试成功：保存的密钥实际用于上游请求，但不回显。
+    await selectProvider(page, 'E2E Provider A2');
+    const [testAResponse] = await Promise.all([
+      page.waitForResponse((response) => response.url().includes('/admin/api/providers/') && response.url().endsWith('/test')),
+      page.click('[data-testid="test-provider-btn"]'),
+    ]);
+    assert.equal(testAResponse.status(), 200);
+    const testAData = JSON.parse(await testAResponse.text());
+    assert.equal(testAData.ok, true);
+    assert.equal(testAData.model, 'ok-model');
+    await waitContains(page, '[data-testid="provider-test-result"]', '测试通过');
+    const successCall = providerMock.requests.filter((item) => item.model === 'ok-model').at(-1);
+    assert.ok(successCall && successCall.authorized === true, '保存的 Provider 密钥未正确发送到上游');
+    assert.ok(!(await page.content()).includes('mock translated text'));
+    assert.ok(!(await page.content()).includes(providerKey));
+
+    // PC 1440 双栏、无横向溢出、固定保存条。
+    await page.evaluate(() => window.scrollTo(0, 0));
+    const desktopLayout = await page.evaluate(() => {
+      const sidebar = document.querySelector('[data-testid="sidebar"]').getBoundingClientRect();
+      const editor = document.querySelector('[data-testid="editor-panel"]').getBoundingClientRect();
+      const dock = document.querySelector('[data-testid="save-dock"]');
+      const dockRect = dock.getBoundingClientRect();
+      return {
+        noOverflow: Math.max(document.documentElement.scrollWidth, document.body.scrollWidth) <= window.innerWidth + 1,
+        twoColumn: editor.left >= sidebar.right - 1 && sidebar.width >= 240,
+        saveDockPosition: getComputedStyle(dock).position,
+        saveButtonVisible: document.querySelector('[data-testid="save-btn"]').getBoundingClientRect().height >= 38,
+        dockVisible: dockRect.height > 30 && dockRect.bottom <= window.innerHeight + 1,
+      };
+    });
+    assert.equal(desktopLayout.noOverflow, true, `desktop 横向溢出: ${JSON.stringify(desktopLayout)}`);
+    assert.equal(desktopLayout.twoColumn, true, `desktop 应为双栏: ${JSON.stringify(desktopLayout)}`);
+    assert.equal(desktopLayout.saveDockPosition, 'fixed');
+    assert.equal(desktopLayout.saveButtonVisible, true);
+    assert.equal(desktopLayout.dockVisible, true);
+    await page.screenshot({ path: path.join(shotDir, 'desktop-1440.png') });
+
+    // 手机 390 单列、分组折叠、16px 输入框、触控目标 ≥44px、底部固定保存条、无溢出。
+    const mobilePage = await context.newPage();
+    mobilePage.on('pageerror', (error) => pageErrors.push(String(error)));
+    await mobilePage.setViewportSize({ width: 390, height: 844 });
+    await mobilePage.goto(`${mainBase}/admin/providers`, { waitUntil: 'domcontentloaded' });
+    await mobilePage.locator('#workspace-view').waitFor({ state: 'visible' });
+    await mobilePage.locator('[data-testid="sidebar-tree"] [data-action="select-provider"]').filter({ hasText: 'E2E Provider A2' }).first().waitFor();
+    await selectProvider(mobilePage, 'E2E Provider A2');
+    const firstToggle = mobilePage.locator('[data-testid="sidebar-tree"] .group-toggle').first();
+    const firstGroup = firstToggle.locator('xpath=ancestor::section[contains(@class,"group-block")]');
+    assert.equal(await firstGroup.locator('.group-body').isVisible(), true);
+    await firstToggle.click();
+    assert.equal(await firstGroup.locator('.group-body').isVisible(), false);
+    assert.equal(await firstToggle.getAttribute('aria-expanded'), 'false');
+    await firstToggle.click();
+    assert.equal(await firstGroup.locator('.group-body').isVisible(), true);
+    const mobileLayout = await mobilePage.evaluate(() => {
+      const sidebar = document.querySelector('[data-testid="sidebar"]').getBoundingClientRect();
+      const editor = document.querySelector('[data-testid="editor-panel"]').getBoundingClientRect();
+      const dock = document.querySelector('[data-testid="save-dock"]');
+      const dockRect = dock.getBoundingClientRect();
+      const visible = (node) => {
+        const rect = node.getBoundingClientRect();
+        const style = getComputedStyle(node);
+        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+      };
+      const touchViolations = [];
+      document.querySelectorAll('#workspace-view button, #workspace-view input:not([type="checkbox"]), #workspace-view select, #workspace-view textarea, #workspace-view .toggle').forEach((node) => {
+        if (!visible(node)) return;
+        const rect = node.getBoundingClientRect();
+        if (rect.height < 43.5) {
+          touchViolations.push({ tag: node.tagName, id: node.id, cls: node.className, height: Math.round(rect.height) });
+        }
+        if (node.matches('.icon-btn, .group-toggle, .row-enable') && rect.width < 43.5) {
+          touchViolations.push({ tag: node.tagName, id: node.id, cls: node.className, width: Math.round(rect.width) });
+        }
+      });
+      const smallFonts = [];
+      document.querySelectorAll('#workspace-view input:not([type="checkbox"]), #workspace-view select, #workspace-view textarea').forEach((node) => {
+        if (!visible(node)) return;
+        const size = parseFloat(getComputedStyle(node).fontSize);
+        if (size < 16) smallFonts.push({ tag: node.tagName, id: node.id, size });
+      });
+      return {
+        noOverflow: Math.max(document.documentElement.scrollWidth, document.body.scrollWidth) <= window.innerWidth + 1,
+        singleColumn: editor.top >= sidebar.bottom - 1,
+        saveDockPosition: getComputedStyle(dock).position,
+        dockAtBottom: Math.abs(dockRect.bottom - window.innerHeight) <= 1,
+        touchViolations,
+        smallFonts,
+      };
+    });
+    assert.equal(mobileLayout.noOverflow, true, `mobile 横向溢出: ${JSON.stringify(mobileLayout)}`);
+    assert.equal(mobileLayout.singleColumn, true, `mobile 应为单列: ${JSON.stringify(mobileLayout)}`);
+    assert.equal(mobileLayout.saveDockPosition, 'fixed');
+    assert.equal(mobileLayout.dockAtBottom, true);
+    assert.deepEqual(mobileLayout.touchViolations, []);
+    assert.deepEqual(mobileLayout.smallFonts, []);
+    await mobilePage.screenshot({ path: path.join(shotDir, 'mobile-390.png') });
+    await mobilePage.close();
+
+    // 整链测试：未注入 ChainTester 时友好提示不可用。
+    const [chainResponse] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/admin/api/chain/test') && response.request().method() === 'POST'),
+      page.click('[data-testid="chain-test-btn"]'),
+    ]);
+    assert.equal(chainResponse.status(), 503);
+    const chainData = JSON.parse(await chainResponse.text());
+    assert.equal(chainData.error.code, 'CHAIN_TESTER_UNAVAILABLE');
+    await waitContains(page, '[data-testid="chain-test-result"]', 'CHAIN_TESTER_UNAVAILABLE');
+    assert.ok((await page.locator('[data-testid="chain-test-result"]').innerText()).includes('暂未接入'));
+
+    // 明确清除保存的密钥。
+    await selectProvider(page, 'E2E Provider A2');
+    await page.click('[data-testid="clear-key-btn"]');
+    await waitContains(page, '[data-testid="key-status"]', '保存后清除');
+    await saveAndWait(page, 9);
+    assert.equal(await page.locator('[data-testid="clear-key-btn"]').count(), 0);
+    await waitContains(page, '[data-testid="key-status"]', '未配置');
+    const rev9 = JSON.parse((await apiProviders(page)).text);
+    const clearedProvider = rev9.providers.find((item) => item.name === 'E2E Provider A2');
+    assert.ok(clearedProvider && clearedProvider.hasApiKey === false);
+    const clearRequest = capturedRequests.filter((item) => item.method === 'PUT' && item.url.endsWith('/admin/api/providers')).at(-1);
+    const clearInput = JSON.parse(clearRequest.body).providers.find((item) => item.id === clearedProvider.id);
+    assert.equal(clearInput.api_key, '');
+
+    // 版本冲突提示与重新加载。
+    const bumpResult = await page.evaluate(async () => {
+      const sessionResponse = await fetch('/admin/api/session');
+      const session = await sessionResponse.json();
+      const getResponse = await fetch('/admin/api/providers');
+      const current = await getResponse.json();
+      const etag = getResponse.headers.get('etag');
+      const providers = current.providers.map((item) => ({
+        id: item.id, name: item.name, enabled: item.enabled, base_url: item.base_url,
+        model: item.model, timeout_ms: item.timeout_ms, max_attempts: item.max_attempts,
+        temperature: item.temperature,
+      }));
+      const groups = current.groups.map((group) => ({
+        id: group.id,
+        name: group.name === 'E2E Group' ? 'E2E Group Server' : group.name,
+        enabled: group.enabled,
+        provider_ids: group.provider_ids,
+      }));
+      const response = await fetch('/admin/api/providers', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': session.csrf, 'If-Match': etag },
+        body: JSON.stringify({ expectedRevision: current.revision, providers, groups }),
+      });
+      return { status: response.status, nextEtag: response.headers.get('etag') || '' };
+    });
+    assert.equal(bumpResult.status, 200);
+    await selectGroup(page, 'E2E Group');
+    await page.fill('[data-testid="group-name"]', 'E2E Group Local');
+    const [conflictResponse] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/admin/api/providers') && response.request().method() === 'PUT'),
+      page.click('[data-testid="save-btn"]'),
+    ]);
+    assert.equal(conflictResponse.status(), 412);
+    await page.locator('[data-testid="conflict-banner"]').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('[data-testid="save-btn"]').isDisabled(), true);
+    assert.ok((await page.locator('[data-testid="save-dock"]').innerText()).includes('版本冲突'));
+    const [reloadResponse] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/admin/api/providers') && response.request().method() === 'GET'),
+      page.click('[data-testid="reload-conflict-btn"]'),
+    ]);
+    assert.equal(reloadResponse.status(), 200);
+    await page.locator('[data-testid="conflict-banner"]').waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('[data-testid="revision-label"]').textContent(), 'rev 10');
+    await page.locator('[data-testid="sidebar-tree"] [data-action="select-group"]').filter({ hasText: 'E2E Group Server' }).waitFor();
+
+    // 退出登录后 API 失效、页面回到仅登录表单。
+    const [logoutResponse] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/admin/api/logout') && response.request().method() === 'POST'),
+      page.click('[data-testid="logout-btn"]'),
+    ]);
+    assert.equal(logoutResponse.status(), 200);
+    await page.locator('#login-view').waitFor({ state: 'visible' });
+    await waitContains(page, '#login-notice', '已安全退出');
+    assert.equal(await page.locator('#workspace-view').isVisible(), false);
+    assert.equal(await page.locator('#workspace-view').textContent(), '');
+    const afterLogout = await page.evaluate(async () => {
+      const response = await fetch('/admin/api/providers');
+      return { status: response.status, body: await response.text() };
+    });
+    assert.equal(afterLogout.status, 401);
+    assert.ok(!(await page.content()).includes('E2E Provider'));
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.locator('#login-view').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#workspace-view').isVisible(), false);
+    await page.close();
+
+    // 错误口令限流（独立 IP 头，不影响主会话）：第 6 次返回 429 且 UI 友好提示。
+    const rateContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const ratePage = await rateContext.newPage();
+    await ratePage.setExtraHTTPHeaders({ 'X-Forwarded-For': '203.0.113.77' });
+    await ratePage.goto(`${mainBase}/admin/providers`, { waitUntil: 'domcontentloaded' });
+    await ratePage.locator('#login-view').waitFor({ state: 'visible' });
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      await ratePage.fill('#login-form input', `wrong-rate-${attempt}`);
+      const [response] = await Promise.all([
+        ratePage.waitForResponse((res) => res.url().endsWith('/admin/api/login') && res.request().method() === 'POST'),
+        ratePage.click('#login-submit'),
+      ]);
+      assert.equal(response.status(), 401);
+      await waitContains(ratePage, '#login-error', '口令不正确');
+    }
+    await ratePage.fill('#login-form input', 'wrong-rate-final');
+    const [limitedResponse] = await Promise.all([
+      ratePage.waitForResponse((res) => res.url().endsWith('/admin/api/login') && res.request().method() === 'POST'),
+      ratePage.click('#login-submit'),
+    ]);
+    assert.equal(limitedResponse.status(), 429);
+    const retryAfter = Number.parseInt(limitedResponse.headers()['retry-after'] || '', 10);
+    assert.ok(retryAfter > 0, `Retry-After 无效: ${limitedResponse.headers()['retry-after']}`);
+    await waitContains(ratePage, '#login-error', '尝试次数过多');
+    assert.equal(await ratePage.locator('#workspace-view').isVisible(), false);
+    await rateContext.close();
+
+    // 管理员未配置（404）时页面仍可加载登录壳，但 API 全部 404 且无数据。
+    const disabledContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const disabledPage = await disabledContext.newPage();
+    await disabledPage.goto(`${disabledBase}/admin/providers`, { waitUntil: 'domcontentloaded' });
+    await disabledPage.locator('#login-view').waitFor({ state: 'visible' });
+    await waitContains(disabledPage, '#login-notice', '管理功能未启用');
+    assert.equal(await disabledPage.locator('#workspace-view').isVisible(), false);
+    const disabledApis = await disabledPage.evaluate(async () => {
+      const session = await fetch('/admin/api/session');
+      const providers = await fetch('/admin/api/providers');
+      return { session: session.status, providers: providers.status };
+    });
+    assert.equal(disabledApis.session, 404);
+    assert.equal(disabledApis.providers, 404);
+    await disabledPage.fill('#login-form input', 'anything');
+    const [disabledLogin] = await Promise.all([
+      disabledPage.waitForResponse((response) => response.url().endsWith('/admin/api/login') && response.request().method() === 'POST'),
+      disabledPage.click('#login-submit'),
+    ]);
+    assert.equal(disabledLogin.status(), 404);
+    await waitContains(disabledPage, '#login-error', '管理功能未启用');
+    assert.ok(!(await disabledPage.content()).includes('Legacy Translate'));
+    await disabledContext.close();
+
+    // 响应体、请求、DOM、日志与 mock 都不得泄漏 Provider 密钥/上游原始响应。
+    await flushResponses();
+    for (const response of capturedResponses) {
+      assert.ok(!response.text.includes(seedKey), `响应泄漏旧密钥: ${response.url}`);
+      assert.ok(!response.text.includes(providerKey), `响应泄漏新密钥: ${response.url}`);
+      assert.ok(!response.text.includes('upstream-secret-body'), `响应泄漏上游失败响应: ${response.url}`);
+      assert.ok(!response.text.includes('mock translated text'), `响应泄漏上游成功响应: ${response.url}`);
+    }
+    for (const request of capturedRequests) {
+      assert.ok(!request.url.includes(seedKey) && !request.url.includes(providerKey), 'URL 不应包含密钥');
+      assert.ok(!request.body.includes(seedKey), '旧密钥不应出现在任何请求体');
+    }
+    const keyBearingRequests = capturedRequests.filter((item) => item.body.includes(providerKey));
+    assert.equal(keyBearingRequests.length, 1, '新密钥只应通过首次保存 PUT 写入一次');
+    assert.equal(keyBearingRequests[0].method, 'PUT');
+    assert.ok(keyBearingRequests[0].url.endsWith('/admin/api/providers'));
+    for (const line of [...pageErrors, ...consoleLines]) {
+      assert.ok(!line.includes(seedKey) && !line.includes(providerKey), '浏览器日志/错误不应包含密钥');
+    }
+    assert.deepEqual(pageErrors, []);
+    for (const logs of [mainServer.logs(), disabledServer.logs()]) {
+      assert.ok(!logs.includes(seedKey), '服务端日志泄漏旧密钥');
+      assert.ok(!logs.includes(providerKey), '服务端日志泄漏新密钥');
+      assert.ok(!logs.includes('upstream-secret-body'), '服务端日志泄漏上游原始响应');
+    }
+    assert.ok(fs.existsSync(path.join(shotDir, 'desktop-1440.png')));
+    assert.ok(fs.existsSync(path.join(shotDir, 'mobile-390.png')));
+    console.log('admin-providers E2E 全部通过');
+  }
+} catch (error) {
+  console.error(`admin-providers E2E 失败：${error?.stack || error}`);
+  process.exitCode = 1;
+} finally {
+  if (browser) await browser.close().catch(() => {});
+  await stopProcess(mainServer?.proc);
+  await stopProcess(disabledServer?.proc);
+  if (providerMock) await closeServer(providerMock.server);
+  fs.rmSync(tempDir, { recursive: true, force: true });
+}

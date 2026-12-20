@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#000000">
+  <meta name="color-scheme" content="dark">
+  <meta name="robots" content="noindex,nofollow">
+  <title>XPost · Provider 管理</title>
+  <link rel="stylesheet" href="/admin/providers.css">
+</head>
+<body>
+  <main id="app" class="admin-app">
+    <div id="boot-screen" class="boot-screen" role="status">正在加载管理界面…</div>
+
+    <section id="login-view" class="login-view" hidden>
+      <form id="login-form" class="login-card" novalidate>
+        <div class="login-brand">XPOST <span>ADMIN</span></div>
+        <h1>Provider 配置管理</h1>
+        <p class="login-lede">维护 AI Provider、密钥与分组回退顺序。此页面不提供公开入口。</p>
+        <div id="login-notice" class="alert alert-warn" role="status" hidden></div>
+        <div class="login-field">
+          <label class="field-label" for="login-password">管理员口令</label>
+          <input id="login-password" class="input" name="password" type="password" autocomplete="current-password" autofocus required>
+        </div>
+        <div id="login-error" class="alert alert-error" role="alert" hidden></div>
+        <button id="login-submit" class="btn btn-primary btn-block" type="submit">登录</button>
+      </form>
+    </section>
+
+    <section id="workspace-view" class="workspace-view" hidden></section>
+  </main>
+  <noscript><p class="noscript-note">Provider 管理页面需要 JavaScript。</p></noscript>
+  <script type="module" src="/admin/providers.js"></script>
+</body>
+</html>

@@ -239,6 +239,15 @@ func New(cfg Config) http.Handler {
 	})
 	mux.HandleFunc("/", s.static)
 	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/admin/providers", "/admin/providers/":
+			s.adminProvidersPage(w, r)
+			return
+		case "/admin/providers.js", "/admin/providers.css":
+			w.Header().Set("x-robots-tag", "noindex, nofollow")
+			s.static(w, r)
+			return
+		}
 		if r.URL.Path == "/admin" || strings.HasPrefix(r.URL.Path, "/admin/") {
 			adminHandler.ServeHTTP(w, r)
 			return
@@ -437,8 +446,14 @@ func (s *server) sendDeployLog(tg *telegram.Handler) {
 	}
 	s.setDeployStatus("sending")
 	notes := strings.TrimSpace(s.cfg.DeployNotes)
+	adminURL := strings.TrimRight(s.cfg.PublicBase, "/") + "/admin/providers"
+	adminLine := "AI Provider 管理页：" + adminURL
+	if strings.TrimSpace(s.cfg.AdminPassword) == "" {
+		adminLine += "（未配置管理员环境变量时返回 404）"
+	}
 	message := "XPost 部署完成\n" +
 		"地址：" + s.cfg.PublicBase + "\n" +
+		adminLine + "\n" +
 		"build：" + build + "\n\n" +
 		"本次更新：\n" + notes
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1756,6 +1771,34 @@ func newUpstreamClient(hosts map[string]struct{}, timeout time.Duration) *http.C
 			return nil
 		},
 	}
+}
+
+// adminProvidersPage serves the standalone provider management shell. It is
+// public so the page can render its login form, but it carries no data and all
+// reads/writes still go through the authenticated /admin/api/* handler.
+func (s *server) adminProvidersPage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("allow", "GET, HEAD")
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if s.cfg.PublicDir == "" {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "not found")
+		return
+	}
+	file := filepath.Join(s.cfg.PublicDir, "admin", "providers.html")
+	if info, err := os.Stat(file); err != nil || info.IsDir() {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "not found")
+		return
+	}
+	w.Header().Set("cache-control", "no-cache")
+	w.Header().Set("x-robots-tag", "noindex, nofollow")
+	w.Header().Set("x-content-type-options", "nosniff")
+	w.Header().Set("x-frame-options", "DENY")
+	w.Header().Set("referrer-policy", "no-referrer")
+	w.Header().Set("content-security-policy",
+		"default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+	http.ServeFile(w, r, file)
 }
 
 func (s *server) static(w http.ResponseWriter, r *http.Request) {
