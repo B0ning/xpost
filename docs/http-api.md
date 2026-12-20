@@ -245,11 +245,12 @@ HTTP API 超限统一返回 `429 RATE_LIMITED` + `Retry-After`（单位秒，至
 
 - 页面外壳只含登录表单与启动提示，不含 Provider 数据；未配置 `ADMIN_PASSWORD` 时保持登录壳并显示“管理功能未启用（未配置管理员口令）”，不能访问任何数据；配置后登录进入管理界面。`public/index.html`、`tweet.html` 等公开页面不链接该地址。
 - 登录后显示 `rev <n>`、存储来源（`file`/`legacy_env`）与存储状态徽标；若 session 返回 `persistence.ready=false`，页面显示存储异常及错误码并保留重试入口。退出登录调用 `POST /admin/api/logout`，清空页面内存中的配置、密钥草稿与工作区；会话失效时自动回到登录壳。
-- 布局：暗色主题，PC（如 1440px）双栏（左侧 Provider/分组树 + “当前生效顺序（草稿）”，右侧编辑与测试区），手机（如 390px）单列与底部固定保存栏，排序/操作使用按钮而非拖拽。
-- Provider：新增、编辑、复制（不复制密钥）、删除（同时从分组移除引用）、启停；字段含名称、Base URL、模型、超时（1000–120000ms）、最大尝试次数（1–5）、Temperature（0–2）、启用状态。分组：新增、编辑、删除、启停、组内 Provider 增删与上下移动、分组上下排序。
+- 布局：only-dark 语义 token（页面底 `#0A0A0B`、分层表面 `#111214`/`#1A1B1E`/`#222327`、10%/16% 边框、XPost 蓝 `#1D9BF0`、warn/success/danger 状态色、focus-visible 焦点环、elevation/圆角层级）；PC（如 1440px）双栏（左侧 Provider/分组树 + “当前生效顺序（草稿）”，右侧编辑与测试区），手机（如 390px）单列与底部固定保存栏，排序/操作使用按钮而非拖拽，触控目标 ≥44px。Read Frog 仅 clean-room 参考（见 [design/ui-read-frog-alignment.md](./design/ui-read-frog-alignment.md)）。
+- Provider：新增、编辑、复制（不复制密钥）、删除（同时从分组移除引用）、启停；编辑区按基本信息/连接/模型/高级/测试分区；字段含名称、Base URL、模型、超时（1000–120000ms）、最大尝试次数（1–5）、Temperature（0–2）、启用状态。分组：新增、编辑、删除、启停、组内 Provider 增删与上下移动、分组上下排序。
 - API Key（只写不读）：已保存时显示“已配置/只写不读”，输入框为空且不把 key 写入 DOM；留空保存表示保留，输入新值表示替换，清除已保存 key 必须点击明确按钮并在保存时发送 `api_key:""`。页面保存请求不会发送未修改的旧密钥，也不在 URL/日志/页面文本中显示密钥。
 - 保存：`PUT /admin/api/providers` 同时提交 `expectedRevision` 与 `If-Match`（当前响应 ETag）；412 时显示版本冲突横幅并禁用保存，点击“重新加载”重新拉取最新配置；401 回到登录；429 显示按 `Retry-After` 计算的等待提示；校验错误展示脱敏后的 `problems` 摘要。
-- 单 Provider 测试：输入测试文本（默认 `Hello`，最多 200 字符），调用已保存 Provider 的 `/admin/api/providers/{id}/test`，显示通过/失败、分类、错误码、模型与延迟；失败结果来自服务端分类，不展示上游原始响应。
+- 单 Provider 测试：输入测试文本（默认 `Hello`，最多 200 字符），调用已保存 Provider 的 `/admin/api/providers/{id}/test`，显示通过/失败、分类、错误码、模型与延迟，并在连接分区同步内联连接状态；连接字段变更会清除旧结果；失败结果来自服务端分类，不展示上游原始响应。
+- 模型拉取：模型字段旁“拉取模型”按钮调用 `POST /admin/api/providers/{id}/models`（使用已保存配置）；当前 Provider 有未保存改动时禁用并提示“先保存再拉取”。状态覆盖 idle/loading（`拉取中…`）/error（红色内联提示 + `重试`）/empty（`未返回模型` + `重试`）/success（可搜索列表选择写回 `provider.model`，保留手动输入/自定义模型）；本地 429 按 `Retry-After` 显示等待秒数，上游 429 显示“上游限流”，不展示上游响应体或密钥；切换 Provider、重载、保存、退出登录时清空列表并丢弃旧响应。
 - 整链测试：输入测试文本（最多 500 字符）调用 `/admin/api/chain/test`；使用当前 Provider 快照按真实回退链执行测试，页面显示整体结果/输出与逐 attempt 的 Provider、延迟、category/errorClass。该测试使用隔离临时引擎，不写入翻译缓存或生产冷却状态；Provider 存储不可用或未注入 ChainTester 时返回持久化错误或 `CHAIN_TESTER_UNAVAILABLE`，页面显示对应提示。
 - 部署完成消息（`sendDeployLog`）会在地址与 build 之间附带完整的 `AI Provider 管理页：<PUBLIC_BASE>/admin/providers` 行；若管理员环境变量未配置则附加“（未配置管理员环境变量时返回 404）”。`/api/health.deployLog` 只反映发送状态，不暴露消息正文或地址。
 
@@ -337,7 +338,7 @@ HTTP API 超限统一返回 `429 RATE_LIMITED` + `Retry-After`（单位秒，至
 - 上游响应体最多读取 1 MiB：仅接受 JSON 对象且 `data` 为数组（缺失/非数组/非法 JSON/项缺少字符串 `id`/超限均为 `invalid_response`）；`data:[]` 返回成功空列表。`models` 按 `data[].id` 原顺序：`TrimSpace`，丢弃空/控制字符/超过 200 rune/与已配置密钥冲突的项，去重并保留首次出现；不返回 `owned_by`/`created` 等字段。
 - 成功返回 `200`（`Content-Type: application/json; charset=utf-8`，带 `Cache-Control: no-store` 等 Admin 安全头）：
   `{"providerId":"p1","models":["gpt-4o-mini","deepseek-chat"],"count":2,"latencyMs":123}`；空列表为 `"models":[]`、`"count":0`。
-- 错误沿用 Admin error envelope：上游 401/403 → `502 MODELS_FETCH_FAILED` + `auth`；上游 429 → `502 MODELS_FETCH_FAILED` + `rate_limited`；其它非 2xx → `502` + `http_error`；超时 → `504` + `timeout`；取消/网络/连接/重定向拒绝 → `502` + `canceled`/`network`；非法/超限响应 → `502` + `invalid_response`；请求过频 → `429 RATE_LIMITED` + `Retry-After`（与 Provider 测试/整链测试共享 10/IP/分钟、30 全局/分钟配额）。错误不包含上游响应体、URL、API key 或 Provider 名称。
+- 错误沿用 Admin error envelope：上游 401/403 → `502 MODELS_FETCH_FAILED` + `auth`；上游 429 → `502 MODELS_FETCH_FAILED` + `rate_limited`；其它非 2xx → `502` + `http_error`；超时 → `504` + `timeout`；取消/网络/连接/重定向拒绝 → `502` + `canceled`/`network`；非法/超限响应 → `502` + `invalid_response`；请求过频 → `429 RATE_LIMITED`（`category:"rate_limit"`）+ `Retry-After`（与 Provider 测试/整链测试共享 10/IP/分钟、30 全局/分钟配额）。错误不包含上游响应体、URL、API key 或 Provider 名称。
 - 每次请求只读当前快照，不修改 ProviderStore、schema 或 revision，不落盘、不写翻译缓存/冷却/卡片缓存，也不做服务端模型列表缓存。
 
 #### `POST /admin/api/chain/test`
@@ -350,11 +351,10 @@ HTTP API 超限统一返回 `429 RATE_LIMITED` + `Retry-After`（单位秒，至
 - 每个 attempt 含 `groupId`、`providerId`、`ok`、`latencyMs`、`category`、`errorClass`（失败时）；`category` 由错误类别映射：`auth`、`rate_limited`、`timeout`、`canceled`、`network`、`invalid_response`（`invalid_output`/`invalid_response`）、`http_error`（`client_error`/`server_error`）、`ok` 或 `error`。原始错误类别集合：`timeout|canceled|network|rate_limited|auth|client_error|server_error|invalid_output|invalid_response|other`。错误类别与输出均经快照密钥脱敏，不包含 key、URL 查询串、原文或上游响应正文。
 - 错误：`504 CHAIN_TEST_TIMEOUT`、`502 CHAIN_TEST_CANCELED`、`502 CHAIN_TEST_FAILED`（不泄露底层错误文本）。
 
-## 下一版设计接口（#47，未实现）
+## 管理页交互（#47，已实现）
 
-> 当前路由与行为以本文上文为准；以下为设计定稿、尚未实现的接口/行为，详见对应设计文档。
-
-- **#47 Admin UI**：`/admin/providers` 增加模型拉取/搜索选择状态机，并采用 only-dark 语义 token/层级（Read Frog clean-room 参考，见 [design/ui-read-frog-alignment.md](./design/ui-read-frog-alignment.md)）；模型拉取后端契约见上方的 `POST /admin/api/providers/{id}/models` 与 [design/provider-model-list.md](./design/provider-model-list.md)。
+- `/admin/providers` 采用 only-dark 语义 token/层级与 Read Frog clean-room 交互参考（见 [design/ui-read-frog-alignment.md](./design/ui-read-frog-alignment.md)），保留现有显式保存条、ETag/`If-Match`/412 重载、只写密钥、单 Provider 测试、整链测试、安全头/无公开入口与 PC 双栏/手机单列布局。
+- 模型字段接入 `POST /admin/api/providers/{id}/models` 的 idle/loading/error/empty/success 状态机、可搜索模型列表与手动输入；接口契约见上方的 `POST /admin/api/providers/{id}/models` 与 [design/provider-model-list.md](./design/provider-model-list.md)。
 
 ## Legacy Node 说明
 

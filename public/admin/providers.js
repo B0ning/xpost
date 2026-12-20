@@ -16,6 +16,7 @@ const CATEGORY_LABELS = {
   ok: '正常',
   auth: '认证失败',
   rate_limited: '上游限流',
+  rate_limit: '请求过于频繁',
   timeout: '超时',
   canceled: '已取消',
   network: '网络不可达',
@@ -52,6 +53,7 @@ const CODE_MESSAGES = {
   STORE_UNAVAILABLE: 'Provider 存储暂不可用。',
   PROVIDER_NOT_FOUND: 'Provider 不存在，可能已被删除或尚未保存。',
   PROVIDER_TEST_FAILED: 'Provider 测试失败。',
+  MODELS_FETCH_FAILED: '拉取模型失败。',
   CHAIN_TESTER_UNAVAILABLE: '整链测试暂未接入（CHAIN_TESTER_UNAVAILABLE），待 fallback 引擎接线后可用。',
   CHAIN_TEST_TIMEOUT: '整链测试超时。',
   CHAIN_TEST_CANCELED: '整链测试已取消。',
@@ -86,6 +88,9 @@ const state = {
   providerBusyId: '',
   providerTestToken: 0,
   chainBusy: false,
+  savedProviderSignatures: new Map(),
+  modelFetch: { providerId: '', status: 'idle', models: [], query: '', error: null, latencyMs: 0 },
+  modelFetchToken: 0,
 };
 
 const refs = {
@@ -243,6 +248,72 @@ function hasKeyMutations() {
 
 function isDirty() {
   return draftSignature() !== state.savedSignature || hasKeyMutations();
+}
+
+function providerSignature(provider) {
+  return JSON.stringify({
+    id: provider.id,
+    name: provider.name,
+    enabled: Boolean(provider.enabled),
+    base_url: provider.base_url,
+    model: provider.model,
+    timeout_ms: Number(provider.timeout_ms),
+    max_attempts: Number(provider.max_attempts),
+    temperature: Number(provider.temperature),
+  });
+}
+
+function providerHasUnsavedChanges(provider) {
+  if (!provider) return false;
+  const saved = state.savedProviderSignatures.get(provider.id);
+  if (saved === undefined || saved !== providerSignature(provider)) return true;
+  const pendingKey = state.pendingKeys.get(provider.id) || '';
+  if (pendingKey !== '') return true;
+  return state.clearKeys.has(provider.id);
+}
+
+function emptyModelFetch() {
+  return { providerId: '', status: 'idle', models: [], query: '', error: null, latencyMs: 0 };
+}
+
+function modelFetchFor(providerId) {
+  if (state.modelFetch.providerId === providerId) return state.modelFetch;
+  return { ...emptyModelFetch(), providerId };
+}
+
+function invalidateModelFetch() {
+  state.modelFetchToken += 1;
+  state.modelFetch = emptyModelFetch();
+}
+
+function modelFetchError(res, info) {
+  if (res.networkError || res.status === 0) {
+    return { message: '网络请求失败，请检查连接后重试。', code: info.code || '', category: 'network' };
+  }
+  const wait = Number.parseInt(res.retryAfter || '', 10);
+  if (res.status === 429) {
+    const message = wait > 0 ? `请求过于频繁，请在 ${wait} 秒后重试。` : '请求过于频繁，请稍后重试。';
+    return {
+      message,
+      code: info.code || 'RATE_LIMITED',
+      category: info.category || 'rate_limit',
+      retryAfter: wait > 0 ? wait : 0,
+    };
+  }
+  if (info.code === 'MODELS_FETCH_FAILED') {
+    const category = info.category || 'error';
+    return {
+      message: `拉取模型失败：${categoryLabel(category)}（${info.code}）`,
+      code: info.code,
+      category,
+    };
+  }
+  const codeSuffix = info.code ? `（${info.code}）` : '';
+  return {
+    message: `${info.message || '拉取模型失败。'}${codeSuffix}`,
+    code: info.code,
+    category: info.category,
+  };
 }
 
 function draftEffectiveChain() {
@@ -454,7 +525,9 @@ function resetAuthenticatedState() {
   state.chainTestResult = null;
   state.chainTestText = 'Hello';
   state.chainBusy = false;
+  state.savedProviderSignatures = new Map();
   invalidateProviderTest();
+  invalidateModelFetch();
   clearWorkspaceShell();
 }
 
@@ -814,10 +887,59 @@ function invalidateProviderTest() {
   state.providerTestResult = null;
 }
 
+function connectionFeedbackState(providerId) {
+  const result = state.providerTestResult;
+  if (!result || result.providerId !== providerId) {
+    return { tone: 'idle', text: '连接状态：未测试（测试使用已保存配置）' };
+  }
+  if (result.busy) {
+    return { tone: 'warn', text: '连接状态：正在测试已保存的 Provider…' };
+  }
+  if (result.error) {
+    return { tone: 'fail', text: `连接请求失败：${result.error.message}` };
+  }
+  const data = result.data || {};
+  const latency = Number(data.latencyMs) || 0;
+  if (data.ok) {
+    return { tone: 'ok', text: `连接正常 · ${data.model || '未知模型'} · ${latency} ms` };
+  }
+  return {
+    tone: 'fail',
+    text: `连接失败 · ${categoryLabel(data.category)} · ${data.code || 'PROVIDER_TEST_FAILED'} · ${latency} ms`,
+  };
+}
+
+function updateConnectionFeedback(providerId) {
+  const node = refs.ui?.connectionFeedback;
+  if (!node) return;
+  if (refs.ui.connectionFeedbackProviderId !== providerId) return;
+  const stateInfo = connectionFeedbackState(providerId);
+  node.className = `connection-feedback ${stateInfo.tone}`;
+  node.textContent = stateInfo.text;
+  node.dataset.state = stateInfo.tone;
+}
+
+function resetProviderTestForEdit(providerId) {
+  invalidateProviderTest();
+  const btn = refs.ui?.providerTestButton;
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = '测试此 Provider';
+  }
+  const resultEl = refs.ui?.providerTestResult;
+  if (resultEl) {
+    resultEl.className = 'test-result';
+    resultEl.replaceChildren();
+    resultEl.hidden = true;
+  }
+  updateConnectionFeedback(providerId);
+}
+
 function selectItem(type, id) {
   if (state.selected.type === type && state.selected.id === id) return;
   state.selected = { type, id };
   invalidateProviderTest();
+  invalidateModelFetch();
   renderSidebar();
   renderEditor();
 }
@@ -888,6 +1010,7 @@ function renderKeyBox(provider) {
           keyInput.value = '';
         }
         updateKeyStatus();
+        resetProviderTestForEdit(provider.id);
         refreshDirtyUI();
       },
     });
@@ -901,6 +1024,7 @@ function renderKeyBox(provider) {
       state.clearKeys.delete(provider.id);
     }
     updateKeyStatus();
+    resetProviderTestForEdit(provider.id);
     refreshDirtyUI();
   });
   updateKeyStatus();
@@ -933,11 +1057,14 @@ function renderProviderTestCard(provider) {
     class: 'test-result', hidden: true,
     attrs: { 'data-testid': 'provider-test-result', role: 'status', 'aria-live': 'polite' },
   });
-  const card = h('section', { class: 'card', attrs: { 'aria-label': '单 Provider 测试' } },
+  const card = h('section', {
+    class: 'card editor-test-card',
+    attrs: { 'data-testid': 'provider-test-card', 'aria-label': '单 Provider 测试' },
+  },
     h('div', { class: 'card-head' },
       h('div', {},
-        h('h2', { text: '单 Provider 测试' }),
-        h('p', { text: '测试使用已保存的配置与该 Provider 的密钥；修改后请先保存。' }),
+        h('h2', { text: '测试' }),
+        h('p', { text: '单 Provider 测试使用已保存的配置与该 Provider 的密钥；连接字段变更后会清除旧结果。' }),
       ),
     ),
     h('div', { class: 'test-form-row' },
@@ -957,6 +1084,7 @@ function renderProviderTestCard(provider) {
 }
 
 function renderProviderTestResult(container, providerId) {
+  updateConnectionFeedback(providerId);
   if (!container) return;
   container.className = 'test-result';
   container.replaceChildren();
@@ -991,6 +1119,236 @@ function renderProviderTestResult(container, providerId) {
   }
 }
 
+function editorSection(title, description, ...children) {
+  return h('section', { class: 'editor-section' },
+    h('div', { class: 'section-head' },
+      h('h3', { class: 'section-title', text: title }),
+      description ? h('p', { class: 'section-desc', text: description }) : null,
+    ),
+    ...children,
+  );
+}
+
+function refreshProviderControls() {
+  const controls = refs.ui?.providerEditorControls;
+  if (!controls) return;
+  if (state.selected.type !== 'provider' || state.selected.id !== controls.providerId) return;
+  const provider = providerById(controls.providerId);
+  if (!provider) return;
+  const dirty = providerHasUnsavedChanges(provider);
+  controls.hint.textContent = dirty
+    ? '先保存再拉取：模型拉取使用已保存的 Provider 配置。'
+    : '可手动输入模型名，或拉取已保存配置的模型列表后选择。';
+  controls.hint.classList.toggle('hint-warn', dirty);
+  controls.button.disabled = dirty || controls.loading;
+  controls.button.title = dirty ? '先保存再拉取' : '';
+  for (const entry of controls.optionButtons) {
+    const selected = entry.model === provider.model;
+    entry.option.setAttribute('aria-selected', selected ? 'true' : 'false');
+    if (entry.mark) entry.mark.hidden = !selected;
+  }
+}
+
+async function fetchProviderModels(providerId) {
+  if (!refs.ui) return;
+  const provider = providerById(providerId);
+  if (!provider || providerHasUnsavedChanges(provider)) return;
+  if (state.modelFetch.providerId === providerId && state.modelFetch.status === 'loading') return;
+  const requestCSRF = state.session.csrf;
+  state.modelFetchToken += 1;
+  const token = state.modelFetchToken;
+  state.modelFetch = { providerId, status: 'loading', models: [], query: '', error: null, latencyMs: 0 };
+  renderEditor();
+  const res = await requestJSON(`${API.providers}/${encodeURIComponent(providerId)}/models`, {
+    method: 'POST',
+    body: {},
+  });
+  const isCurrent = token === state.modelFetchToken
+    && state.selected.type === 'provider'
+    && state.selected.id === providerId
+    && state.modelFetch.providerId === providerId;
+  if (res.status === 401) {
+    if (state.session.authenticated && state.session.csrf === requestCSRF) {
+      await handleUnauthenticated();
+    }
+    return;
+  }
+  if (!isCurrent) return;
+  if (!res.ok) {
+    const info = errorInfo(res, '拉取模型失败');
+    state.modelFetch = {
+      providerId,
+      status: 'error',
+      models: [],
+      query: '',
+      error: modelFetchError(res, info),
+      latencyMs: 0,
+    };
+  } else {
+    const payload = res.data && typeof res.data === 'object' ? res.data : {};
+    const models = Array.isArray(payload.models)
+      ? payload.models
+        .filter((item) => typeof item === 'string' && item.trim() !== '')
+        .map((item) => item.trim())
+      : [];
+    state.modelFetch = {
+      providerId,
+      status: models.length ? 'success' : 'empty',
+      models,
+      query: '',
+      error: null,
+      latencyMs: Number(payload.latencyMs) || 0,
+    };
+  }
+  renderEditor();
+}
+
+function selectProviderModel(providerId, model) {
+  const provider = providerById(providerId);
+  if (!provider) return;
+  provider.model = model;
+  state.modelFetch.query = '';
+  resetProviderTestForEdit(providerId);
+  renderSidebar();
+  renderEditor();
+  refreshDirtyUI();
+}
+
+function renderModelField(provider) {
+  const fetchState = modelFetchFor(provider.id);
+  const dirty = providerHasUnsavedChanges(provider);
+  const loading = fetchState.status === 'loading';
+
+  const modelInput = h('input', {
+    type: 'text', id: 'provider-model', value: provider.model,
+    maxlength: '200', autocomplete: 'off', placeholder: 'model-name',
+    attrs: { 'data-testid': 'provider-model' },
+  });
+  modelInput.addEventListener('input', () => {
+    provider.model = modelInput.value;
+    resetProviderTestForEdit(provider.id);
+    renderSidebar();
+    refreshDirtyUI();
+  });
+
+  const fetchButton = h('button', {
+    class: 'btn model-fetch-btn', type: 'button',
+    attrs: { 'data-testid': 'fetch-models-btn' },
+    onclick: () => fetchProviderModels(provider.id),
+  });
+  const hint = h('p', { class: 'hint model-fetch-hint', attrs: { 'data-testid': 'fetch-models-hint' } });
+  const feedback = h('div', {
+    class: 'model-fetch-feedback', hidden: true,
+    attrs: { 'data-testid': 'model-fetch-feedback', role: 'status', 'aria-live': 'polite' },
+  });
+
+  let picker = null;
+  const optionButtons = [];
+  if (fetchState.status === 'success') {
+    picker = h('div', { class: 'model-picker', attrs: { 'data-testid': 'model-picker' } });
+    const searchInput = h('input', {
+      type: 'search', id: 'provider-model-search', class: 'input model-search',
+      placeholder: '搜索模型…', autocomplete: 'off',
+      attrs: {
+        'data-testid': 'model-search',
+        'aria-label': '搜索模型',
+        role: 'combobox',
+        'aria-expanded': 'true',
+        'aria-controls': 'provider-model-list',
+        'aria-autocomplete': 'list',
+      },
+    });
+    searchInput.value = fetchState.query || '';
+    const countEl = h('span', {
+      class: 'model-count', attrs: { 'data-testid': 'model-count' },
+      text: `${fetchState.models.length} 个模型`,
+    });
+    const list = h('div', {
+      class: 'model-options', id: 'provider-model-list',
+      attrs: { role: 'listbox', 'data-testid': 'model-list', 'aria-label': '可用模型' },
+    });
+    const emptyFilter = h('p', { class: 'hint model-empty-filter', hidden: true, text: '没有匹配的模型。' });
+    for (const model of fetchState.models) {
+      const selected = model === provider.model;
+      const mark = h('span', { class: 'model-option-mark', hidden: !selected, text: '当前' });
+      const option = h('button', {
+        class: 'model-option', type: 'button',
+        attrs: {
+          role: 'option',
+          'aria-selected': selected ? 'true' : 'false',
+          'data-testid': 'model-option',
+          'data-model': model,
+        },
+        onclick: () => selectProviderModel(provider.id, model),
+      }, h('span', { class: 'model-option-name', text: model }), mark);
+      optionButtons.push({ option, mark, model });
+      list.append(option);
+    }
+    const applyFilter = () => {
+      const raw = searchInput.value;
+      state.modelFetch.query = raw;
+      const query = raw.trim().toLowerCase();
+      let shown = 0;
+      for (const entry of optionButtons) {
+        const match = !query || entry.model.toLowerCase().includes(query);
+        entry.option.hidden = !match;
+        if (match) shown += 1;
+      }
+      emptyFilter.hidden = shown > 0;
+    };
+    searchInput.addEventListener('input', applyFilter);
+    applyFilter();
+    picker.append(
+      h('div', { class: 'model-picker-head' }, searchInput, countEl),
+      list,
+      emptyFilter,
+      h('p', { class: 'hint', text: '选中后写回模型字段并标记为未保存；也可直接在上方继续手动输入自定义模型名。' }),
+    );
+  }
+
+  const retry = fetchState.status === 'error' || fetchState.status === 'empty';
+  fetchButton.textContent = loading ? '拉取中…' : (retry ? '重试' : '拉取模型');
+  fetchButton.disabled = loading || dirty;
+  fetchButton.title = dirty ? '先保存再拉取' : '';
+  fetchButton.setAttribute('aria-busy', loading ? 'true' : 'false');
+  fetchButton.setAttribute('data-state', fetchState.status);
+  hint.textContent = dirty
+    ? '先保存再拉取：模型拉取使用已保存的 Provider 配置。'
+    : '可手动输入模型名，或拉取已保存配置的模型列表后选择。';
+  hint.classList.toggle('hint-warn', dirty);
+  if (loading) {
+    feedback.hidden = false;
+    feedback.classList.add('warn');
+    feedback.textContent = '正在从已保存配置拉取模型…';
+  } else if (fetchState.status === 'error') {
+    feedback.hidden = false;
+    feedback.classList.add('error');
+    feedback.textContent = fetchState.error?.message || '拉取模型失败。';
+  } else if (fetchState.status === 'empty') {
+    feedback.hidden = false;
+    feedback.classList.add('warn');
+    feedback.textContent = `未返回模型${fetchState.latencyMs ? `（${fetchState.latencyMs} ms）` : ''}；可重试或手动输入模型名。`;
+  } else if (fetchState.status === 'success') {
+    feedback.hidden = false;
+    feedback.classList.add('ok');
+    feedback.textContent = `已拉取 ${fetchState.models.length} 个模型${fetchState.latencyMs ? ` · ${fetchState.latencyMs} ms` : ''}。`;
+  }
+  refs.ui.providerEditorControls = {
+    providerId: provider.id,
+    button: fetchButton,
+    hint,
+    loading,
+    optionButtons,
+  };
+  return h('div', { class: 'field field-wide model-field' },
+    h('label', { class: 'field-label', attrs: { for: 'provider-model' }, text: '模型' }),
+    h('div', { class: 'model-row' }, modelInput, fetchButton),
+    hint,
+    feedback,
+    picker,
+  );
+}
+
 function renderProviderEditor(provider) {
   const nameInput = h('input', {
     type: 'text', id: 'provider-name', value: provider.name,
@@ -1009,6 +1367,7 @@ function renderProviderEditor(provider) {
   });
   enabledInput.addEventListener('change', () => {
     provider.enabled = enabledInput.checked;
+    resetProviderTestForEdit(provider.id);
     renderSidebar();
     renderEditor();
     refreshDirtyUI();
@@ -1021,17 +1380,7 @@ function renderProviderEditor(provider) {
   });
   baseInput.addEventListener('input', () => {
     provider.base_url = baseInput.value;
-    refreshDirtyUI();
-  });
-
-  const modelInput = h('input', {
-    type: 'text', id: 'provider-model', value: provider.model,
-    maxlength: '200', autocomplete: 'off', placeholder: 'model-name',
-    attrs: { 'data-testid': 'provider-model' },
-  });
-  modelInput.addEventListener('input', () => {
-    provider.model = modelInput.value;
-    renderSidebar();
+    resetProviderTestForEdit(provider.id);
     refreshDirtyUI();
   });
 
@@ -1042,6 +1391,7 @@ function renderProviderEditor(provider) {
   });
   timeoutInput.addEventListener('input', () => {
     provider.timeout_ms = timeoutInput.value === '' ? 0 : Number(timeoutInput.value);
+    resetProviderTestForEdit(provider.id);
     refreshDirtyUI();
   });
 
@@ -1052,6 +1402,7 @@ function renderProviderEditor(provider) {
   });
   attemptsInput.addEventListener('input', () => {
     provider.max_attempts = attemptsInput.value === '' ? 0 : Number(attemptsInput.value);
+    resetProviderTestForEdit(provider.id);
     refreshDirtyUI();
   });
 
@@ -1062,6 +1413,7 @@ function renderProviderEditor(provider) {
   });
   temperatureInput.addEventListener('input', () => {
     provider.temperature = temperatureInput.value === '' ? 0 : Number(temperatureInput.value);
+    resetProviderTestForEdit(provider.id);
     refreshDirtyUI();
   });
 
@@ -1070,7 +1422,16 @@ function renderProviderEditor(provider) {
   else metaBits.push('尚未保存');
   if (provider.created_at) metaBits.push(`创建于 ${formatTime(provider.created_at)}`);
 
-  const card = h('section', { class: 'editor-card', attrs: { 'data-testid': 'provider-editor' } },
+  const connectionFeedback = h('div', {
+    class: 'connection-feedback idle',
+    attrs: { 'data-testid': 'connection-feedback', role: 'status', 'aria-live': 'polite' },
+    text: '连接状态：未测试（测试使用已保存配置）',
+  });
+
+  const card = h('section', {
+    class: 'editor-card provider-editor-card',
+    attrs: { 'data-testid': 'provider-editor' },
+  },
     h('div', { class: 'card-head' },
       h('div', {},
         h('h2', { text: provider.name || '编辑 Provider' }),
@@ -1090,26 +1451,41 @@ function renderProviderEditor(provider) {
         }, '删除'),
       ),
     ),
-    h('div', { class: 'field field-wide' },
-      h('span', { class: 'field-label', text: 'Provider ID' }),
-      h('code', { class: 'meta-code', text: provider.id }),
-      h('p', { class: 'hint', text: metaBits.join(' · ') }),
-    ),
-    h('div', { class: 'form-grid' },
-      field('显示名称', nameInput, '用于列表和分组显示，最多 100 字符'),
-      h('div', { class: 'field' },
-        h('span', { class: 'field-label', text: '启用状态' }),
-        h('label', { class: 'toggle' }, enabledInput, h('span', { text: provider.enabled ? '启用此 Provider' : '停用此 Provider' })),
+    editorSection('基本信息', '名称、启用状态与 Provider 标识。',
+      h('div', { class: 'form-grid' },
+        field('显示名称', nameInput, '用于列表和分组显示，最多 100 字符'),
+        h('div', { class: 'field' },
+          h('span', { class: 'field-label', text: '启用状态' }),
+          h('label', { class: 'toggle' }, enabledInput, h('span', { text: provider.enabled ? '启用此 Provider' : '停用此 Provider' })),
+        ),
       ),
-      field('Base URL', baseInput, '必须为 HTTPS；本地/内网地址需服务端显式允许', true),
-      field('模型', modelInput, '例如 gpt-4o-mini、Index-Translate-35B-A3B'),
-      field('超时（毫秒）', timeoutInput, '范围 1000–120000 ms'),
-      field('最大尝试次数', attemptsInput, '范围 1–5'),
-      field('Temperature', temperatureInput, '范围 0–2'),
+      h('div', { class: 'field field-wide meta-field' },
+        h('span', { class: 'field-label', text: 'Provider ID' }),
+        h('code', { class: 'meta-code', text: provider.id }),
+        h('p', { class: 'hint', text: metaBits.join(' · ') }),
+      ),
     ),
-    renderKeyBox(provider),
+    editorSection('连接', 'Base URL 与只写 API Key；连接测试与模型拉取都使用已保存配置。',
+      h('div', { class: 'form-grid' },
+        field('Base URL', baseInput, '必须为 HTTPS；本地/内网地址需服务端显式允许', true),
+      ),
+      renderKeyBox(provider),
+      connectionFeedback,
+    ),
+    editorSection('模型', '手动输入模型名，或拉取已保存 Provider 的模型列表后搜索选择。',
+      renderModelField(provider),
+    ),
+    editorSection('高级', '超时、重试次数与采样温度。',
+      h('div', { class: 'form-grid' },
+        field('超时（毫秒）', timeoutInput, '范围 1000–120000 ms'),
+        field('最大尝试次数', attemptsInput, '范围 1–5'),
+        field('Temperature', temperatureInput, '范围 0–2'),
+      ),
+    ),
   );
 
+  refs.ui.connectionFeedback = connectionFeedback;
+  refs.ui.connectionFeedbackProviderId = provider.id;
   const nodes = [card, renderProviderTestCard(provider)];
   return nodes;
 }
@@ -1211,7 +1587,10 @@ function renderGroupEditor(group) {
     },
   }, '添加');
 
-  return h('section', { class: 'editor-card', attrs: { 'data-testid': 'group-editor' } },
+  return h('section', {
+    class: 'editor-card group-editor-card',
+    attrs: { 'data-testid': 'group-editor' },
+  },
     h('div', { class: 'card-head' },
       h('div', {},
         h('h2', { text: group.name || '编辑分组' }),
@@ -1224,23 +1603,24 @@ function renderGroupEditor(group) {
         }, '删除分组'),
       ),
     ),
-    h('div', { class: 'form-grid' },
-      field('分组名称', nameInput, '分组名称用于列表和生效顺序展示'),
-      h('div', { class: 'field' },
-        h('span', { class: 'field-label', text: '分组状态' }),
-        h('label', { class: 'toggle' }, enabledInput, h('span', { text: group.enabled ? '启用此分组' : '停用此分组' })),
+    editorSection('基本信息', '分组名称、启用状态与组内 Provider 回退顺序。',
+      h('div', { class: 'form-grid' },
+        field('分组名称', nameInput, '分组名称用于列表和生效顺序展示'),
+        h('div', { class: 'field' },
+          h('span', { class: 'field-label', text: '分组状态' }),
+          h('label', { class: 'toggle' }, enabledInput, h('span', { text: group.enabled ? '启用此分组' : '停用此分组' })),
+        ),
       ),
     ),
-    h('div', { class: 'divider-line' }),
-    h('h3', { class: 'field-label', text: '组内 Provider 顺序' }),
-    h('p', { class: 'section-note', text: '使用上移/下移按钮调整回退顺序（手机端同样可用，不依赖拖拽）。' }),
-    orderList,
-    h('div', { class: 'add-provider-row' },
-      h('div', { class: 'field' },
-        h('label', { class: 'field-label', attrs: { for: 'group-add-provider-select' }, text: '添加 Provider 到分组' }),
-        addSelect,
+    editorSection('组内 Provider 顺序', '使用上移/下移按钮调整回退顺序（手机端同样可用，不依赖拖拽）。',
+      orderList,
+      h('div', { class: 'add-provider-row' },
+        h('div', { class: 'field' },
+          h('label', { class: 'field-label', attrs: { for: 'group-add-provider-select' }, text: '添加 Provider 到分组' }),
+          addSelect,
+        ),
+        addBtn,
       ),
-      addBtn,
     ),
   );
 }
@@ -1252,6 +1632,9 @@ function renderEditor() {
   refs.ui.providerTestButton = null;
   refs.ui.providerTestInput = null;
   refs.ui.providerTestResult = null;
+  refs.ui.providerEditorControls = null;
+  refs.ui.connectionFeedback = null;
+  refs.ui.connectionFeedbackProviderId = '';
 
   if (state.loading) {
     container.append(h('div', { class: 'card empty-editor', text: '正在加载 Provider 配置…' }));
@@ -1314,6 +1697,7 @@ function renderSaveDock() {
 
 function refreshDirtyUI() {
   renderSaveDock();
+  refreshProviderControls();
 }
 
 function renderAll() {
@@ -1334,7 +1718,9 @@ function applyProvidersPayload(data, etag) {
   state.groups = Array.isArray(data?.groups) ? data.groups.map(normalizeGroup) : [];
   state.pendingKeys.clear();
   state.clearKeys.clear();
+  state.savedProviderSignatures = new Map(state.providers.map((provider) => [provider.id, providerSignature(provider)]));
   invalidateProviderTest();
+  invalidateModelFetch();
   state.chainTestResult = null;
   state.savedSignature = draftSignature();
 }
@@ -1342,6 +1728,7 @@ function applyProvidersPayload(data, etag) {
 async function loadProviders() {
   if (!refs.ui) return;
   invalidateProviderTest();
+  invalidateModelFetch();
   state.loading = true;
   state.workspaceError = null;
   state.saveError = null;
@@ -1379,6 +1766,7 @@ async function handleLogout() {
   if (!refs.ui || state.saving) return;
   refs.ui.logoutBtn.disabled = true;
   invalidateProviderTest();
+  invalidateModelFetch();
   renderEditor();
   const res = await requestJSON(API.logout, { method: 'POST', body: {} });
   if (res.ok || res.status === 401) {
@@ -1401,6 +1789,7 @@ function addProvider() {
   });
   state.selected = { type: 'provider', id };
   invalidateProviderTest();
+  invalidateModelFetch();
   renderAll();
 }
 
@@ -1433,6 +1822,7 @@ function duplicateProvider(sourceId) {
   });
   state.selected = { type: 'provider', id };
   invalidateProviderTest();
+  invalidateModelFetch();
   renderAll();
 }
 
@@ -1449,6 +1839,7 @@ function deleteProvider(id) {
     ensureSelection();
   }
   invalidateProviderTest();
+  invalidateModelFetch();
   renderAll();
 }
 
@@ -1457,7 +1848,10 @@ function toggleProviderEnabled(id) {
   if (!provider) return;
   provider.enabled = !provider.enabled;
   renderSidebar();
-  if (state.selected.type === 'provider' && state.selected.id === id) renderEditor();
+  if (state.selected.type === 'provider' && state.selected.id === id) {
+    resetProviderTestForEdit(id);
+    renderEditor();
+  }
   refreshDirtyUI();
 }
 
@@ -1520,6 +1914,7 @@ function addProviderToGroup(groupId, providerId) {
 async function saveConfig() {
   if (!refs.ui || state.saving || state.conflict || !isDirty()) return;
   invalidateProviderTest();
+  invalidateModelFetch();
   state.saving = true;
   state.saveError = null;
   renderEditor();

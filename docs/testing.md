@@ -26,7 +26,7 @@ Node 单测、部署脚本与浏览器 E2E 依赖仓库根 `node_modules`；新 
 ### 浏览器 E2E
 
 - `test/export.e2e.mjs` 使用 `@napi-rs/canvas` 与 `playwright-core`：本地构建并启动 Go `xpostd`（不是旧 `server.js`），配合 `test/mock-upstream.mjs` 假上游完成浏览器导出、下载、二维码解码和 JPEG 分页。临时目录 `xpost-e2e-*` 在结束时清理。找不到 Chrome/Edge 时失败（可通过 `CHROME_PATH` 指定）；显式 `SKIP_E2E=1` 才跳过。
-- `test/admin-providers.e2e.mjs` 构建并启动 Go `xpostd`，显式设置临时管理员环境变量 `ADMIN_PASSWORD`、`PROVIDER_STORE_PATH`、`PROVIDER_CONFIG_KEY` 与 `ALLOW_PRIVATE_AI_BASE=1`，使用本地 mock Provider 验证登录/限流/404、Provider 与分组 CRUD/排序/启停、密钥只写不回显、单 Provider 测试（慢请求期间切换 Provider/保存/重载/退出均不串结果，旧会话延迟 401 不登出新会话）、整链成功结果与失败 attempt/category/errorClass 展示、Provider 存储未就绪（如缺少 `PROVIDER_CONFIG_KEY`）的友好提示、版本冲突重载、退出失效、PC 1440 与手机 390 布局以及无公开入口；同时断言请求/响应/页面文本/日志不泄露 API key 或上游原始响应。临时加密存储、临时目录 `xpost-admin-e2e-*` 与 mock 在结束时清理；最终验收截图保存在 `test-results/admin-providers/`（`desktop-1440.png`、`mobile-390.png`）。需要 Chrome/Edge（`CHROME_PATH` 可指定），找不到时失败，`SKIP_E2E=1` 时跳过。
+- `test/admin-providers.e2e.mjs` 构建并启动 Go `xpostd`，显式设置临时管理员环境变量 `ADMIN_PASSWORD`、`PROVIDER_STORE_PATH`、`PROVIDER_CONFIG_KEY` 与 `ALLOW_PRIVATE_AI_BASE=1`，使用本地 mock Provider（`POST /v1/chat/completions` 与 `GET /v1/models` 成功/空/401/429/5xx/畸形/超时）验证登录/限流/404、Provider 与分组 CRUD/排序/启停、密钥只写不回显、单 Provider 测试（慢请求期间切换 Provider/保存/重载/退出均不串结果，旧会话延迟 401 不登出新会话；连接字段变更清旧结果）、模型拉取 UI（loading/error+重试/empty/success 可搜索列表选择/手动输入/未保存禁用“先保存再拉取”/本地 429 Retry-After/切换 Provider 丢弃旧响应/不泄漏密钥或上游正文）、整链成功结果与失败 attempt/category/errorClass 展示、Provider 存储未就绪（如缺少 `PROVIDER_CONFIG_KEY`）的友好提示、版本冲突重载、退出失效、PC 1440 与手机 390 布局以及无公开入口；同时断言请求/响应/页面文本/日志不泄露 API key 或上游原始响应。临时加密存储、临时目录 `xpost-admin-e2e-*` 与 mock 在结束时清理；最终验收截图保存在 `test-results/admin-providers/`（`desktop-1440.png`、`mobile-390.png`）。需要 Chrome/Edge（`CHROME_PATH` 可指定），找不到时失败，`SKIP_E2E=1` 时跳过。
 - `test/web-review.e2e.mjs` 本地构建并启动 Go `xpostd`（临时目录 `xpost-web-review-*` 结束时清理），配置 `PUBLIC_DIR`、字体变量与 `test/mock-upstream.mjs` 假上游，并校验 `/api/version` 运行在 Go 构建 `web-review` 上。覆盖 only-dark 语义 token（`:root` 深色 token、`color-scheme: only dark`、无浅色/主题切换控件、卡片/二维码/按钮非纯黑）、`focus-visible` 焦点环、首页居中与手机输入区布局、解析页二维码可解码/深底浅色/标签顺序与颜色、PC 双栏/sticky 侧栏、手机二维码前置/底部固定操作栏/≥44px 触控、媒体完整展示、父帖/引用/嵌套引用、查看器/导出预览与复制/重试行为；截图输出到 `test-results/web-review/`（含 `desktop-home.png`、`mobile-home.png`、`desktop-300-qr-labels-actions.png`、`mobile-300-qr-labels-actions.png`、`desktop-media-9.png`、`mobile-media-9.png` 等）。找不到 Chrome/Edge 时它会退出 0（跳过），与 export/admin-providers E2E 的行为不同。
 - `test-results/` 已被 `.gitignore` 忽略；本地跑完 E2E 后可删除其中产物。
 
@@ -68,17 +68,13 @@ SKIP_E2E=1 npm run test:e2e        # 单独显式跳过导出 E2E
 
 `node test/web-review.e2e.mjs`（Go-backed `xpostd`）与 `node test/export.e2e.mjs` 覆盖公网解析页暗色改版：only-dark 语义 token/焦点环、QR 可解码/深底浅色/无浅色底板、译文/原文标签顺序与颜色、PC 双栏/sticky 侧栏、手机 QR 前置/固定操作栏/44px 触控、媒体完整展示、查看器/导出预览；截图更新到 `test-results/web-review/*.png`（已被 `.gitignore` 忽略）。
 
-## 下一版设计验收（#47，未实现）
+## Admin UI 验收（#47）
 
-当前测试套件尚未包含以下验收；实现 issue 按此矩阵补测试并在合并前同步更新本节：
-
-| Issue | 必测范围 | 命令/截图 |
-| --- | --- | --- |
-| #47 Admin UI | mock `/v1/models` 的 idle/loading/error/empty/success/搜索选择/未保存禁用/旧响应丢弃；现有 CRUD/ETag/冲突/链测/无 key 泄漏/PC 手机布局 | `node test/admin-providers.e2e.mjs`；更新 `test-results/admin-providers/desktop-1440.png`、`mobile-390.png` |
+`node test/admin-providers.e2e.mjs` 已纳入常规测试，覆盖 mock `GET /v1/models` 的成功/空/401/429/5xx/畸形/超时与模型拉取 UI 的 idle/loading/error+重试/empty/success 搜索选择/手动输入/未保存禁用“先保存再拉取”/本地 429 Retry-After/旧响应丢弃/无 key 或上游正文泄漏；同时保持 CRUD/ETag/冲突/整链测试/PC 1440 与手机 390 布局/44px 触控与无公开入口检查。截图输出到 `test-results/admin-providers/desktop-1440.png`、`mobile-390.png`（已被 `.gitignore` 忽略）。
 
 `fy` 已实现并纳入常规测试：`cd go && go test -count=1 ./internal/telegram ./internal/rich ./internal/app ./internal/translate`；`go test -race -count=1 ./internal/telegram ./internal/trace`。
 `#45 回复 @BOT` 已实现并纳入常规测试：`cd go && go test -count=1 ./internal/telegram ./internal/app ./internal/service ./internal/rich`；`go test -race -count=1 ./internal/telegram ./internal/trace`；真实群隐私/客户端 smoke 需线上补验。
-`#46 模型拉取 API` 已实现并纳入常规测试：`cd go && go test -count=1 ./internal/admin ./internal/provider ./internal/app`；`go test -race -count=1 ./internal/admin ./internal/provider`。
+`#46 模型拉取 API` 与 `#47 Admin UI` 已实现并纳入常规测试：`cd go && go test -count=1 ./internal/admin ./internal/provider ./internal/app`；`go test -race -count=1 ./internal/admin ./internal/provider`；UI E2E 见上方 `node test/admin-providers.e2e.mjs`。
 
 - 通用文档/脚本检查：`git diff --check`、`node --check scripts/deploy.mjs scripts/deploy-lib.mjs scripts/verify.mjs`；最终按 `docs/testing.md` 跑 `npm run verify`（Chrome/Edge 不可用时显式 `SKIP_E2E=1`，不可默认跳过）。
 - Telegram 无法本机直连：单元用 fake Bot API/Update fixture；真实群隐私/客户端验收需线上执行并记录实际结果，不虚报。
@@ -89,6 +85,6 @@ SKIP_E2E=1 npm run test:e2e        # 单独显式跳过导出 E2E
 - 默认不访问外网；上游用 `httptest` 或注入 `HTTPClient`/transport，翻译用假服务器，Telegram 用假 `request`/Bot API 替身，不要调用真实 Bot API。
 - 需要临时文件/Store 的测试用 `t.TempDir()`，结束时由测试框架清理，不把临时产物写入仓库；admin-providers E2E 的临时目录、mock 服务同样自动清理，截图目录被 `.gitignore` 忽略。
 - Admin 测试注入可控时钟并直接使用 `httptest` harness；Provider 测试使用临时加密存储和假上游，断言响应/日志/页面不含 API key、管理员密码、上游原始正文；Go 回归同时覆盖管理页外壳在管理员未配置时的 200/API 404 行为以及部署日志中的完整管理页地址。
-- 新增行为要捕获用户可见回归：例如 quick/full 与后台补齐、卡片超时/单飞/取消分类、上传同源与尺寸限制、媒体代理重试/超时/无占位、webhook 队列满 503、health `degradedReasons`、trace attempts 计数、Admin CSRF/Origin/限流与 key 脱敏、管理页冲突重载/退出失效/移动端布局、Provider 分组回退/冷却/重试/errorClass、revision 热更新隔离旧翻译/Full 结果、整链测试与脱敏。
+- 新增行为要捕获用户可见回归：例如 quick/full 与后台补齐、卡片超时/单飞/取消分类、上传同源与尺寸限制、媒体代理重试/超时/无占位、webhook 队列满 503、health `degradedReasons`、trace attempts 计数、Admin CSRF/Origin/限流与 key 脱敏、管理页冲突重载/退出失效/移动端布局、模型拉取状态机/未保存禁用/旧响应丢弃/无 key 泄漏、Provider 分组回退/冷却/重试/errorClass、revision 热更新隔离旧翻译/Full 结果、整链测试与脱敏。
 - 队列/并发测试用容量 1 的通道、同步信号或假 handler 验证拒绝与计数，尽量避免依赖睡眠；涉及随机时序的测试用 channel 显式同步。
 - 卡片测试使用小型合成 PNG/JPEG 或 mock transport，避免下载真实媒体；浏览器 E2E 使用本地 mock 上游并清理临时目录。

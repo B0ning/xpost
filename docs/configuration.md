@@ -83,15 +83,16 @@
 - Provider 文件使用 AES-256-GCM 加密，原子写入并维护同目录 `.bak`；文件权限随部署卷管理，内容不写日志。
 - 配置上限：20 个 Provider、10 个 Group、文档 ≤64 KiB；ID 为 1–64 位字母/数字/`_`/`-`；名称 1–100 字且唯一；模型 1–200 字；API key ≤4096 字节；`timeout_ms` 1000–120000；`max_attempts` 1–5；`temperature` 0–2。公网 Base URL 必须 HTTPS，禁止 userinfo/query/fragment，重定向最多 4 次且必须同源。
 - 仅当管理员环境变量已设置时才会打开 Provider 存储。文件不存在时用旧 `TRANSLATE_BASE/KEY/MODEL/TIMEOUT` 引导出默认 Provider（ID `legacy-translate`、默认 Group `legacy`，`max_attempts=2`、`temperature=0.4`）；文件一旦存在，存储内容优先于 `TRANSLATE_*`。
-- Provider 模型列表拉取（#46 已实现）：`POST /admin/api/providers/{id}/models` 读取已保存 Provider 的 BaseURL/APIKey，在服务端请求 OpenAI-compatible `<base_url>/models`；使用 `ALLOW_PRIVATE_AI_BASE` 等既有 SSRF/重定向策略，超时取 Provider `timeout_ms` 与内部 8s 上限的较小值，响应最多读取 1 MiB；不重试、不修改 ProviderStore schema/revision、不落盘、不写翻译缓存或模型缓存。与单 Provider 测试/整链测试共享 Admin 测试限流（10/IP/分钟、30 全局/分钟）；上游 429 映射为本地 `502 MODELS_FETCH_FAILED` + `rate_limited`。
+- Provider 模型列表拉取（#46 API，#47 UI）：`POST /admin/api/providers/{id}/models` 读取已保存 Provider 的 BaseURL/APIKey，在服务端请求 OpenAI-compatible `<base_url>/models`；使用 `ALLOW_PRIVATE_AI_BASE` 等既有 SSRF/重定向策略，超时取 Provider `timeout_ms` 与内部 8s 上限的较小值，响应最多读取 1 MiB；不重试、不修改 ProviderStore schema/revision、不落盘、不写翻译缓存或模型缓存。与单 Provider 测试/整链测试共享 Admin 测试限流（10/IP/分钟、30 全局/分钟，本地限流 `429 RATE_LIMITED`/`rate_limit` + `Retry-After`）；上游 429 映射为本地 `502 MODELS_FETCH_FAILED` + `rate_limited`。
 
 ### AI Provider 管理页
 
 - 地址：`<PUBLIC_BASE>/admin/providers`（文件 `public/admin/providers.html`，资源 `/admin/providers.css`、`/admin/providers.js`）。独立页面，不挂首页/解析页导航，`<meta name="robots" content="noindex,nofollow">`；页面响应带 `Cache-Control: no-cache`、`X-Robots-Tag: noindex, nofollow`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 和管理页专用 CSP（`default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`）。仅接受 GET/HEAD；资源文件同样带 `noindex,nofollow` 与 `no-cache`。页面本身可公开加载登录壳，但不含任何 Provider 数据；所有 `/admin/api/*` 读取、写入、测试与退出操作都需要管理员会话与 CSRF token。
 - 未配置管理员环境变量 `ADMIN_PASSWORD` 时：管理页外壳仍可加载（200），但只显示登录壳和“管理功能未启用（未配置管理员口令）”提示，不含任何 Provider 数据；`/admin/api/*` 与除管理页/资源外的 `/admin/*` 返回 404，Provider 存储不会打开；翻译走旧 `TRANSLATE_*` 兼容路径。
 - 登录：配置 `ADMIN_PASSWORD` 后通过页面登录（`POST /admin/api/login`，JSON 口令，会话 12 小时，Cookie `Path=/admin; HttpOnly; SameSite=Strict`，HTTPS 时 `Secure`）；单 IP 5 次/5 分钟、全局 20 次/5 分钟的登录限流，超限页面提示等待时间。页面不显示/不返回已保存 API Key：已配置显示“已配置/只写不读”，留空保留，输入新值替换，清除需点击明确的“清除已保存密钥”按钮。
-- 页面功能：暗色主题 PC 双栏（左侧分组/Provider 树与“当前生效顺序（草稿）”，右侧编辑/测试区）、手机单列与底部固定保存栏；Provider 新增/编辑/复制/删除/启停；分组新增/编辑/删除/启停；分组排序与组内 Provider 排序均用上下按钮（不依赖拖拽）；`GET/PUT /admin/api/providers` 使用 ETag/`If-Match`/`expectedRevision`（保存冲突 412 时显示冲突横幅并提供“重新加载”）；退出登录会清空页面内存中的配置与草稿。
-- 测试：`POST /admin/api/providers/{id}/test` 使用已保存 Provider 配置及密钥发一次测试请求，页面显示通过/失败分类、延迟与模型，不显示密钥或上游原始响应；`POST /admin/api/chain/test` 使用当前 Provider 快照按真实回退引擎执行整链测试，返回逐 attempt 的 group/provider、成功状态、延迟、脱敏 `category` 与 `errorClass`，页面显示整体结果、输出和逐 attempt 列表。测试使用隔离临时引擎，不写入翻译缓存或生产 Provider 冷却状态；Provider 存储不可用或未启用时返回持久化错误（未注入 ChainTester 时返回 `CHAIN_TESTER_UNAVAILABLE`），页面会给出友好提示；`PUBLIC_DIR` 缺少 `admin/providers.html` 时页面路由返回 404。错误摘要不包含密钥或上游原始响应。
+- 页面功能：only-dark 语义 token/层级（保留 XPost 蓝，Read Frog clean-room 参考）PC 双栏（左侧分组/Provider 树与“当前生效顺序（草稿）”，右侧编辑/测试区）、手机单列与底部固定保存栏/≥44px 触控；Provider 编辑区分基本信息/连接/模型/高级/测试，含新增/编辑/复制/删除/启停；分组新增/编辑/删除/启停；分组排序与组内 Provider 排序均用上下按钮（不依赖拖拽）；`GET/PUT /admin/api/providers` 使用 ETag/`If-Match`/`expectedRevision`（保存冲突 412 时显示冲突横幅并提供“重新加载”）；退出登录会清空页面内存中的配置、模型列表与草稿。
+- 模型拉取 UI：模型字段旁“拉取模型”按钮调用已保存配置的 `POST /admin/api/providers/{id}/models`；当前 Provider 有未保存改动时禁用并提示“先保存再拉取”；状态含 idle/loading/error+重试/empty（`未返回模型`）+重试/success（可搜索列表选择并保留手动输入）；切换 Provider/重载/保存/退出会清空列表并丢弃旧响应；本地 429 按 `Retry-After` 提示，不展示密钥或上游正文。
+- 测试：`POST /admin/api/providers/{id}/test` 使用已保存 Provider 配置及密钥发一次测试请求，页面显示通过/失败分类、延迟与模型及连接区行内状态，连接字段变更清除旧结果；不显示密钥或上游原始响应。`POST /admin/api/chain/test` 使用当前 Provider 快照按真实回退引擎执行整链测试，返回逐 attempt 的 group/provider、成功状态、延迟、脱敏 `category` 与 `errorClass`，页面显示整体结果、输出和逐 attempt 列表。测试使用隔离临时引擎，不写入翻译缓存或生产 Provider 冷却状态；Provider 存储不可用或未启用时返回持久化错误（未注入 ChainTester 时返回 `CHAIN_TESTER_UNAVAILABLE`），页面会给出友好提示；`PUBLIC_DIR` 缺少 `admin/providers.html` 时页面路由返回 404。错误摘要不包含密钥或上游原始响应。
 - 部署完成消息（`DEPLOY_NOTES` 发送的更新日志）始终附带完整的 `<PUBLIC_BASE>/admin/providers` 地址；即使未配置 `ADMIN_PASSWORD` 也会保留该地址并注明“未配置管理员环境变量时返回 404”。注意 Go 的 `/api/health.deployLog` 仅暴露发送状态，不包含消息正文。
 
 ### 管理 API（`/admin/*`）
@@ -243,9 +244,9 @@ Telegram 运维前提：BotFather 开启 inline 模式（`/setinline`）与 inli
 
 公网解析页 only-dark 改版（#48 已实现）不新增环境变量；详见 `docs/design/ui-read-frog-alignment.md` 与 `docs/testing.md`。
 
-## 下一版设计参数（#47，未实现）
+## Admin UI 设计（#47，已实现）
 
-#47 Admin UI 无新增环境变量；只涉及 Admin 静态 token/样式、模型选择交互与 E2E 验收，详见 `docs/design/ui-read-frog-alignment.md`。
+Admin 管理页无新增环境变量；only-dark 语义 token/样式、分区编辑、连接/模型内联反馈与模型拉取状态机、E2E 验收见 `docs/design/ui-read-frog-alignment.md`、`docs/design/provider-model-list.md` 与 `docs/testing.md`。
 
 ## 安全边界
 
