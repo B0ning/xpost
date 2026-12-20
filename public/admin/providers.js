@@ -84,6 +84,7 @@ const state = {
   chainTestResult: null,
   chainTestText: 'Hello',
   providerBusyId: '',
+  providerTestToken: 0,
   chainBusy: false,
 };
 
@@ -143,6 +144,11 @@ function sourceLabel(value) {
 
 function categoryLabel(value) {
   return CATEGORY_LABELS[value] || (value ? String(value) : '未知状态');
+}
+
+function safeShort(value, limit = 80) {
+  if (value == null) return '';
+  return String(value).slice(0, limit);
 }
 
 function formatTime(value) {
@@ -444,12 +450,11 @@ function resetAuthenticatedState() {
   state.conflict = false;
   state.saveError = null;
   state.workspaceError = null;
-  state.providerTestResult = null;
   state.providerTestText = 'Hello';
   state.chainTestResult = null;
   state.chainTestText = 'Hello';
-  state.providerBusyId = '';
   state.chainBusy = false;
+  invalidateProviderTest();
   clearWorkspaceShell();
 }
 
@@ -461,7 +466,8 @@ async function handleUnauthenticated() {
 function replaceWithError(container, info, title) {
   container.className = 'alert alert-error';
   container.replaceChildren();
-  container.append(h('div', { text: `${title}：${info.message}` }));
+  const codeSuffix = info.code ? `（${safeShort(info.code)}）` : '';
+  container.append(h('div', { text: `${title}：${info.message}${codeSuffix}` }));
   if (info.problems && info.problems.length) {
     container.append(h('ul', {}, info.problems.map((problem) => h('li', { text: problem }))));
   }
@@ -802,10 +808,16 @@ function renderSidebar() {
   renderEffectiveChain();
 }
 
+function invalidateProviderTest() {
+  state.providerTestToken += 1;
+  state.providerBusyId = '';
+  state.providerTestResult = null;
+}
+
 function selectItem(type, id) {
   if (state.selected.type === type && state.selected.id === id) return;
   state.selected = { type, id };
-  state.providerTestResult = null;
+  invalidateProviderTest();
   renderSidebar();
   renderEditor();
 }
@@ -911,11 +923,12 @@ function renderProviderTestCard(provider) {
     attrs: { 'data-testid': 'provider-test-text', autocomplete: 'off' },
   });
   textInput.addEventListener('input', () => { state.providerTestText = textInput.value; });
+  const busy = state.providerBusyId === provider.id;
   const button = h('button', {
-    class: 'btn', type: 'button',
+    class: 'btn', type: 'button', disabled: busy,
     attrs: { 'data-testid': 'test-provider-btn' },
     onclick: () => runProviderTest(provider.id),
-  }, '测试此 Provider');
+  }, busy ? '测试中…' : '测试此 Provider');
   const result = h('div', {
     class: 'test-result', hidden: true,
     attrs: { 'data-testid': 'provider-test-result', role: 'status', 'aria-live': 'polite' },
@@ -1321,13 +1334,14 @@ function applyProvidersPayload(data, etag) {
   state.groups = Array.isArray(data?.groups) ? data.groups.map(normalizeGroup) : [];
   state.pendingKeys.clear();
   state.clearKeys.clear();
-  state.providerTestResult = null;
+  invalidateProviderTest();
   state.chainTestResult = null;
   state.savedSignature = draftSignature();
 }
 
 async function loadProviders() {
   if (!refs.ui) return;
+  invalidateProviderTest();
   state.loading = true;
   state.workspaceError = null;
   state.saveError = null;
@@ -1364,6 +1378,8 @@ async function enterWorkspace() {
 async function handleLogout() {
   if (!refs.ui || state.saving) return;
   refs.ui.logoutBtn.disabled = true;
+  invalidateProviderTest();
+  renderEditor();
   const res = await requestJSON(API.logout, { method: 'POST', body: {} });
   if (res.ok || res.status === 401) {
     resetAuthenticatedState();
@@ -1384,7 +1400,7 @@ function addProvider() {
     timeout_ms: 15000, max_attempts: 2, temperature: 0.2, created_at: '', updated_at: '',
   });
   state.selected = { type: 'provider', id };
-  state.providerTestResult = null;
+  invalidateProviderTest();
   renderAll();
 }
 
@@ -1393,6 +1409,7 @@ function addGroup() {
   const name = uniqueName('新分组', state.groups.map((item) => item.name));
   state.groups.push({ id, name, enabled: true, provider_ids: [] });
   state.selected = { type: 'group', id };
+  invalidateProviderTest();
   renderAll();
 }
 
@@ -1415,7 +1432,7 @@ function duplicateProvider(sourceId) {
     updated_at: '',
   });
   state.selected = { type: 'provider', id };
-  state.providerTestResult = null;
+  invalidateProviderTest();
   renderAll();
 }
 
@@ -1431,6 +1448,7 @@ function deleteProvider(id) {
     state.selected = { type: 'none', id: '' };
     ensureSelection();
   }
+  invalidateProviderTest();
   renderAll();
 }
 
@@ -1501,8 +1519,10 @@ function addProviderToGroup(groupId, providerId) {
 
 async function saveConfig() {
   if (!refs.ui || state.saving || state.conflict || !isDirty()) return;
+  invalidateProviderTest();
   state.saving = true;
   state.saveError = null;
+  renderEditor();
   renderBanners();
   renderSaveDock();
   const body = {
@@ -1573,6 +1593,9 @@ async function runProviderTest(providerId) {
   const provider = providerById(providerId);
   if (!provider) return;
   const text = String(state.providerTestText || '').trim() || 'Hello';
+  const requestCSRF = state.session.csrf;
+  const token = state.providerTestToken + 1;
+  state.providerTestToken = token;
   state.providerBusyId = providerId;
   state.providerTestResult = { providerId, busy: true };
   const button = refs.ui.providerTestButton;
@@ -1586,21 +1609,35 @@ async function runProviderTest(providerId) {
     method: 'POST',
     body: { text },
   });
-  state.providerBusyId = '';
-  if (button && button.isConnected) {
-    button.disabled = false;
-    button.textContent = '测试此 Provider';
-  }
+  const isCurrent = token === state.providerTestToken
+    && state.selected.type === 'provider'
+    && state.selected.id === providerId;
+  if (isCurrent) state.providerBusyId = '';
   if (res.status === 401) {
-    await handleUnauthenticated();
+    if (state.session.authenticated && state.session.csrf === requestCSRF) {
+      await handleUnauthenticated();
+    }
     return;
   }
+  // The user may have selected another provider or discarded/reloaded while the
+  // request was in flight. Never render a stale result into the new provider's
+  // container (and never overwrite a newer request's state).
+  if (!isCurrent) return;
   if (!res.ok) {
     state.providerTestResult = { providerId, error: errorInfo(res, 'Provider 测试失败') };
   } else {
     state.providerTestResult = { providerId, data: res.data || {} };
   }
-  renderProviderTestResult(resultContainer && resultContainer.isConnected ? resultContainer : refs.ui?.providerTestResult, providerId);
+  const activeButton = refs.ui?.providerTestButton;
+  if (activeButton) {
+    activeButton.disabled = false;
+    activeButton.textContent = '测试此 Provider';
+  }
+  const activeContainer = refs.ui?.providerTestResult;
+  const target = resultContainer && resultContainer.isConnected ? resultContainer : activeContainer;
+  if (target && state.selected.type === 'provider' && state.selected.id === providerId) {
+    renderProviderTestResult(target, providerId);
+  }
 }
 
 function renderChainResult() {
@@ -1637,9 +1674,12 @@ function renderChainResult() {
   }
   const data = result.data || {};
   const latency = Number(data.latencyMs) || 0;
+  const winner = data.providerId ? providerById(String(data.providerId)) : null;
+  const winnerLabel = winner ? winner.name : safeShort(data.providerId);
+  const resultErrorClass = safeShort(data.errorClass);
   const summary = data.ok
-    ? `整链测试通过 · ${latency} ms${data.providerId ? ` · Provider ${data.providerId}` : ''}`
-    : `整链测试失败 · ${categoryLabel(data.category)} · ${data.code || 'CHAIN_TEST_FAILED'} · ${latency} ms`;
+    ? `整链测试通过${winnerLabel ? ` · ${winnerLabel}` : ''} · ${latency} ms`
+    : `整链测试失败 · ${categoryLabel(data.category)}${resultErrorClass ? ` (${resultErrorClass})` : ''} · ${safeShort(data.code || 'CHAIN_TEST_FAILED')} · ${latency} ms`;
   container.classList.add(data.ok ? 'ok' : 'fail');
   container.append(h('div', { text: summary }));
   if (data.output) {
@@ -1649,14 +1689,16 @@ function renderChainResult() {
     const list = h('ul', { class: 'attempt-list' });
     data.attempts.forEach((attempt, index) => {
       const provider = providerById(String(attempt.providerId || ''));
-      const name = provider ? provider.name : (attempt.providerId || '未知 Provider');
+      const name = provider ? provider.name : safeShort(attempt.providerId || '未知 Provider');
       const latencyMs = Number(attempt.latencyMs) || 0;
+      const attemptErrorClass = attempt.ok ? '' : safeShort(attempt.errorClass);
       list.append(h('li', {},
         h('span', { text: `${index + 1}.` }),
         h('span', { class: 'badge ' + (attempt.ok ? 'badge-success' : 'badge-danger'), text: attempt.ok ? '通过' : '失败' }),
         h('span', { text: name }),
         h('span', { text: `· ${latencyMs} ms` }),
         attempt.category ? h('span', { text: `· ${categoryLabel(attempt.category)}` }) : null,
+        attemptErrorClass ? h('span', { class: 'attempt-error', text: `· ${attemptErrorClass}` }) : null,
       ));
     });
     container.append(list);
