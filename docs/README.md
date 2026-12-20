@@ -11,6 +11,15 @@ XPost 把 x.com / twitter.com 的帖子转换成可分享的网页解析页、�
 | [configuration.md](./configuration.md) | Go 环境变量、Provider 存储、部署、运维与故障排查 |
 | [testing.md](./testing.md) | Go/Node 测试命令、E2E、mock 与测试约定 |
 
+### 下一版设计（#43–#48，未实现）
+
+| 设计文档 | 对应 issue / 内容 |
+| --- | --- |
+| [design/telegram-inline-fy.md](./design/telegram-inline-fy.md) | #44 Inline `fy` 文本翻译、队列/限流、消息样式与验收 |
+| [design/telegram-reply-trigger.md](./design/telegram-reply-trigger.md) | #45 回复 @BOT 检测 X 链接、严格类型拦截、固定错误与隐私边界 |
+| [design/provider-model-list.md](./design/provider-model-list.md) | #46 Admin 模型拉取 API 契约、安全/限流/错误与验收 |
+| [design/ui-read-frog-alignment.md](./design/ui-read-frog-alignment.md) | #47 Admin UI 与 #48 公网解析页的 Read Frog clean-room 视觉/UX 对齐 |
+
 ## 快速开始（Go）
 
 ```bash
