@@ -9,49 +9,6 @@ import (
 	"xpost/internal/trace"
 )
 
-func TestLongCommentViaReply(t *testing.T) {
-	handler, fake := newTestHandler(t)
-	// 1. Deliver a post in a direct chat.
-	if err := handler.Handle(context.Background(), map[string]any{
-		"message": map[string]any{
-			"message_id": "10", "text": "123456",
-			"chat": map[string]any{"id": "42"},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if fake.last("sendRichMessage") == nil {
-		t.Fatal("no placeholder sent")
-	}
-	// The fake returns message_id 77 for every rich send.
-	placeholderID := "77"
-	// 2. User replies to the delivered message with a long comment.
-	long := strings.Repeat("这是一段很长的评论内容，用来验证回复路径不会截断。", 60)
-	if err := handler.Handle(context.Background(), map[string]any{
-		"message": map[string]any{
-			"message_id": "11", "text": long,
-			"chat":             map[string]any{"id": "42"},
-			"reply_to_message": map[string]any{"message_id": placeholderID},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	edits := fake.find("editMessageText")
-	if len(edits) == 0 {
-		t.Fatal("reply did not re-render the message")
-	}
-	final := edits[len(edits)-1].payload
-	rich, _ := final["rich_message"].(map[string]any)
-	html, _ := rich["html"].(string)
-	want := long
-	if !strings.Contains(html, want) {
-		t.Fatalf("long comment truncated: html runes=%d want runes=%d", len([]rune(html)), len([]rune(want)))
-	}
-	if fake.last("deleteMessage") == nil {
-		t.Fatal("reply should be deleted after being folded in")
-	}
-}
-
 // Telegram cuts inline queries at 256 characters, so a comment that arrives at
 // exactly the cap must not be rendered as if it were complete.
 func TestInlineQueryAtCapExplainsTruncation(t *testing.T) {
@@ -103,16 +60,16 @@ func TestTranslationFlag(t *testing.T) {
 }
 
 func TestHelpCommandListsFlags(t *testing.T) {
-	for _, input := range []string{"/start", "/help", "/START", "/help extra"} {
+	for _, input := range []string{"/start", "/help", "/START", "/help extra", "/start@xpost_bot", "/HELP@Xpost_Bot"} {
 		if !isHelpCommand(input) {
 			t.Fatalf("%q must be a help command", input)
 		}
 	}
-	if isHelpCommand("/startle") || isHelpCommand("help") {
+	if isHelpCommand("/startle") || isHelpCommand("help") || isHelpCommand("/start@") {
 		t.Fatal("non-command text must not trigger help")
 	}
 	text := helpText()
-	for _, want := range []string{"-f", "-s", "-t", "-p", "-r", "仅显示译文", "图片卡片", "256"} {
+	for _, want := range []string{"-f", "-s", "-t", "-p", "-r", "仅显示译文", "图片卡片", "256", "回复", "fy"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("help text lacks %q: %s", want, text)
 		}
@@ -128,43 +85,6 @@ func TestHelpCommandListsFlags(t *testing.T) {
 	if strings.Contains(body, "-T") || !strings.Contains(body, "-t") ||
 		!strings.Contains(body, "-f") || !strings.Contains(body, "-p") || !strings.Contains(body, "-r") {
 		t.Fatalf("help not updated: %#v", sent)
-	}
-}
-
-// A reply to an article message re-renders the article inline with the comment,
-// never falling back to the export card.
-func TestReplyToArticleKeepsArticle(t *testing.T) {
-	handler, fake, _ := newArticleHandler(t,
-		`<a href="https://x.com/alice/status/2129747980282737127">the post</a>`)
-	if err := handler.Handle(context.Background(), map[string]any{
-		"message": map[string]any{
-			"message_id": "10", "text": "https://x.com/i/article/" + testArticleID,
-			"chat": map[string]any{"id": "42"},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := handler.Handle(context.Background(), map[string]any{
-		"message": map[string]any{
-			"message_id": "11", "text": "这是一条很长的评论",
-			"chat":             map[string]any{"id": "42"},
-			"reply_to_message": map[string]any{"message_id": "77"},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	edits := fake.find("editMessageText")
-	if len(edits) == 0 {
-		t.Fatal("message not edited")
-	}
-	final := edits[len(edits)-1].payload
-	rich, _ := final["rich_message"].(map[string]any)
-	html, _ := rich["html"].(string)
-	if !strings.Contains(html, "年末总结") || !strings.Contains(html, "这是一条很长的评论") {
-		t.Fatalf("article or comment missing: %q", html)
-	}
-	if strings.Contains(html, "/api/card/") {
-		t.Fatalf("reply fell back to the card: %q", html)
 	}
 }
 

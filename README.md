@@ -34,6 +34,7 @@ npm install && npm start   # 127.0.0.1:8787
 - 推文/长文章解析：FxTwitter → vxTwitter → 备用域；引用最多 3 层、父帖最多 6 层；回复帖会补齐被回复的父帖内容。
 - 翻译与 Provider 回退：Provider 存储启用时按分组/Provider 顺序执行回退链，带失败冷却（默认 60s，429 按 Retry-After 30–300s）、超时/重试与 errorClass 分类；Provider 配置 revision 变更会清空旧翻译/Full 与文章翻译缓存，取消旧翻译/Full flight，旧文章翻译结果按 revision 丢弃且不写缓存，旧版本结果不串新版本；未启用 Provider 存储时保留 `TRANSLATE_*` 单 Provider 兼容路径。
 - Inline 文本翻译：`@bot fy <待翻译文本>` 立即返回占位候选，选中后走独立 `fyTranslate` 队列异步翻译为简体中文；结果译文可见、原文折叠在「点击查看原文」，原文=译文只显示一份，不带导出卡、`via` 或成功 `#trace`；按 Telegram 用户限流（`TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN`，默认 6/分钟），失败固定提示并保留可诊断 `#trace`，不泄露原文/Provider key。
+- 回复 @BOT 触发解析：群/超级群必须显式 @BOT，私聊可省略；仅当被回复消息为同聊天纯文字且恰好一个受支持 X 链接（x.com/twitter.com 及 www/mobile 的受支持 status/article 路径）时复用现有解析、翻译与卡片流程。非 X/空文本/多链接/不支持域或路径/媒体或 caption/相册/转发/频道/匿名/服务消息/机器人或机器人富文本目标统一回复固定文本 `暂不支持该消息。请回复一条包含单个 X 链接的纯文字消息，并 @我。`（禁用 link preview，无原文/链接/via/#trace），不调用解析/上游/翻译/卡片/缓存，也不写业务 trace；媒体组只回一次。bot username 通过 `getMe` 缓存，可用 `TELEGRAM_BOT_USERNAME` 覆盖；群默认隐私模式下需显式 @BOT。机器人富文本消息不再进入评论重渲染或删除流程。
 - 导出卡：1080px 宽、动态高度（≤6000px）；PingFang Medium/Semibold 双字重 + 多语言兜底链（韩/阿/泰/天城/卡纳达/emoji，阿拉伯文按 RTL 重排）；原文与译文（带“翻译”标签和分隔线）；X 原始矢量图标，尾注 K/M/B 英文单位并与时间戳底部对齐；UTC+8 时间；所有头像共用一条垂直中轴（x=100），父帖头像 72px、主帖头像与二维码同为 128px 方框且下缘对齐，连线因此永远是竖线；透明反色二维码；引用/父帖的用户名与正文统一对齐到主帖用户名列（x=184），主帖正文保持 x=36。无父帖、无引用的普通图片帖（媒体总数 ≤3 且无附加块），导出时按原顺序等比横排原图，图片间无填充、不裁切。独立帖媒体总数超过 3（照片/视频/GIF 任意混合，有无正文或附加块均同）时，卡片不画任何媒体，只按类型提示省略并引导查看折叠回复/原帖。
 - 浏览器导出：手动导出 1620px PNG 或 JPEG，沿用同一横排规则。网页的图片/视频/GIF 列表默认完整展示，不按导出卡的 3 张/折叠规则截断；解析完成后直接显示与导出卡同款的深底浅色二维码，PC 为双栏常驻侧栏、手机为单栏前置二维码与底部固定操作栏；原图查看器、视频播放、复制链接、导出预览与缓存保持可用。旧 Node 参考实现 `lib/twitter.js` 的本地预览仍有 4 张媒体上限，生产 Go 无此限制。网页预览可经 `POST /api/card/:id` 缓存（进程内存）；`?cover=1` 返回顶部预览图（最大高度 566px）。
 - Telegram：解析过渡消息显示进度条，完成后更新为最终 Rich Message；过渡和结果的 `via` 链接与日志编号都使用相同的灰色小字 footer。选中 inline 候选后自动解析，临时「查看原帖」按钮由首次内容编辑携带的空 `reply_markup` 一并清除（不单独发清键盘请求）。快速解析直接更新为结果，较慢的解析才继续更新进度条。相邻照片按原顺序放进同一个相册，受整条消息最多 50 个媒体的总预算限制。折叠正文按“最深引用 → 外层引用 → 主帖”排列，引用按层级显示 `⤷` 箭头，链接后的评价直接以引用块跟在折叠正文之后。
@@ -42,7 +43,7 @@ npm install && npm start   # 127.0.0.1:8787
 - 排版：断行按 UAX #14（`go-text/typesetting` 的 Unicode 段规则；浏览器侧用 `Intl.Segmenter` 词边界 + CJK 逐字断行 + 避头尾），拉丁词不被拆开、CJK 整行填满；中文与拉丁字母/数字之间按 pangu 规则插入空格（标点、URL、已有空白不动），导出卡、富文本、网页共用 `internal/textutil` 的同一套规则。
 - 长文章：导出卡与富文本都展示标题 + 开头摘要并附“全文”链接；富文本折叠内按原始块顺序最多约 400 字，不再把整篇 X Article 复制进来；富文本将父帖、引用与主帖（含作者、正文、媒体、文章等）一起放入同一个 `<details>` 折叠区，导出卡与来源 footer 在折叠外。不发布 Telegraph 页面，长文章消息里直接链接回 `x.com/i/article/...`。
 - 长文翻译：`-T`（与 `-t` 同义）先按预算翻译文章标题与正文，再渲染仅译文视图；长文章仍生成 inline teaser，完整原文由 x.com 文章链接承载。
-- 长评论：Telegram inline 输入框有 256 字符硬上限（含链接），客户端在发送前就截断，超出部分机器人永远收不到。因此在 256 处会返回“评论过长”的说明，并给出无损路径——私聊里先发帖子，再**回复**那条消息写评论，机器人把整段评论并入富文本（上限 3000 字），随后删除你的回复。inline 里的短评论仍按原逻辑立即生效。
+- 长评论：Telegram inline 输入框有 256 字符硬上限（含链接），客户端在发送前就截断，超出部分机器人永远收不到。因此在 256 处会返回“评论过长”的说明并提示缩短后重发；不再支持通过回复机器人富文本消息追加评论。直接发送链接时，链接后的文字仍会作为评论显示。
 - 命令：私聊发链接或纯数字 ID 即解析；`/start`、`/help` 返回参数说明。
 - 仅译文：`-T`（大小写不敏感，`-t` 同义）只显示译文，不显示“原文”标签；无译文时明确显示“译文暂不可用”，中文原文保留。可和 `-f`/`-s` 合并为 `-ft`、`-st`、`-fst`。
 - 线程裁剪与视图参数：`-f`（father，不取父帖）、`-s`（son，不取引用子帖）、`-T`（translation，仅译文），不区分大小写；机器人里紧跟链接或纯 ID，页面里写成 `?f=1`/`?s=1`/`?t=1`/`?flags=fst`。HTTP 接口对应 `?noFather=1`/`?noSon=1`/`?translationOnly=1`。
@@ -59,7 +60,7 @@ npm install && npm start   # 127.0.0.1:8787
 - `go/internal/provider` — 加密 Provider 存储、校验与快照
 - `go/internal/card` — Canvas 导出卡、字体、SVG 图标、二维码
 - `go/internal/service` — Base/Full/Card 缓存、引用链、父帖链
-- `go/internal/telegram` — inline/callback/chosen/私聊、Rich Message、进度动画
+- `go/internal/telegram` — inline/callback/chosen/私聊、回复 @BOT 触发与严格消息分类、Rich Message、进度动画
 - `go/internal/textutil` — CJK/Latin 空格与 UAX #14 断行（卡片、富文本、网页共用）
 - `go/internal/rich` — Telegram Rich HTML
 - `public/` — 解析页客户端、样式、浏览器导出
@@ -86,11 +87,10 @@ node scripts/deploy.mjs --replace
 - Go 部署的 `build` 是打包内容（`go/`、`public/`、字体等）的稳定 sha256 前 12 位（`go-...`），可用 `BUILD_ID` 覆盖。
 - 部署后校验 `/api/version` 的 `build`；`fixx.cc.cd` 的 TLS 证书仍需单独恢复。
 
-## 下一版设计（#45–#47，未实现）
+## 下一版设计（#46–#47，未实现）
 
-以下为已定稿、待实现的设计文档；当前线上行为不变，详细契约/验收/依赖见各文档（#48 公网解析页暗色 UI 已实现，见“主题”一节）：
+以下为已定稿、待实现的设计文档（#46–#47）；当前行为见“能力”与“主题”：
 
-- [#45 回复 @BOT 触发 X 解析](docs/design/telegram-reply-trigger.md)：仅检测被回复消息中恰好一个受支持 X 链接并复用解析+翻译；其他内容统一固定错误且不做处理。
 - [#46 Provider 模型拉取 API](docs/design/provider-model-list.md) 与 [#47 Admin UI](docs/design/ui-read-frog-alignment.md)：`POST /admin/api/providers/{id}/models` 服务端代理、模型列表搜索选择，Admin 参考 Read Frog 暗色语义 token/UX（clean-room，GPL-3.0 不复制资产）。
 
 ## 文档与验证

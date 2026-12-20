@@ -25,6 +25,7 @@
 | `LOG_LEVEL` | `info` | `debug`、`info`、`warn`/`warning`、`error` |
 | `LOG_FORMAT` | `json` | 结构化 slog 输出格式：`json` 或 `text` |
 | `TELEGRAM_BOT_TOKEN` | 空 | Bot token；缺失时 `POST /tg/webhook` 返回 `401`，应用不设置 webhook/不发送部署日志 |
+| `TELEGRAM_BOT_USERNAME` | 未设置 | 可选 bot username 覆盖（可带 `@`，大小写不敏感）；未设置时通过 Bot API `getMe` 获取并进程内缓存，用于群/超级群显式 @BOT 与 `/start@bot`/`/help@bot` 识别 |
 | `TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN` | `6` | inline `fy` 文本翻译每 Telegram 用户（`from.id`）每分钟上限；`inline_query`/`chosen` 共享用户桶，超限不调用 Provider |
 | `TELEGRAM_TEXT_TRANSLATE_WORKERS` | `2` | `fy` chosen 专用 `fyTranslate` 队列 worker 数 |
 | `TELEGRAM_TEXT_TRANSLATE_QUEUE_LEN` | `32` | `fyTranslate` 队列容量；满时 `POST /tg/webhook` 返回 `503 BUSY`，不阻塞 inline/普通/chosen 队列 |
@@ -221,6 +222,7 @@ curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
 | Cloady `401`/`403` | token 过期/撤销，或 workspace 角色/scope 不足 |
 | 线上 build 不匹配 | 上传包与本地源码不一致；检查 `BUILD_ID`、部署是否用了旧包/旧端点 |
 | 机器人无回复 | `TELEGRAM_BOT_TOKEN`、`TELEGRAM_PUBLIC_BASE`、webhook secret、健康检查的 `telegramWebhook` 状态 |
+| 群回复 @BOT 无反应 | 群/超级群回复必须显式 @BOT（且被回复消息须为纯文字并含恰好一个受支持 X 链接）；默认隐私模式仅接收明确命令/回复/提及，必要时将 bot 设为管理员或按 BotFather 关闭隐私模式并重新加群；确认 `TELEGRAM_BOT_USERNAME` 或 `getMe` 可用 |
 | chosen 后不编辑 | webhook `allowed_updates` 缺少 `chosen_inline_result`；查看 `/api/trace/{id}` 的 `bot.call` |
 | 翻译走旧 `TRANSLATE_*` 而非管理页配置 | 未配置管理员口令或 `PROVIDER_CONFIG_KEY`/store 打开失败；查看 `/admin/api/session` 的 `persistence` 与 `/api/health` |
 | 翻译全部失败（`all_providers_failed`） | 查看 `/api/trace/{id}` 中 `translate` 事件的 attempts/error_class/fallback，或管理页“整链测试”；检查启用分组/Provider、密钥、Base URL、冷却与超时 |
@@ -235,18 +237,20 @@ curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
 | `/admin/providers` 返回 404 | `PUBLIC_DIR` 缺少 `admin/providers.html`（静态资源未随包上传） |
 | 管理页保存后提示版本冲突 | 其他会话已写入新 revision；点击页面“重新加载”获取最新配置后重试 |
 
-## 下一版设计参数（#45–#48，未实现）
+Telegram 运维前提：BotFather 开启 inline 模式（`/setinline`）与 inline feedback（`/setinlinefeedback`）；群/超级群回复触发必须显式 @BOT，默认隐私模式下若收不到用户回复，可将 bot 设为管理员或关闭隐私模式并重新加群。
+
+公网解析页 only-dark 改版（#48 已实现）不新增环境变量；详见 `docs/design/ui-read-frog-alignment.md` 与 `docs/testing.md`。
+
+## 下一版设计参数（#46–#47，未实现）
 
 以下变量/约束为设计契约，当前 Go 服务尚未读取；实现后名称/默认值按对应 issue 复核并在此表更新：
 
 | 变量/参数 | 设计默认值 | 说明 |
 | --- | --- | --- |
-| `TELEGRAM_BOT_USERNAME` | 未设置 | 可选覆盖；未设置时由 `getMe` 获取并缓存 bot username（#45 mention/命令识别，不硬编码 `@ptxxbot`） |
 | Admin 模型拉取 | 复用 8s/限流 | #46 `POST /admin/api/providers/{id}/models` 使用已保存 Provider 的 `timeout_ms` 与 8s 较小值，复用 Admin 测试限流（10/IP/min、30 全局/min），不新增持久配置 |
 
-- #45 Telegram 运维前提：BotFather 开启 inline 模式（`/setinline`）与 inline feedback（`/setinlinefeedback`）；群默认隐私模式下需显式 @BOT（官方 FAQ/Features 链接见 `docs/design/telegram-reply-trigger.md`）。
 - #46 不改变现有 `PROVIDER_*`/`TRANSLATE_*` 变量语义与 ProviderStore schemaVersion；模型列表不落库。
-- #47/#48 无新增环境变量；只涉及静态 token/样式与 E2E 验收，详见 `docs/design/ui-read-frog-alignment.md`。
+- #47 Admin UI 无新增环境变量；只涉及 Admin 静态 token/样式与 E2E 验收，详见 `docs/design/ui-read-frog-alignment.md`。
 
 ## 安全边界
 

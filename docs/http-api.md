@@ -182,15 +182,17 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 
 支持的 update 行为：
 
-- `inline_query`：X 链接解析候选立即返回进度候选（12% 进度条 + `via` 灰色 footer + 追踪码），不等待上游解析；候选临时附带 url 按钮「查看原帖」，用于让 Telegram 在选中后提供 `inline_message_id`。状态类候选会预热 `thumbnail_url` 为对应导出卡 URL（`-p` 用普通卡，其余用 Telegram 专辑卡）。查询 ≥256 字符时返回「评论过长，改用私聊回复」提示候选；无效/空查询返回空结果。
+- `inline_query`：X 链接解析候选立即返回进度候选（12% 进度条 + `via` 灰色 footer + 追踪码），不等待上游解析；候选临时附带 url 按钮「查看原帖」，用于让 Telegram 在选中后提供 `inline_message_id`。状态类候选会预热 `thumbnail_url` 为对应导出卡 URL（`-p` 用普通卡，其余用 Telegram 专辑卡）。查询 ≥256 字符时返回「评论过长」提示候选并提示缩短后重发；无效/空查询返回空结果。
 - `inline_query` 的 `fy` 文本翻译（大小写不敏感，边界 `fy` 后需空白或结束）：立即返回固定「翻译为中文」占位候选 + 临时 noop 键盘（`fy:noop`），不调用翻译 Provider、不生成导出卡；空文本返回用法提示，整条 query ≥256 字符返回缩短提示，超过 per-user 限流（默认 6/分钟）返回限流提示候选。
 - `chosen_inline_result`：X 结果自动开始解析并进入 chosen 队列；选中后无需点击按钮。临时「查看原帖」按钮由首次内容编辑携带的空 `reply_markup` 一并清除（不再单独发起清键盘请求）；解析慢时先更新进度，最终写入 Rich Message；快速命中直接写最终结果。`fy` 结果在独立 `fyTranslate` 队列中重新校验 query 边界/hash/长度后调用现有 Translator；成功渲染译文可见 + `<details><summary>点击查看原文</summary>` 原文折叠（原文=译文只显示一份；无导出卡、无 via、成功无 #trace；Rich 被拒降级纯文本），失败/限流为固定错误 + #trace（不泄露原文/key）。重复/过期结果有去重。
 - `callback_query`：先 `answerCallbackQuery`；支持旧消息按钮恢复（含追问评论 token），使用 quiet 模式直接写最终结果；非法或无 `inline_message_id` 忽略。
-- `message`：`/start`、`/help` 返回使用说明；回复机器人已送达的富文本消息视为长评论（最多 3000 字，随后删除用户回复消息并入富文本）；普通链接/纯 ID 消息先发 12% 占位再解析并更新为 Rich Message，支持 `-f`/`-s`/`-t`/`-T` 等参数；解析失败发送带追踪码的错误消息。
+- `message`：`/start`、`/help`（含 `/start@bot`、`/help@bot`）返回使用说明；普通非回复链接/纯 ID 消息先发 12% 占位再解析并更新为 Rich Message，支持 `-f`/`-s`/`-t`/`-T` 等参数；链接后的文字仍作为评论；解析失败发送带追踪码的错误消息。
+- 回复触发：群/超级群必须显式 @BOT（`mention`/`text_mention`/`bot_command` 实体按 UTF-16 offset/length 解析；bot username 通过 `getMe` 缓存或 `TELEGRAM_BOT_USERNAME` 覆盖），私聊可省略 @。仅当被回复消息是纯文字且恰好一个受支持 X 链接（`x.com`/`twitter.com` 及 `www.`/`mobile.`，路径 `/<user>/status/<digits>`、`/status/<digits>`、`/i/status/<digits>`、`/i/article/<digits>`，剥离 tracking query）时复用现有 Resolve/deliver/翻译/卡片流程。非 X/空文本/多链接/不支持域或路径、任意媒体或 caption、相册、转发/频道/匿名、服务消息、`external_reply`、机器人消息或机器人富文本目标统一回复固定错误文本 `暂不支持该消息。请回复一条包含单个 X 链接的纯文字消息，并 @我。`（禁用 link preview，不含原文/链接/via/#trace）；拒绝路径不调用 Service/Upstream/Translator/Card/Cache、不写业务 trace，仅保留最小去重与传输日志。非回复 service update 忽略；不扩展 `channel_post`；机器人富文本消息不再进入评论重渲染或删除流程；群无 @BOT 回复忽略（触发消息自身含直接 X 链接/纯 ID 时仍按既有直接解析）。
 
 ## 帖子和文章页面
 
 - 浏览器/非机器人 UA：返回 `public/tweet.html` 壳（`Cache-Control: no-cache`，替换 `__BUILD__` 为构建号）；页面 `tweet.js` 通过 `/api/tweet?quick=1` 再取完整数据。
+- 公网页面固定 only-dark（`color-scheme: only dark`，无浅色分支或主题切换），保留现有布局、媒体、二维码、查看器与导出行为（#48 已实现，详见 `docs/design/ui-read-frog-alignment.md` 与 `docs/testing.md`）。
 - 机器人 UA（`bot|crawler|spider|slurp|embed|preview|telegram|twitter|facebook|discord|whatsapp|slack|linkedin|meta-externalagent|curl|wget|python-requests|java|okhttp|go-http`）：`/{user}/status/{id}` 与 `/status/{id}` 最多等待 8s 完整数据，失败回退 Base；输出 OG/Twitter Card/meta HTML。`og:image` 固定指向 `<PUBLIC_ASSET_BASE>/api/card/{id}`（不优先取首图/头像），description 取译文否则原文并截断 180 字，canonical 为 `https://x.com/<user>/status/{id}`。推文不存在/不可见返回 404 纯文本；其他失败返回无 OG 的页面壳（200）。
 - `/i/article/{id}`：浏览器返回页面壳；机器人先解析文章到承载帖（最多 8s），失败返回 404 纯文本；成功时若文章有标题则使用文章标题/摘要 OG，canonical 为 `https://x.com/i/article/{id}`，`og:image` 同样指向导出卡。不发 Telegraph 页面，长文章 teaser 在 Telegram Rich Message 内折叠展示并链接回 x.com 文章。
 - `GET /api/health`、`/api/version` 返回实时状态；`/api/trace/{id}` 显式设置 `Cache-Control: no-store`。
@@ -337,13 +339,12 @@ HTTP API 超限统一返回 `429 RATE_LIMITED` + `Retry-After`（单位秒，至
 - 每个 attempt 含 `groupId`、`providerId`、`ok`、`latencyMs`、`category`、`errorClass`（失败时）；`category` 由错误类别映射：`auth`、`rate_limited`、`timeout`、`canceled`、`network`、`invalid_response`（`invalid_output`/`invalid_response`）、`http_error`（`client_error`/`server_error`）、`ok` 或 `error`。原始错误类别集合：`timeout|canceled|network|rate_limited|auth|client_error|server_error|invalid_output|invalid_response|other`。错误类别与输出均经快照密钥脱敏，不包含 key、URL 查询串、原文或上游响应正文。
 - 错误：`504 CHAIN_TEST_TIMEOUT`、`502 CHAIN_TEST_CANCELED`、`502 CHAIN_TEST_FAILED`（不泄露底层错误文本）。
 
-## 下一版设计接口（#45–#48，未实现）
+## 下一版设计接口（#46–#47，未实现）
 
 > 当前路由与行为以本文上文为准；以下为设计定稿、尚未实现的接口/行为，详见对应设计文档。
 
 - **#46 `POST /admin/api/providers/{id}/models`**：要求登录、CSRF、同源、JSON（空 body 或 `{}`）；只使用已保存 Provider 快照的 BaseURL/APIKey，服务端请求 `<base_url>/models`（OpenAI-compatible），超时 `min(provider.timeout_ms, 8s)`，响应上限 1 MiB，不重试；不修改 ProviderStore/revision，不写翻译缓存。成功 `200 {"providerId","models":[...],"count","latencyMs"}`；错误沿用 Admin error envelope（`MODELS_FETCH_FAILED` + category、`PROVIDER_NOT_FOUND`、持久化 503、限流 429；上游 429 固定映射 `502 MODELS_FETCH_FAILED`/`rate_limited`）。完整契约/错误表见 [design/provider-model-list.md](./design/provider-model-list.md)。
-- **#45 `/tg/webhook` 设计行为**：回复 @BOT 仅检测被回复纯文本消息中恰好一个受支持 X 链接并复用现有解析/翻译；回复触发/被回复目标不支持（含非 X/空/多链接/媒体/caption/相册/转发/频道/服务/机器人消息）时统一固定错误且不做解析/下载/上游/翻译/缓存/业务 trace，非回复 service update 忽略。群/超级群必须显式 @BOT，私聊可省略；不扩展 `channel_post`。详见 [design/telegram-reply-trigger.md](./design/telegram-reply-trigger.md)。
-- **#47/#48 UI**：`/admin/providers` 增加模型拉取/搜索选择状态机；公网解析页采用 only-dark 语义 token/层级改造，保留现有功能/布局/E2E 契约（Read Frog clean-room 参考，见 [design/ui-read-frog-alignment.md](./design/ui-read-frog-alignment.md)）。
+- **#47 Admin UI**：`/admin/providers` 增加模型拉取/搜索选择状态机，并采用 only-dark 语义 token/层级（Read Frog clean-room 参考，见 [design/ui-read-frog-alignment.md](./design/ui-read-frog-alignment.md)）。
 
 ## Legacy Node 说明
 

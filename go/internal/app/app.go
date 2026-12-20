@@ -88,18 +88,19 @@ type Config struct {
 	UpstreamClient *http.Client
 	// VideoClient streams long video bodies; it keeps transport timeouts but
 	// deliberately has no whole-request Timeout.
-	VideoClient   *http.Client
-	StartedAt     time.Time
-	Tweets        *service.Service
-	Translator    *translate.Translator
-	Providers     provider.ProviderStore
-	Cards         *card.Renderer
-	CardTimeout   time.Duration
-	PublicBase    string
-	TelegramToken string
-	Traces        *trace.Store
-	DeployLogChat string
-	DeployNotes   string
+	VideoClient         *http.Client
+	StartedAt           time.Time
+	Tweets              *service.Service
+	Translator          *translate.Translator
+	Providers           provider.ProviderStore
+	Cards               *card.Renderer
+	CardTimeout         time.Duration
+	PublicBase          string
+	TelegramToken       string
+	TelegramBotUsername string
+	Traces              *trace.Store
+	DeployLogChat       string
+	DeployNotes         string
 	// Inline `fy` text translation limits and dedicated worker pool. Zero
 	// values fall back to the production defaults in New.
 	TelegramTextTranslatePerMin   int
@@ -162,6 +163,7 @@ func ConfigFromEnv() Config {
 		CardTimeout:                   durationEnv("CARD_TIMEOUT_MS", defaultCardTimeout),
 		PublicBase:                    env("PUBLIC_ASSET_BASE", env("TELEGRAM_PUBLIC_BASE", "http://127.0.0.1:"+port)),
 		TelegramToken:                 strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
+		TelegramBotUsername:           strings.TrimSpace(os.Getenv("TELEGRAM_BOT_USERNAME")),
 		DeployLogChat:                 strings.TrimSpace(os.Getenv("DEPLOY_LOG_CHAT")),
 		DeployNotes:                   strings.TrimSpace(os.Getenv("DEPLOY_NOTES")),
 		TelegramTextTranslatePerMin:   intEnv("TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN", 6),
@@ -227,7 +229,7 @@ func New(cfg Config) http.Handler {
 		cfg.TelegramTextTranslateQueueLen = fyTranslateQueueLen
 	}
 	tg := telegram.New(telegram.Config{
-		Token: cfg.TelegramToken, PublicBase: cfg.PublicBase,
+		Token: cfg.TelegramToken, PublicBase: cfg.PublicBase, BotUsername: cfg.TelegramBotUsername,
 		Traces: cfg.Traces, TextTranslatePerMin: cfg.TelegramTextTranslatePerMin,
 	}, cfg.Tweets)
 	s := &server{

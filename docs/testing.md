@@ -34,12 +34,12 @@ Node 单测、部署脚本与浏览器 E2E 依赖仓库根 `node_modules`；新 
 
 | 包 | 覆盖范围 |
 | --- | --- |
-| `internal/app` | 路由、Admin 管理页静态壳/API 挂载、自动注入 ProviderStore/Translator/ChainTester、部署日志含管理页完整地址、卡片缓存/单飞/超时/上传/封面/链接面板、媒体代理（含 page 切片）、OG/静态页、webhook 与四队列（含 `fyTranslate` 隔离/满 503）、`fy` 配置环境变量、限流、health/metrics、trace 注入、翻译回退指标 |
+| `internal/app` | 路由、Admin 管理页静态壳/API 挂载、自动注入 ProviderStore/Translator/ChainTester、部署日志含管理页完整地址、卡片缓存/单飞/超时/上传/封面/链接面板、媒体代理（含 page 切片）、OG/静态页、webhook 与四队列（含 `fyTranslate` 隔离/满 503）、`fy`/`TELEGRAM_BOT_USERNAME` 配置环境变量、限流、health/metrics、trace 注入、翻译回退指标 |
 | `internal/admin` | 管理员开关（API 404）、会话/登录/登出、Cookie 属性与轮换、CSRF/Origin/Referer、登录/测试限流、Provider CRUD/ETag/revision/API key 只写与脱敏、Provider 单测分类、ChainTester 注入/不可用/chain 结果 errorClass 脱敏、持久化错误分类、安全响应头 |
 | `internal/provider` | 加密文件存储、原子写与 `.bak`、revision 并发/冲突、key 保留/清除/替换、旧 `TRANSLATE_*` 引导、校验与 SSRF/重定向策略、HTTP 客户端 |
 | `internal/service` | Base/Full 缓存与单飞、调用方取消分离、partial 缓存、引用链/父帖链、文章反查与翻译预算/并发、Provider revision 变化时旧翻译/Full flight 取消、文章翻译缓存失效、旧文章翻译结果丢弃与缓存隔离 |
 | `internal/upstream` | FxTwitter/vxTwitter/备用域、hedge/fallback、超时/重试/404、文章镜像候选、attempts 计数与 trace 脱敏 |
-| `internal/telegram` | inline/chosen/callback/私聊、inline `fy` 语法/占位/异步翻译/hash 校验/原文折叠/纯文本降级/固定错误/per-user 限流/隐私、进度与交付时序、降级变体、评论/去重、bot audit 摘要 |
+| `internal/telegram` | inline/chosen/callback/私聊、inline `fy` 语法/占位/异步翻译/hash 校验/原文折叠/纯文本降级/固定错误/per-user 限流/隐私、回复 @BOT 触发矩阵（getMe 缓存/mention/text_mention/bot_command/UTF-16 实体/受支持链接/媒体·caption·相册·转发·频道·服务·机器人富文本拒绝/无业务 trace 与无 Service·Upstream·Translator 调用/媒体组去重）、进度与交付时序、降级变体、去重、bot audit 摘要 |
 | `internal/rich` | Rich HTML 语法、引用层级、文章 teaser/预算、媒体与链接卡、转义、文本翻译折叠与截断/纯文本降级 |
 | `internal/card` | Canvas 导出卡、字体/emoji/回退链、嵌套引用、媒体规则、封面裁剪、6000px/PNG 上限缩放、媒体失败冷却 |
 | `internal/translate` | 翻译请求、超时/校验失败重试、缓存/单飞、回显/非中文检测、取消语义、Provider 分组回退/冷却/重试/errorClass/revision 隔离、ChainTest 与 legacy `TRANSLATE_*` 兼容 |
@@ -68,17 +68,17 @@ SKIP_E2E=1 npm run test:e2e        # 单独显式跳过导出 E2E
 
 `node test/web-review.e2e.mjs`（Go-backed `xpostd`）与 `node test/export.e2e.mjs` 覆盖公网解析页暗色改版：only-dark 语义 token/焦点环、QR 可解码/深底浅色/无浅色底板、译文/原文标签顺序与颜色、PC 双栏/sticky 侧栏、手机 QR 前置/固定操作栏/44px 触控、媒体完整展示、查看器/导出预览；截图更新到 `test-results/web-review/*.png`（已被 `.gitignore` 忽略）。
 
-## 下一版设计验收（#45–#47，未实现）
+## 下一版设计验收（#46–#47，未实现）
 
 当前测试套件尚未包含以下验收；各实现 issue 按此矩阵补测试并在合并前同步更新本节：
 
 | Issue | 必测范围 | 命令/截图 |
 | --- | --- | --- |
-| #45 回复 @BOT | getMe/mention/entity；纯文本恰好一个 X 链接进入 deliver；群无 @BOT 忽略；非 X/空/多链接/媒体/caption/相册/转发/频道/服务/机器人/富文本在回复触发/目标不支持时（私聊无 @BOT 或任意显式 @BOT）→ 固定错误且 Service/Upstream/Translator/Card 调用 0、无业务 trace；非回复 service update 忽略；群/私聊/隐私/去重 | `cd go && go test -count=1 ./internal/telegram ./internal/app ./internal/service ./internal/rich`；真实群 smoke（线上） |
 | #46 模型拉取 API | 认证/CSRF/Origin/限流/404/503；mock `GET /v1/models` 成功/空/401/403/429→502 rate_limited/5xx/timeout/畸形/超 1 MiB/重定向/私网；key/上游原文不泄漏；revision/文件无变化 | `cd go && go test -count=1 ./internal/admin ./internal/provider ./internal/app`；`go test -race -count=1 ./internal/admin ./internal/provider` |
 | #47 Admin UI | mock `/v1/models` 的 idle/loading/error/empty/success/搜索选择/未保存禁用/旧响应丢弃；现有 CRUD/ETag/冲突/链测/无 key 泄漏/PC 手机布局 | `node test/admin-providers.e2e.mjs`；更新 `test-results/admin-providers/desktop-1440.png`、`mobile-390.png` |
 
 `fy` 已实现并纳入常规测试：`cd go && go test -count=1 ./internal/telegram ./internal/rich ./internal/app ./internal/translate`；`go test -race -count=1 ./internal/telegram ./internal/trace`。
+`#45 回复 @BOT` 已实现并纳入常规测试：`cd go && go test -count=1 ./internal/telegram ./internal/app ./internal/service ./internal/rich`；`go test -race -count=1 ./internal/telegram ./internal/trace`；真实群隐私/客户端 smoke 需线上补验。
 
 - 通用文档/脚本检查：`git diff --check`、`node --check scripts/deploy.mjs scripts/deploy-lib.mjs scripts/verify.mjs`；最终按 `docs/testing.md` 跑 `npm run verify`（Chrome/Edge 不可用时显式 `SKIP_E2E=1`，不可默认跳过）。
 - Telegram 无法本机直连：单元用 fake Bot API/Update fixture；真实群隐私/客户端验收需线上执行并记录实际结果，不虚报。
