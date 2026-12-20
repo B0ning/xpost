@@ -25,6 +25,9 @@
 | `LOG_LEVEL` | `info` | `debug`、`info`、`warn`/`warning`、`error` |
 | `LOG_FORMAT` | `json` | 结构化 slog 输出格式：`json` 或 `text` |
 | `TELEGRAM_BOT_TOKEN` | 空 | Bot token；缺失时 `POST /tg/webhook` 返回 `401`，应用不设置 webhook/不发送部署日志 |
+| `TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN` | `6` | inline `fy` 文本翻译每 Telegram 用户（`from.id`）每分钟上限；`inline_query`/`chosen` 共享用户桶，超限不调用 Provider |
+| `TELEGRAM_TEXT_TRANSLATE_WORKERS` | `2` | `fy` chosen 专用 `fyTranslate` 队列 worker 数 |
+| `TELEGRAM_TEXT_TRANSLATE_QUEUE_LEN` | `32` | `fyTranslate` 队列容量；满时 `POST /tg/webhook` 返回 `503 BUSY`，不阻塞 inline/普通/chosen 队列 |
 | `DEPLOY_LOG_CHAT` | 空 | 部署更新日志发送到的 Telegram chat ID；部署脚本设为 `946019147` |
 | `DEPLOY_NOTES` | 空 | 本次部署更新说明；由部署脚本从 `DEPLOY_NOTES.md` 生成 |
 
@@ -62,6 +65,7 @@
 - **错误与脱敏**：全链失败返回 `all_providers_failed` 及按组/Provider 汇总的尝试摘要（仅 error_class/次数，无 URL/key/原文）；调用方按普通翻译失败降级，不会得到上游原始响应。Provider 名、Trace/失败摘要与整链测试 `output` 均按快照密钥脱敏。
 - **revision 热更新一致性**：Provider revision 变化时，`Translator` 清空翻译缓存与挂起翻译并取消旧 flight，旧 revision 结果不会缓存/返回；`Service` 清空 Full 缓存与文章翻译结果、取消旧 revision 的 Full flight，调用方自动回到新 revision 重取。旧 revision 的挂起结果不会串到新配置。
 - **旧兼容路径**：未配置管理员口令或 Provider 存储打开失败时，`app` 不创建 `ProviderStore`，`translate.Translator` 使用 `TRANSLATE_BASE/KEY/MODEL/TIMEOUT` 组成单个兼容 Provider（`legacy-translate`，保留校验失败重试一次的旧行为）。管理员已启用但加密文件不存在时，`provider.OpenFromEnv` 会用 `TRANSLATE_*` 引导初始 Provider/Group，随后以存储内容为准。
+- **Inline `fy` 文本翻译**：`@bot fy <text>` 不调用 `ShouldTranslate`，chosen 后走独立 `fyTranslate` 队列并复用同一个 `Translator`（Provider 回退/冷却/缓存/revision 隔离/脱敏保持不变）；按 `from.id` 限流（inline 预览只检查、chosen 消费，避免输入过程反复预览耗尽额度），成功无导出卡/via/#trace，失败固定提示 + #trace；不把原文或译文写入日志/trace/result id。
 
 当前验证口径：`/metrics` 会暴露 Provider 尝试/成功/失败/fallback/冷却跳过与按 `error_class` 的失败指标；`/admin/api/chain/test` 会以当前 Provider 快照执行真实链路测试。
 
@@ -220,6 +224,7 @@ curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
 | chosen 后不编辑 | webhook `allowed_updates` 缺少 `chosen_inline_result`；查看 `/api/trace/{id}` 的 `bot.call` |
 | 翻译走旧 `TRANSLATE_*` 而非管理页配置 | 未配置管理员口令或 `PROVIDER_CONFIG_KEY`/store 打开失败；查看 `/admin/api/session` 的 `persistence` 与 `/api/health` |
 | 翻译全部失败（`all_providers_failed`） | 查看 `/api/trace/{id}` 中 `translate` 事件的 attempts/error_class/fallback，或管理页“整链测试”；检查启用分组/Provider、密钥、Base URL、冷却与超时 |
+| inline `fy`/X 选中后不编辑 | BotFather 开启 inline 模式（`/setinline`）与 inline feedback（`/setinlinefeedback`），否则收不到 `chosen_inline_result`；确认 `fyTranslate`/chosen 队列未满并查看 `/api/trace/{id}` |
 | 配置保存后旧译文/旧 Full 仍出现 | 确认 Provider revision 已递增；设计上 revision 变更会清空/取消旧 flight，结果不缓存旧版本 |
 | `/api/card` 404/502/503/504 | 404=推文不存在/不可见；502=渲染或上游失败；503=客户端取消；504=`CARD_TIMEOUT_MS` 预算耗尽或槽位等待超时；先看 `cardReady`/字体路径与日志 |
 | `/api/tweet` 429 | `/api/tweet` 每 IP 令牌桶 60 桶、120/分钟；客户端按 `Retry-After` 退避；Go 没有全局关闭限流的开关 |
@@ -230,17 +235,16 @@ curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
 | `/admin/providers` 返回 404 | `PUBLIC_DIR` 缺少 `admin/providers.html`（静态资源未随包上传） |
 | 管理页保存后提示版本冲突 | 其他会话已写入新 revision；点击页面“重新加载”获取最新配置后重试 |
 
-## 下一版设计参数（#43–#48，未实现）
+## 下一版设计参数（#45–#48，未实现）
 
 以下变量/约束为设计契约，当前 Go 服务尚未读取；实现后名称/默认值按对应 issue 复核并在此表更新：
 
 | 变量/参数 | 设计默认值 | 说明 |
 | --- | --- | --- |
-| `TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN` | `6` | #44 `fy` 文本翻译 per-user（Telegram `from.id`）每分钟上限；`inline_query` 超限返回提示、`chosen` 超限返回错误，不调用 Provider |
 | `TELEGRAM_BOT_USERNAME` | 未设置 | 可选覆盖；未设置时由 `getMe` 获取并缓存 bot username（#45 mention/命令识别，不硬编码 `@ptxxbot`） |
 | Admin 模型拉取 | 复用 8s/限流 | #46 `POST /admin/api/providers/{id}/models` 使用已保存 Provider 的 `timeout_ms` 与 8s 较小值，复用 Admin 测试限流（10/IP/min、30 全局/min），不新增持久配置 |
 
-- #44/#45 Telegram 运维前提：BotFather 开启 inline 模式（`/setinline`）与 inline feedback（`/setinlinefeedback`，否则不会收到 `chosen_inline_result`）；群默认隐私模式下需显式 @BOT（官方 FAQ/Features 链接见 `docs/design/telegram-reply-trigger.md`）。
+- #45 Telegram 运维前提：BotFather 开启 inline 模式（`/setinline`）与 inline feedback（`/setinlinefeedback`）；群默认隐私模式下需显式 @BOT（官方 FAQ/Features 链接见 `docs/design/telegram-reply-trigger.md`）。
 - #46 不改变现有 `PROVIDER_*`/`TRANSLATE_*` 变量语义与 ProviderStore schemaVersion；模型列表不落库。
 - #47/#48 无新增环境变量；只涉及静态 token/样式与 E2E 验收，详见 `docs/design/ui-read-frog-alignment.md`。
 

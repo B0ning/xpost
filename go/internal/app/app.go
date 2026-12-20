@@ -100,6 +100,11 @@ type Config struct {
 	Traces        *trace.Store
 	DeployLogChat string
 	DeployNotes   string
+	// Inline `fy` text translation limits and dedicated worker pool. Zero
+	// values fall back to the production defaults in New.
+	TelegramTextTranslatePerMin   int
+	TelegramTextTranslateWorkers  int
+	TelegramTextTranslateQueueLen int
 
 	// Admin surface. AdminPassword empty keeps /admin/* at 404. ProviderStoreErr
 	// is surfaced through /admin/api/session instead of preventing startup.
@@ -154,11 +159,14 @@ func ConfigFromEnv() Config {
 			AllowedHosts:     hosts,
 			FetchConcurrency: 4,
 		}),
-		CardTimeout:   durationEnv("CARD_TIMEOUT_MS", defaultCardTimeout),
-		PublicBase:    env("PUBLIC_ASSET_BASE", env("TELEGRAM_PUBLIC_BASE", "http://127.0.0.1:"+port)),
-		TelegramToken: strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
-		DeployLogChat: strings.TrimSpace(os.Getenv("DEPLOY_LOG_CHAT")),
-		DeployNotes:   strings.TrimSpace(os.Getenv("DEPLOY_NOTES")),
+		CardTimeout:                   durationEnv("CARD_TIMEOUT_MS", defaultCardTimeout),
+		PublicBase:                    env("PUBLIC_ASSET_BASE", env("TELEGRAM_PUBLIC_BASE", "http://127.0.0.1:"+port)),
+		TelegramToken:                 strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
+		DeployLogChat:                 strings.TrimSpace(os.Getenv("DEPLOY_LOG_CHAT")),
+		DeployNotes:                   strings.TrimSpace(os.Getenv("DEPLOY_NOTES")),
+		TelegramTextTranslatePerMin:   intEnv("TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN", 6),
+		TelegramTextTranslateWorkers:  intEnv("TELEGRAM_TEXT_TRANSLATE_WORKERS", fyTranslateWorkers),
+		TelegramTextTranslateQueueLen: intEnv("TELEGRAM_TEXT_TRANSLATE_QUEUE_LEN", fyTranslateQueueLen),
 
 		AdminPassword:    adminPassword,
 		ProviderStore:    providerStore,
@@ -209,9 +217,18 @@ func New(cfg Config) http.Handler {
 	if cfg.Traces == nil {
 		cfg.Traces = trace.NewStore(400, 128)
 	}
+	if cfg.TelegramTextTranslatePerMin <= 0 {
+		cfg.TelegramTextTranslatePerMin = 6
+	}
+	if cfg.TelegramTextTranslateWorkers <= 0 {
+		cfg.TelegramTextTranslateWorkers = fyTranslateWorkers
+	}
+	if cfg.TelegramTextTranslateQueueLen <= 0 {
+		cfg.TelegramTextTranslateQueueLen = fyTranslateQueueLen
+	}
 	tg := telegram.New(telegram.Config{
 		Token: cfg.TelegramToken, PublicBase: cfg.PublicBase,
-		Traces: cfg.Traces,
+		Traces: cfg.Traces, TextTranslatePerMin: cfg.TelegramTextTranslatePerMin,
 	}, cfg.Tweets)
 	s := &server{
 		cfg: cfg, translator: cfg.Translator, cards: map[string]*cardEntry{}, flights: map[string]*cardCall{},
@@ -223,6 +240,7 @@ func New(cfg Config) http.Handler {
 	s.updates = newUpdateQueue(tg, s.metrics, updateWorkers, updateQueueLen)
 	s.fastUpdates = newUpdateQueue(tg, s.metrics, fastUpdateWorkers, fastUpdateQueueLen)
 	s.chosen = newUpdateQueue(tg, s.metrics, chosenWorkers, chosenQueueLen)
+	s.fyTranslate = newUpdateQueue(tg, s.metrics, cfg.TelegramTextTranslateWorkers, cfg.TelegramTextTranslateQueueLen)
 	if cfg.TelegramToken != "" && cfg.PublicBase != "" {
 		go s.configureTelegram(tg)
 	} else {
@@ -322,6 +340,7 @@ type server struct {
 	updates     *updateQueue
 	fastUpdates *updateQueue
 	chosen      *updateQueue
+	fyTranslate *updateQueue
 	metrics     *serverMetrics
 	cardSlots   chan struct{}
 
@@ -595,20 +614,25 @@ func (s *server) healthStatus() (cardReady, ready, degraded bool, reasons []stri
 
 func (s *server) health(w http.ResponseWriter, _ *http.Request) {
 	cardReady, ready, degraded, reasons := s.healthStatus()
+	fyQueue := 0
+	if s.fyTranslate != nil {
+		fyQueue = s.fyTranslate.depth()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":              true,
-		"name":            "XPost",
-		"uptime":          int(time.Since(s.cfg.StartedAt).Seconds()),
-		"build":           s.cfg.Build,
-		"ready":           ready,
-		"degraded":        degraded,
-		"degradedReasons": reasons,
-		"cardReady":       cardReady,
-		"deployLog":       s.getDeployStatus(),
-		"telegramWebhook": s.getWebhookStatus(),
-		"updateQueue":     s.updates.depth(),
-		"inlineQueue":     s.fastUpdates.depth(),
-		"chosenQueue":     s.chosen.depth(),
+		"ok":               true,
+		"name":             "XPost",
+		"uptime":           int(time.Since(s.cfg.StartedAt).Seconds()),
+		"build":            s.cfg.Build,
+		"ready":            ready,
+		"degraded":         degraded,
+		"degradedReasons":  reasons,
+		"cardReady":        cardReady,
+		"deployLog":        s.getDeployStatus(),
+		"telegramWebhook":  s.getWebhookStatus(),
+		"updateQueue":      s.updates.depth(),
+		"inlineQueue":      s.fastUpdates.depth(),
+		"chosenQueue":      s.chosen.depth(),
+		"fyTranslateQueue": fyQueue,
 	})
 }
 
@@ -2112,6 +2136,18 @@ func env(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func intEnv(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		return fallback
+	}
+	return value
 }
 
 func durationEnv(key string, fallback time.Duration) time.Duration {

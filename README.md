@@ -33,6 +33,7 @@ npm install && npm start   # 127.0.0.1:8787
 
 - 推文/长文章解析：FxTwitter → vxTwitter → 备用域；引用最多 3 层、父帖最多 6 层；回复帖会补齐被回复的父帖内容。
 - 翻译与 Provider 回退：Provider 存储启用时按分组/Provider 顺序执行回退链，带失败冷却（默认 60s，429 按 Retry-After 30–300s）、超时/重试与 errorClass 分类；Provider 配置 revision 变更会清空旧翻译/Full 与文章翻译缓存，取消旧翻译/Full flight，旧文章翻译结果按 revision 丢弃且不写缓存，旧版本结果不串新版本；未启用 Provider 存储时保留 `TRANSLATE_*` 单 Provider 兼容路径。
+- Inline 文本翻译：`@bot fy <待翻译文本>` 立即返回占位候选，选中后走独立 `fyTranslate` 队列异步翻译为简体中文；结果译文可见、原文折叠在「点击查看原文」，原文=译文只显示一份，不带导出卡、`via` 或成功 `#trace`；按 Telegram 用户限流（`TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN`，默认 6/分钟），失败固定提示并保留可诊断 `#trace`，不泄露原文/Provider key。
 - 导出卡：1080px 宽、动态高度（≤6000px）；PingFang Medium/Semibold 双字重 + 多语言兜底链（韩/阿/泰/天城/卡纳达/emoji，阿拉伯文按 RTL 重排）；原文与译文（带“翻译”标签和分隔线）；X 原始矢量图标，尾注 K/M/B 英文单位并与时间戳底部对齐；UTC+8 时间；所有头像共用一条垂直中轴（x=100），父帖头像 72px、主帖头像与二维码同为 128px 方框且下缘对齐，连线因此永远是竖线；透明反色二维码；引用/父帖的用户名与正文统一对齐到主帖用户名列（x=184），主帖正文保持 x=36。无父帖、无引用的普通图片帖（媒体总数 ≤3 且无附加块），导出时按原顺序等比横排原图，图片间无填充、不裁切。独立帖媒体总数超过 3（照片/视频/GIF 任意混合，有无正文或附加块均同）时，卡片不画任何媒体，只按类型提示省略并引导查看折叠回复/原帖。
 - 浏览器导出：手动导出 1620px PNG 或 JPEG，沿用同一横排规则。网页的图片/视频/GIF 列表默认完整展示，不按导出卡的 3 张/折叠规则截断；解析完成后直接显示与导出卡同款的深底浅色二维码，PC 为双栏常驻侧栏、手机为单栏前置二维码与底部固定操作栏；原图查看器、视频播放、复制链接、导出预览与缓存保持可用。旧 Node 参考实现 `lib/twitter.js` 的本地预览仍有 4 张媒体上限，生产 Go 无此限制。网页预览可经 `POST /api/card/:id` 缓存（进程内存）；`?cover=1` 返回顶部预览图（最大高度 566px）。
 - Telegram：解析过渡消息显示进度条，完成后更新为最终 Rich Message；过渡和结果的 `via` 链接与日志编号都使用相同的灰色小字 footer。选中 inline 候选后自动解析，临时「查看原帖」按钮由首次内容编辑携带的空 `reply_markup` 一并清除（不单独发清键盘请求）。快速解析直接更新为结果，较慢的解析才继续更新进度条。相邻照片按原顺序放进同一个相册，受整条消息最多 50 个媒体的总预算限制。折叠正文按“最深引用 → 外层引用 → 主帖”排列，引用按层级显示 `⤷` 箭头，链接后的评价直接以引用块跟在折叠正文之后。
@@ -85,11 +86,10 @@ node scripts/deploy.mjs --replace
 - Go 部署的 `build` 是打包内容（`go/`、`public/`、字体等）的稳定 sha256 前 12 位（`go-...`），可用 `BUILD_ID` 覆盖。
 - 部署后校验 `/api/version` 的 `build`；`fixx.cc.cd` 的 TLS 证书仍需单独恢复。
 
-## 下一版设计（#43–#48，未实现）
+## 下一版设计（#45–#48，未实现）
 
 以下为已定稿、待实现的设计文档；当前线上行为不变，详细契约/验收/依赖见各文档：
 
-- [#44 Inline `fy` 文本翻译](docs/design/telegram-inline-fy.md)：`@bot fy <text>` 固定译成中文，译文可见 + 原文折叠，不带导出卡。
 - [#45 回复 @BOT 触发 X 解析](docs/design/telegram-reply-trigger.md)：仅检测被回复消息中恰好一个受支持 X 链接并复用解析+翻译；其他内容统一固定错误且不做处理。
 - [#46 Provider 模型拉取 API](docs/design/provider-model-list.md) 与 [#47 Admin UI](docs/design/ui-read-frog-alignment.md)：`POST /admin/api/providers/{id}/models` 服务端代理、模型列表搜索选择，Admin 参考 Read Frog 暗色语义 token/UX（clean-room，GPL-3.0 不复制资产）。
 - [#48 公网解析页 Read Frog 风格暗色 UI](docs/design/ui-read-frog-alignment.md)：保留 XPost 蓝与现有功能/布局，only-dark；web-review E2E 迁移或并跑 Go-backed `xpostd`。

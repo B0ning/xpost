@@ -1,0 +1,843 @@
+package telegram
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"xpost/internal/logging"
+	"xpost/internal/service"
+	"xpost/internal/trace"
+	"xpost/internal/translate"
+)
+
+type textTranslateProvider struct {
+	calls   atomic.Int64
+	mu      sync.Mutex
+	sources []string
+
+	reply func(source string) (int, string)
+	delay func(context.Context)
+}
+
+func newTextTranslateProvider(t *testing.T, timeout time.Duration) (*translate.Translator, *textTranslateProvider) {
+	t.Helper()
+	provider := &textTranslateProvider{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		provider.calls.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		var payload struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(raw, &payload)
+		source := ""
+		for _, message := range payload.Messages {
+			if message.Role == "user" {
+				source = message.Content
+			}
+		}
+		if strings.HasPrefix(source, "把下面这段内容翻译成中文") {
+			if index := strings.Index(source, "\n\n"); index >= 0 {
+				source = source[index+2:]
+			}
+		}
+		provider.mu.Lock()
+		provider.sources = append(provider.sources, source)
+		reply := provider.reply
+		delay := provider.delay
+		provider.mu.Unlock()
+		if delay != nil {
+			delay(r.Context())
+		}
+		if reply == nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		status, output := reply(source)
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			return
+		}
+		w.Header().Set("content-type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": output}}},
+		})
+	}))
+	t.Cleanup(server.Close)
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	translator := translate.New(translate.Config{
+		Base: server.URL + "/v1", Key: "test-provider-secret", Model: "test-model",
+		Timeout: timeout, Client: server.Client(),
+	})
+	return translator, provider
+}
+
+func (p *textTranslateProvider) sourceSnapshot() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.sources...)
+}
+
+func newFYHandlerWithClient(t *testing.T, translator *translate.Translator, perMin int, client *http.Client) *Handler {
+	t.Helper()
+	svc := service.New(service.Config{Translator: translator})
+	return New(Config{
+		Token: "fy-test-token", APIBase: "https://telegram.test", PublicBase: "https://xpost.test",
+		Client: client, Traces: trace.NewStore(200, 20), TextTranslatePerMin: perMin,
+	}, svc)
+}
+
+func newFYHandler(t *testing.T, translator *translate.Translator, perMin int) (*Handler, *telegramFake) {
+	t.Helper()
+	fake := &telegramFake{}
+	server := httptest.NewServer(http.HandlerFunc(fake.handler))
+	t.Cleanup(server.Close)
+	svc := service.New(service.Config{Translator: translator})
+	return New(Config{
+		Token: "fy-test-token", APIBase: server.URL, PublicBase: "https://xpost.test",
+		Client: server.Client(), Traces: trace.NewStore(200, 20),
+		TextTranslatePerMin: perMin,
+	}, svc), fake
+}
+
+func inlineFY(t *testing.T, handler *Handler, fake *telegramFake, query, user string) map[string]any {
+	t.Helper()
+	inline := map[string]any{"id": "q-" + textTranslateHash(query)[:8], "query": query}
+	if user != "" {
+		inline["from"] = map[string]any{"id": user}
+	}
+	before := len(fake.find("answerInlineQuery"))
+	if err := handler.Handle(context.Background(), map[string]any{"inline_query": inline}); err != nil {
+		t.Fatal(err)
+	}
+	answers := fake.find("answerInlineQuery")
+	if len(answers) != before+1 {
+		t.Fatalf("answerInlineQuery calls = %d, want %d", len(answers), before+1)
+	}
+	payload := answers[len(answers)-1].payload
+	results, _ := payload["results"].([]any)
+	if len(results) == 0 {
+		return nil
+	}
+	return objectOf(results[0])
+}
+
+func chooseFYCandidate(handler *Handler, candidate map[string]any, query, user, inlineMessageID string) error {
+	chosen := map[string]any{
+		"result_id": candidate["id"], "inline_message_id": inlineMessageID, "query": query,
+	}
+	if user != "" {
+		chosen["from"] = map[string]any{"id": user}
+	}
+	return handler.Handle(context.Background(), map[string]any{"chosen_inline_result": chosen})
+}
+
+func TestParseTextTranslateQuery(t *testing.T) {
+	for _, tc := range []struct {
+		raw    string
+		source string
+		want   bool
+	}{
+		{"fy hello world", "hello world", true},
+		{"FY Hello", "Hello", true},
+		{"fy\nline1\nline2", "line1\nline2", true},
+		{"fy  a   b  ", "a   b", true},
+		{"fy", "", true},
+		{"fy   ", "", true},
+		{"fy\ttext", "text", true},
+		{"fy -f 123456", "-f 123456", true},
+		{"fy https://x.com/alice/status/123", "https://x.com/alice/status/123", true},
+		{"fyodor", "", false},
+		{"fylight", "", false},
+		{"hello fy world", "", false},
+		{"", "", false},
+	} {
+		source, ok := parseTextTranslateQuery(tc.raw)
+		if ok != tc.want || source != tc.source {
+			t.Fatalf("parseTextTranslateQuery(%q) = (%q, %v), want (%q, %v)", tc.raw, source, ok, tc.source, tc.want)
+		}
+	}
+}
+
+func TestTextTranslateInlinePlaceholderAndSyntax(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(string) (int, string) { return http.StatusOK, "你好，世界" }
+	handler, fake := newFYHandler(t, translator, 6)
+
+	candidate := inlineFY(t, handler, fake, "fy Hello world", "42")
+	if candidate == nil {
+		t.Fatal("fy inline returned no candidate")
+	}
+	if provider.calls.Load() != 0 {
+		t.Fatalf("inline_answer called provider %d times, want 0", provider.calls.Load())
+	}
+	payload := fake.last("answerInlineQuery")
+	if text(payload["cache_time"]) != "0" || payload["is_personal"] != true {
+		t.Fatalf("inline answer flags = %#v", payload)
+	}
+	if id, _ := candidate["id"].(string); !strings.HasPrefix(id, "xpost-t") {
+		t.Fatalf("fy result id = %q, want xpost-t prefix", id)
+	}
+	if candidate["title"] != "翻译为中文" || candidate["description"] != "发送后自动翻译为中文" {
+		t.Fatalf("fy result copy = %#v", candidate)
+	}
+	if _, ok := candidate["thumbnail_url"]; ok {
+		t.Fatalf("fy candidate must not prewarm or carry a card: %#v", candidate)
+	}
+	content := objectOf(candidate["input_message_content"])
+	placeholder := text(objectOf(content["rich_message"])["html"])
+	if !strings.Contains(placeholder, "] 12%</p>") || strings.Contains(placeholder, "Hello world") ||
+		strings.Contains(placeholder, "/api/card") || strings.Contains(placeholder, "via:") {
+		t.Fatalf("invalid fy placeholder: %q", placeholder)
+	}
+	rows := objectOf(candidate["reply_markup"])["inline_keyboard"].([]any)
+	button := objectOf(rows[0].([]any)[0])
+	if button["callback_data"] != "fy:noop" {
+		t.Fatalf("fy placeholder keyboard = %#v", button)
+	}
+
+	// Empty directives are static usage hints, never translation tasks.
+	for _, query := range []string{"fy", "fy   "} {
+		hint := inlineFY(t, handler, fake, query, "42")
+		if hint == nil {
+			t.Fatalf("%q returned no usage hint", query)
+		}
+		textBody := text(objectOf(hint["input_message_content"])["message_text"])
+		if !strings.Contains(textBody, "用法：@bot fy 待翻译文本") {
+			t.Fatalf("%q hint = %#v", query, hint)
+		}
+		if _, keyboard := hint["reply_markup"]; keyboard {
+			t.Fatalf("%q hint must not carry a keyboard: %#v", query, hint)
+		}
+	}
+
+	// Non-boundary words stay ordinary invalid inline queries.
+	for _, query := range []string{"fyodor", "fylight"} {
+		before := len(fake.find("answerInlineQuery"))
+		inline := map[string]any{"id": "q-" + query, "query": query}
+		if err := handler.Handle(context.Background(), map[string]any{"inline_query": inline}); err != nil {
+			t.Fatal(err)
+		}
+		payload := fake.last("answerInlineQuery")
+		if len(fake.find("answerInlineQuery")) != before+1 {
+			t.Fatalf("%q did not answer", query)
+		}
+		results, _ := payload["results"].([]any)
+		if len(results) != 0 {
+			t.Fatalf("%q results = %#v, want empty", query, results)
+		}
+	}
+	if provider.calls.Load() != 0 {
+		t.Fatalf("static inline paths called provider %d times", provider.calls.Load())
+	}
+}
+
+func TestTextTranslateInlineLengthBoundaries(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(string) (int, string) { return http.StatusOK, "你好" }
+	handler, fake := newFYHandler(t, translator, 6)
+
+	queryOfLen := func(length int) string {
+		prefix := "fy "
+		return prefix + strings.Repeat("a", length-len(prefix))
+	}
+	at255 := inlineFY(t, handler, fake, queryOfLen(255), "42")
+	if at255 == nil || strings.Contains(text(objectOf(at255["input_message_content"])["message_text"]), "256") {
+		t.Fatalf("255-char query should still be a candidate: %#v", at255)
+	}
+	for _, length := range []int{256, 257} {
+		hint := inlineFY(t, handler, fake, queryOfLen(length), "42")
+		if hint == nil {
+			t.Fatalf("%d-char query returned no hint", length)
+		}
+		body := text(objectOf(hint["input_message_content"])["message_text"])
+		if !strings.Contains(body, "文本超过 Telegram inline 256 字符上限，请缩短后重试。") {
+			t.Fatalf("%d-char hint = %#v", length, hint)
+		}
+		if _, keyboard := hint["reply_markup"]; keyboard {
+			t.Fatalf("%d-char hint must not carry a keyboard: %#v", length, hint)
+		}
+	}
+	if provider.calls.Load() != 0 {
+		t.Fatalf("length-hint paths called provider %d times", provider.calls.Load())
+	}
+}
+
+func TestTextTranslateExplicitFyWinsOverFlagsAndLinks(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(source string) (int, string) {
+		switch source {
+		case "-f 123456":
+			return http.StatusOK, "参数文本"
+		case "https://x.com/alice/status/123456":
+			return http.StatusOK, "链接文本"
+		default:
+			return http.StatusOK, "译文内容"
+		}
+	}
+	handler, fake := newFYHandler(t, translator, 20)
+
+	for index, query := range []string{"fy -f 123456", "fy https://x.com/alice/status/123456"} {
+		candidate := inlineFY(t, handler, fake, query, "42")
+		if candidate == nil {
+			t.Fatalf("%q returned no candidate", query)
+		}
+		if _, ok := candidate["thumbnail_url"]; ok {
+			t.Fatalf("%q was treated as an X card result: %#v", query, candidate)
+		}
+		placeholder := text(objectOf(objectOf(candidate["input_message_content"])["rich_message"])["html"])
+		if placeholder == "" {
+			t.Fatalf("%q placeholder missing", query)
+		}
+		if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-priority-"+string(rune('a'+index))); err != nil {
+			t.Fatalf("%q chosen: %v", query, err)
+		}
+	}
+	sources := provider.sourceSnapshot()
+	if len(sources) != 2 || sources[0] != "-f 123456" || sources[1] != "https://x.com/alice/status/123456" {
+		t.Fatalf("provider sources = %#v", sources)
+	}
+	for _, call := range fake.find("editMessageText") {
+		if strings.Contains(text(objectOf(call.payload["rich_message"])["html"]), "/api/card") {
+			t.Fatalf("fy edit invoked the export card: %#v", call.payload)
+		}
+	}
+}
+
+func TestTextTranslatePreservesInternalWhitespace(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(string) (int, string) { return http.StatusOK, "译文内容" }
+	handler, fake := newFYHandler(t, translator, 20)
+	queries := []string{"fy  a   b  ", "fy\nline1\nline2"}
+	for index, query := range queries {
+		candidate := inlineFY(t, handler, fake, query, "42")
+		if candidate == nil {
+			t.Fatalf("%q returned no candidate", query)
+		}
+		if err := chooseFYCandidate(handler, candidate, query, "42", "im-space-"+string(rune('a'+index))); err != nil {
+			t.Fatalf("%q chosen: %v", query, err)
+		}
+	}
+	sources := provider.sourceSnapshot()
+	if len(sources) != 2 || sources[0] != "a   b" || sources[1] != "line1\nline2" {
+		t.Fatalf("provider sources = %#v", sources)
+	}
+	edits := fake.find("editMessageText")
+	last := richHTML(edits[len(edits)-1].payload)
+	if !strings.Contains(last, "<p>line1</p><p>line2</p>") {
+		t.Fatalf("newlines were not preserved in the folded source: %q", last)
+	}
+}
+
+func TestTextTranslateChosenRichOutputAndDedup(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(string) (int, string) { return http.StatusOK, "你好，世界" }
+	handler, fake := newFYHandler(t, translator, 20)
+	const query = "fy Hello world"
+
+	candidate := inlineFY(t, handler, fake, query, "42")
+	if candidate == nil {
+		t.Fatal("missing candidate")
+	}
+	if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-rich"); err != nil {
+		t.Fatal(err)
+	}
+	if provider.calls.Load() != 1 {
+		t.Fatalf("provider calls = %d, want 1", provider.calls.Load())
+	}
+	if calls := fake.find("editMessageReplyMarkup"); len(calls) != 0 {
+		t.Fatalf("fy sent separate keyboard edits: %#v", calls)
+	}
+	edits := fake.find("editMessageText")
+	if len(edits) != 1 {
+		t.Fatalf("editMessageText calls = %d, want 1", len(edits))
+	}
+	final := edits[0].payload
+	if final["inline_message_id"] != "im-fy-rich" || payloadIsProgress(final) {
+		t.Fatalf("final payload = %#v", final)
+	}
+	assertEmptyKeyboard(t, final)
+	html := richHTML(final)
+	translatedAt := strings.Index(html, "<p>你好，世界</p>")
+	foldAt := strings.Index(html, `<details><summary>点击查看原文</summary>`)
+	sourceAt := strings.Index(html, "<p>Hello world</p>")
+	if translatedAt < 0 || foldAt < translatedAt || sourceAt < foldAt ||
+		!strings.HasSuffix(html, "</details>") {
+		t.Fatalf("fy rich structure = %q", html)
+	}
+	for _, forbidden := range []string{"via:", "#", "/api/card", "<img"} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("successful fy rich output contains %q: %q", forbidden, html)
+		}
+	}
+
+	// Replayed chosen updates must not call the Provider or edit twice.
+	if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-rich"); err != nil {
+		t.Fatal(err)
+	}
+	if provider.calls.Load() != 1 || len(fake.find("editMessageText")) != 1 {
+		t.Fatalf("duplicate chosen retranslated or re-edited: provider=%d edits=%d",
+			provider.calls.Load(), len(fake.find("editMessageText")))
+	}
+}
+
+func TestTextTranslateChosenIdenticalSourceAndTranslationShowsOnce(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(source string) (int, string) { return http.StatusOK, source }
+	handler, fake := newFYHandler(t, translator, 20)
+	const query = "fy 你好"
+
+	candidate := inlineFY(t, handler, fake, query, "42")
+	if candidate == nil {
+		t.Fatal("missing candidate")
+	}
+	if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-same"); err != nil {
+		t.Fatal(err)
+	}
+	edits := fake.find("editMessageText")
+	if len(edits) == 0 {
+		t.Fatal("no final edit")
+	}
+	html := richHTML(edits[len(edits)-1].payload)
+	if strings.Count(html, "你好") != 1 || strings.Contains(html, "<details") || strings.Contains(html, "点击查看原文") {
+		t.Fatalf("identical source/translation must render once: %q", html)
+	}
+}
+
+func TestTextTranslateChosenIntegrityValidation(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(string) (int, string) { return http.StatusOK, "你好" }
+	handler, fake := newFYHandler(t, translator, 20)
+
+	candidate := inlineFY(t, handler, fake, "fy Hello world", "42")
+	if candidate == nil {
+		t.Fatal("missing candidate")
+	}
+	editsBefore := len(fake.find("editMessageText"))
+	// Same result id, altered source: hash mismatch.
+	if err := chooseFYCandidate(handler, candidate, "fy Goodbye world", "42", "im-fy-tamper"); err != nil {
+		t.Fatal(err)
+	}
+	// Malformed hash and over-cap chosen query are ignored as well.
+	tampered := map[string]any{"id": strings.TrimSuffix(text(candidate["id"]), textTranslateHash("Hello world")) + "00000000"}
+	if err := chooseFYCandidate(handler, tampered, "fy Hello world", "42", "im-fy-hash"); err != nil {
+		t.Fatal(err)
+	}
+	overCap := strings.Repeat("x", maxInlineQuery)
+	if err := chooseFYCandidate(handler, candidate, "fy "+overCap, "42", "im-fy-over"); err != nil {
+		t.Fatal(err)
+	}
+	if provider.calls.Load() != 0 || len(fake.find("editMessageText")) != editsBefore {
+		t.Fatalf("invalid chosen reached provider/telegram: provider=%d edits=%d",
+			provider.calls.Load(), len(fake.find("editMessageText"))-editsBefore)
+	}
+}
+
+func TestTextTranslateChosenRichRejectedFallsBackPlain(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(string) (int, string) { return http.StatusOK, "你好，世界" }
+	handler, fake := newFYHandler(t, translator, 20)
+	fake.reject = func(method string, payload map[string]any) bool {
+		return method == "editMessageText" && richHTML(payload) != ""
+	}
+	const query = "fy Hello world"
+	candidate := inlineFY(t, handler, fake, query, "42")
+	if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-plain"); err != nil {
+		t.Fatal(err)
+	}
+	edits := fake.find("editMessageText")
+	if len(edits) < 2 {
+		t.Fatalf("want rich attempt then plain fallback, got %d edits", len(edits))
+	}
+	last := edits[len(edits)-1].payload
+	if richHTML(last) != "" {
+		t.Fatalf("fallback is still rich: %#v", last)
+	}
+	plain, _ := last["text"].(string)
+	if !strings.Contains(plain, "你好，世界") || !strings.Contains(plain, "原文：") || !strings.Contains(plain, "Hello world") {
+		t.Fatalf("plain fallback = %q", plain)
+	}
+	if strings.Contains(plain, "#") || strings.Contains(plain, "via:") {
+		t.Fatalf("plain fallback leaked footer: %q", plain)
+	}
+	assertEmptyKeyboard(t, last)
+}
+
+func TestTextTranslateChosenFailureIsFixedAndPrivate(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(string) (int, string) { return http.StatusInternalServerError, "" }
+	handler, fake := newFYHandler(t, translator, 20)
+	const query = "fy PRIVATE-SOURCE-TEXT"
+	candidate := inlineFY(t, handler, fake, query, "42")
+	if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-fail"); err != nil {
+		t.Fatal(err)
+	}
+	if provider.calls.Load() != 1 {
+		t.Fatalf("provider calls = %d, want 1", provider.calls.Load())
+	}
+	edits := fake.find("editMessageText")
+	if len(edits) == 0 {
+		t.Fatal("failure produced no edit")
+	}
+	final := edits[len(edits)-1].payload
+	if payloadIsProgress(final) {
+		t.Fatalf("failure left progress placeholder: %#v", final)
+	}
+	assertEmptyKeyboard(t, final)
+	html := richHTML(final)
+	if !strings.Contains(html, "翻译失败，请稍后重试。") || !traceIDPattern.MatchString(html) {
+		t.Fatalf("failure message = %q", html)
+	}
+	if strings.Contains(html, "PRIVATE-SOURCE-TEXT") || strings.Contains(html, "via:") {
+		t.Fatalf("failure leaked source/link: %q", html)
+	}
+	raw, _ := json.Marshal(final)
+	for _, secret := range []string{"PRIVATE-SOURCE-TEXT", "test-provider-secret", strings.TrimRight(handler.cfg.APIBase, "/")} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("failure payload leaked %q: %s", secret, raw)
+		}
+	}
+	match := traceIDPattern.FindString(html)
+	if match == "" {
+		t.Fatal("failure missing trace id")
+	}
+	events, ok := handler.cfg.Traces.Snapshot(strings.TrimPrefix(match, "#"))
+	if !ok {
+		t.Fatalf("failure trace %q is not live", match)
+	}
+	encoded, _ := json.Marshal(events)
+	if strings.Contains(string(encoded), "PRIVATE-SOURCE-TEXT") || strings.Contains(string(encoded), "test-provider-secret") {
+		t.Fatalf("trace leaked private content: %s", encoded)
+	}
+}
+
+func TestTextTranslateChosenFailurePlainFallback(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(string) (int, string) { return http.StatusInternalServerError, "" }
+	handler, fake := newFYHandler(t, translator, 20)
+	fake.reject = func(method string, payload map[string]any) bool {
+		return method == "editMessageText" && richHTML(payload) != ""
+	}
+	const query = "fy Private source"
+	candidate := inlineFY(t, handler, fake, query, "42")
+	if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-fail-plain"); err != nil {
+		t.Fatal(err)
+	}
+	last := fake.last("editMessageText")
+	plain, _ := last["text"].(string)
+	if richHTML(last) != "" || !strings.Contains(plain, "翻译失败，请稍后重试。") || !traceIDPattern.MatchString(plain) {
+		t.Fatalf("plain failure = %#v", last)
+	}
+	if strings.Contains(plain, "Private source") {
+		t.Fatalf("plain failure leaked source: %q", plain)
+	}
+	assertEmptyKeyboard(t, last)
+}
+
+func TestTextTranslateFinalEditRetriesTelegramRateLimit(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(string) (int, string) { return http.StatusOK, "你好，世界" }
+	rt := &roundTripFake{}
+	var richEdits atomic.Int64
+	rt.handle = func(req *http.Request, method string, payload map[string]any) (*http.Response, error) {
+		if method == "editMessageText" && richHTML(payload) != "" && richEdits.Add(1) == 1 {
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"content-type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 0"}`)),
+				Request:    req,
+			}, nil
+		}
+		return nil, nil
+	}
+	handler := newFYHandlerWithClient(t, translator, 20, &http.Client{Transport: rt})
+	const query = "fy Hello world"
+	if err := handler.Handle(context.Background(), map[string]any{"inline_query": map[string]any{
+		"id": "q-rate", "query": query, "from": map[string]any{"id": "42"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	results, _ := rt.last("answerInlineQuery")["results"].([]any)
+	candidate := objectOf(results[0])
+	if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-429"); err != nil {
+		t.Fatal(err)
+	}
+	if richEdits.Load() != 2 {
+		t.Fatalf("rich edit attempts = %d, want 2 (429 then retry)", richEdits.Load())
+	}
+	if provider.calls.Load() != 1 {
+		t.Fatalf("Telegram 429 caused Provider retry: calls=%d", provider.calls.Load())
+	}
+	final := rt.last("editMessageText")
+	if html := richHTML(final); !strings.Contains(html, "你好，世界") || payloadIsProgress(final) {
+		t.Fatalf("final after 429 retry = %q", html)
+	}
+	assertEmptyKeyboard(t, final)
+}
+
+func TestTextTranslateFinalNotModifiedIsSuccess(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(string) (int, string) { return http.StatusOK, "你好，世界" }
+	rt := &roundTripFake{}
+	var richEdits atomic.Int64
+	rt.handle = func(req *http.Request, method string, payload map[string]any) (*http.Response, error) {
+		if method == "editMessageText" && richHTML(payload) != "" {
+			richEdits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"content-type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}`)),
+				Request:    req,
+			}, nil
+		}
+		return nil, nil
+	}
+	handler := newFYHandlerWithClient(t, translator, 20, &http.Client{Transport: rt})
+	const query = "fy Hello world"
+	if err := handler.Handle(context.Background(), map[string]any{"inline_query": map[string]any{
+		"id": "q-same", "query": query, "from": map[string]any{"id": "42"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	results, _ := rt.last("answerInlineQuery")["results"].([]any)
+	candidate := objectOf(results[0])
+	if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-same-edit"); err != nil {
+		t.Fatal(err)
+	}
+	if richEdits.Load() != 1 {
+		t.Fatalf("not-modified success triggered extra edits: %d", richEdits.Load())
+	}
+	calls := rt.find("editMessageText")
+	if len(calls) != 1 || strings.Contains(richHTML(calls[0].payload), "翻译失败") {
+		t.Fatalf("not-modified was treated as failure: %#v", calls)
+	}
+}
+
+func TestTextTranslateProgressEditUsesProgressTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		providerTransport := &roundTripFake{handle: func(req *http.Request, _ string, _ map[string]any) (*http.Response, error) {
+			time.Sleep(progressInterval + time.Second)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"content-type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"你好，世界"}}]}`)),
+				Request:    req,
+			}, nil
+		}}
+		translator := translate.New(translate.Config{
+			Base: "https://provider.test/v1", Key: "test-key", Model: "test-model",
+			Timeout: 30 * time.Second, Client: &http.Client{Transport: providerTransport},
+		})
+		telegramTransport := &roundTripFake{}
+		progressErr := make(chan error, 1)
+		telegramTransport.handle = func(req *http.Request, method string, payload map[string]any) (*http.Response, error) {
+			if method == "editMessageText" && payloadIsProgress(payload) {
+				<-req.Context().Done()
+				err := req.Context().Err()
+				progressErr <- err
+				return nil, err
+			}
+			return nil, nil
+		}
+		handler := newFYHandlerWithClient(t, translator, 20, &http.Client{Transport: telegramTransport})
+		const query = "fy Hello world"
+		if err := handler.Handle(context.Background(), map[string]any{"inline_query": map[string]any{
+			"id": "q-progress-timeout", "query": query, "from": map[string]any{"id": "42"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		results, _ := telegramTransport.last("answerInlineQuery")["results"].([]any)
+		candidate := objectOf(results[0])
+		if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-progress-timeout"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-progressErr:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("progress edit context error = %v, want deadline exceeded", err)
+			}
+		default:
+			t.Fatal("chosen translation never issued a progress edit")
+		}
+		final := telegramTransport.last("editMessageText")
+		if html := richHTML(final); !strings.Contains(html, "你好，世界") || payloadIsProgress(final) {
+			t.Fatalf("final edit after bounded progress = %q", html)
+		}
+		assertEmptyKeyboard(t, final)
+	})
+}
+
+func TestTextTranslateChosenTimeoutShowsFailure(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 30*time.Millisecond)
+	provider.delay = func(ctx context.Context) {
+		<-ctx.Done()
+	}
+	handler, fake := newFYHandler(t, translator, 20)
+	const query = "fy timeout source"
+	candidate := inlineFY(t, handler, fake, query, "42")
+	if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-timeout"); err != nil {
+		t.Fatal(err)
+	}
+	final := fake.last("editMessageText")
+	if final == nil || payloadIsProgress(final) {
+		t.Fatalf("timeout left placeholder: %#v", final)
+	}
+	html := richHTML(final)
+	if !strings.Contains(html, "翻译失败，请稍后重试。") || !traceIDPattern.MatchString(html) {
+		t.Fatalf("timeout failure = %q", html)
+	}
+	assertEmptyKeyboard(t, final)
+}
+
+func TestTextTranslatePerUserRateLimit(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(source string) (int, string) {
+		switch source {
+		case "one":
+			return http.StatusOK, "译文一"
+		case "two":
+			return http.StatusOK, "译文二"
+		case "three":
+			return http.StatusOK, "译文三"
+		case "four":
+			return http.StatusOK, "译文四"
+		default:
+			return http.StatusOK, "译文五"
+		}
+	}
+	handler, fake := newFYHandler(t, translator, 2)
+	now := time.Unix(1000, 0)
+	handler.fyLimiter.now = func() time.Time { return now }
+
+	queries := []string{"fy one", "fy two", "fy three"}
+	candidates := make([]map[string]any, len(queries))
+	for i, query := range queries {
+		candidates[i] = inlineFY(t, handler, fake, query, "user-1")
+		if candidates[i] == nil {
+			t.Fatalf("%q returned no candidate before limit", query)
+		}
+	}
+	for i := range 2 {
+		if err := chooseFYCandidate(handler, candidates[i], queries[i], "user-1", "im-limit-"+string(rune('a'+i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if provider.calls.Load() != 2 {
+		t.Fatalf("provider calls after two choices = %d, want 2", provider.calls.Load())
+	}
+	// Third chosen candidate exceeds the shared bucket: no Provider call.
+	if err := chooseFYCandidate(handler, candidates[2], queries[2], "user-1", "im-limit-c"); err != nil {
+		t.Fatal(err)
+	}
+	if provider.calls.Load() != 2 {
+		t.Fatalf("rate-limited chosen called provider: %d", provider.calls.Load())
+	}
+	last := fake.last("editMessageText")
+	if html := richHTML(last); !strings.Contains(html, "翻译请求过于频繁，请稍后再试。") || !traceIDPattern.MatchString(html) {
+		t.Fatalf("rate-limited chosen error = %q", html)
+	}
+	assertEmptyKeyboard(t, last)
+	// The inline preview now sees the exhausted bucket and returns a static hint.
+	beforeAnswers := len(fake.find("answerInlineQuery"))
+	hint := inlineFY(t, handler, fake, "fy next", "user-1")
+	if hint == nil || len(fake.find("answerInlineQuery")) != beforeAnswers+1 {
+		t.Fatal("rate-limited inline did not produce a hint")
+	}
+	if body := text(objectOf(hint["input_message_content"])["message_text"]); !strings.Contains(body, "翻译请求过于频繁") {
+		t.Fatalf("inline rate hint = %#v", hint)
+	}
+	if _, keyboard := hint["reply_markup"]; keyboard {
+		t.Fatalf("rate-limit hint must not carry a keyboard: %#v", hint)
+	}
+	// A different user has an independent bucket.
+	other := inlineFY(t, handler, fake, "fy four", "user-2")
+	if other == nil {
+		t.Fatal("second user was limited by the first user's bucket")
+	}
+	if err := chooseFYCandidate(handler, other, "fy four", "user-2", "im-limit-other"); err != nil {
+		t.Fatal(err)
+	}
+	if provider.calls.Load() != 3 {
+		t.Fatalf("second user provider calls = %d, want 3", provider.calls.Load())
+	}
+	// After one minute the first user's bucket recovers.
+	now = now.Add(time.Minute + time.Second)
+	recovered := inlineFY(t, handler, fake, "fy five", "user-1")
+	if recovered == nil {
+		t.Fatal("user bucket did not recover after window")
+	}
+	if body := text(objectOf(objectOf(recovered["input_message_content"])["rich_message"])["html"]); body == "" {
+		t.Fatalf("recovered candidate = %#v", recovered)
+	}
+	// A restarted handler starts with an empty limiter.
+	restarted, _ := newFYHandler(t, translator, 2)
+	if restarted.fyLimiter.Allowed("user-1") != true {
+		t.Fatal("fresh handler must start with an empty bucket")
+	}
+}
+
+func TestTextTranslateDefaultLimit(t *testing.T) {
+	translator, _ := newTextTranslateProvider(t, 0)
+	handler, _ := newFYHandler(t, translator, 0)
+	if handler.fyLimiter.limit != 6 {
+		t.Fatalf("default per-minute limit = %d, want 6", handler.fyLimiter.limit)
+	}
+}
+
+func TestTextTranslateCallbackNoopHasNoEffect(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(string) (int, string) { return http.StatusOK, "你好" }
+	handler, fake := newFYHandler(t, translator, 20)
+	if err := handler.Handle(context.Background(), map[string]any{
+		"callback_query": map[string]any{
+			"id": "cb-fy-noop", "data": "fy:noop", "inline_message_id": "im-fy-noop",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if fake.last("answerCallbackQuery") == nil {
+		t.Fatal("noop callback was not acknowledged")
+	}
+	if len(fake.find("editMessageText")) != 0 || len(fake.find("editMessageReplyMarkup")) != 0 || provider.calls.Load() != 0 {
+		t.Fatal("noop callback had unintended side effects")
+	}
+}
+
+// Ensure logging stays silent about the user's source text and the translation.
+func TestTextTranslateLogsExcludeContent(t *testing.T) {
+	// The helper uses the shared logger; capture it for this test.
+	t.Setenv("LOG_LEVEL", "debug")
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(string) (int, string) { return http.StatusOK, "秘密译文内容" }
+	handler, fake := newFYHandler(t, translator, 20)
+	var logs bytes.Buffer
+	previous := logging.Default()
+	logging.SetDefault(logging.New(&logs))
+	t.Cleanup(func() { logging.SetDefault(previous) })
+	const query = "fy SECRET-SOURCE-TOKEN"
+	candidate := inlineFY(t, handler, fake, query, "42")
+	if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-log"); err != nil {
+		t.Fatal(err)
+	}
+	out := logs.String()
+	for _, forbidden := range []string{"SECRET-SOURCE-TOKEN", "秘密译文内容", "test-provider-secret"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("logs leaked %q:\n%s", forbidden, out)
+		}
+	}
+}

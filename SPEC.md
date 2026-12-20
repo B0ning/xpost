@@ -25,7 +25,7 @@
 - `go/internal/translate`：翻译客户端、Provider 分组回退链（冷却/重试/errorClass/revision 隔离）、ChainTest 临时引擎、缓存/单飞、校验重试与回显/非中文检测。
 - `go/internal/card`：Go Canvas 导出卡（`fogleman/gg`、`skip2/go-qrcode`、`golang.org/x/image`）。
 - `go/internal/rich`：Telegram Rich Message HTML、长文章 teaser、媒体/转义。
-- `go/internal/telegram`：inline/chosen/callback/私聊、进度条、交付降级链、评论与去重。
+- `go/internal/telegram`：inline/chosen/callback/私聊、inline `fy` 文本翻译、进度条、交付降级链、评论与去重。
 - `go/internal/textutil`、`internal/logging`、`internal/trace`、`internal/metrics`、`internal/model`：共用排版、结构化日志脱敏、追踪与 Prometheus 指标。
 - 根 `Dockerfile`：Go 多阶段构建 → distroless，复制 `public/` 与所需字体；`docker-compose.yml` 声明 `/data` 持久卷。
 - `public/`：浏览器解析页、样式、浏览器导出与二维码编码器；`public/admin/`：AI Provider 独立管理页（`providers.html/.css/.js`）。
@@ -37,7 +37,7 @@
 
 | 方法 | 路径 | 行为 |
 |---|---|---|
-| GET | `/api/health` | `ok,name,uptime,build,cardReady,ready,degraded,degradedReasons,deployLog,telegramWebhook,updateQueue,inlineQueue,chosenQueue` |
+| GET | `/api/health` | `ok,name,uptime,build,cardReady,ready,degraded,degradedReasons,deployLog,telegramWebhook,updateQueue,inlineQueue,chosenQueue,fyTranslateQueue` |
 | GET | `/metrics` | Prometheus 文本：队列/卡片/上游/翻译固定 label 指标 |
 | GET | `/api/version` | `ok,name,version,build,startedAt,runtime` |
 | GET | `/api/trace/{id}` | 8 位追踪码；内存 400 条 × 128 事件，公开响应清空私有 detail |
@@ -95,7 +95,8 @@ Tweet 数据要求：
 
 - `inline_query` 立即返回 12% 进度候选（24 字符进度条、5 种样式、灰色 footer + 追踪码），不等待上游解析；候选临时带「查看原帖」URL 按钮仅为获取 `inline_message_id`，选中后自动开始解析，无需点击按钮。
 - `chosen_inline_result` 进入独立队列（2 worker/32 队列），首次内容编辑携带空 `reply_markup` 一并清除临时按钮，不单独发送清键盘请求；慢解析更新进度，停止进度后才写最终 Rich Message；快速解析直接写结果。
-- `inline_query`/`callback_query` 走快速队列（4/64），`message` 等走普通队列（4/64），`chosen_inline_result` 走 2/32；队列满 503；单条 240s 截止并捕获 panic；同 `update_id` 与同用户消息去重。
+- `inline_query`/`callback_query` 走快速队列（4/64），`message` 等走普通队列（4/64），`chosen_inline_result` 走 2/32；显式 `fy` 的 `chosen_inline_result` 走独立 `fyTranslate` 队列（默认 2/32，环境变量可调），队列满 503；单条 240s 截止并捕获 panic；同 `update_id` 与同用户消息去重。
+- Inline 文本翻译：`@bot fy <待翻译文本>` 大小写不敏感，立即返回固定占位候选 + noop 键盘，不调用 Provider；chosen 后重新校验 query 边界/hash/长度，在 `fyTranslate` 队列异步调用现有 Translator；成功为译文可见 + `<details><summary>点击查看原文</summary>` 原文折叠（原文=译文只显示一份；无导出卡、无 via、成功无 #trace），Rich 被拒降级纯文本，失败/限流为固定错误 + `#trace` 且不泄露原文/key；按 Telegram 用户限流，默认 6 次/分钟（`TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN`）。
 - 直接私聊：`/start`、`/help` 返回说明；链接/纯 ID 先发 12% 占位再更新为 Rich Message；支持 `-f`、`-s`、`-t`/`-T` 等参数。
 - 长评论：inline 上限 256 字符（超出返回改用私聊回复提示）；私聊回复机器人富文本消息可附加最多 3000 字评论并删除用户回复。
 - 进度阶段约 12% → 35% → 68%，最终写入结果（不再补写 90%）；进度与结果 footer 样式一致。
@@ -106,7 +107,7 @@ Tweet 数据要求：
 - 视频使用 `/api/video?u=...` 代理 `<video>`；卡片使用 `<figure><img src="<public>/api/card/..."/></figure>`；富文本 >32KB 时按代码降级变体（去媒体/卡片、卡片兜底、纯文本/错误提示）逐级重试。
 - 长文章：短文章可组成正文；长文章折叠显示标题、via、按原始块顺序约 400 字 teaser 与完整 `x.com/i/article/...` 链接；不发布 Telegraph 页面。
 - 媒体降级：独立多图按规则保留折叠区原图/相册（受整条消息 50 媒体预算约束）；无法保留时使用 `?telegram=album&noFold=1` 提示查看原帖；优先保留折叠区照片再考虑卡片。
-- 所有消息 footer 含原帖 `via` 链接与 `#<8位追踪码>`，与日志 `trace_id`、`/api/trace/{id}` 对应。
+- 所有 X 解析消息 footer 含原帖 `via` 链接与 `#<8位追踪码>`，与日志 `trace_id`、`/api/trace/{id}` 对应；inline `fy` 成功消息无 via/#trace，失败消息仅保留可诊断 `#trace`。
 
 ### Webhook
 
@@ -115,7 +116,7 @@ Tweet 数据要求：
 
 ## 7. 可观测性与健康
 
-- `GET /api/health`：`ok` 始终 true；`ready=cardReady`；`degraded` 由 `card_not_ready`/`telegram_webhook_failed`/`telegram_webhook_error`/`deploy_log_failed` 决定；webhook `last_error_message` 缺失/空/`none`/`<nil>` 不算错误；暴露 webhook、deployLog、三队列深度。
+- `GET /api/health`：`ok` 始终 true；`ready=cardReady`；`degraded` 由 `card_not_ready`/`telegram_webhook_failed`/`telegram_webhook_error`/`deploy_log_failed` 决定；webhook `last_error_message` 缺失/空/`none`/`<nil>` 不算错误；暴露 webhook、deployLog 与四队列深度（含 `fyTranslateQueue`）。
 - `GET /metrics`：固定 label 指标，包含更新入队/丢弃/完成/失败、队列深度、卡片排队/等槽超时/活跃/完成/失败、`xpost_upstream_failures_total`、`xpost_translate_failures_total`。
 - 日志：slog JSON/text，`LOG_LEVEL`/`LOG_FORMAT`；带 trace_id；脱敏 Bot token、Bearer 凭据、API key 与管理员密码；访问日志不写 query，业务日志不写正文/链接。
 - Trace：上游请求/hedge/fallback/status/article、翻译、full/background-full、Telegram Bot 调用（`bot_start`/`bot_finish` + summary）均可在 `/api/trace/{id}` 查看。
@@ -144,11 +145,10 @@ Tweet 数据要求：
 - 不把旧 Node 的环境变量、磁盘卡片缓存或全局关闭限流等行为写回 Go 生产。
 - 翻译链始终以 Provider 快照隔离请求，禁止让旧 revision 缓存或挂起结果串到新配置；Provider 存储不可用/未注入 ChainTester 时按真实错误返回 503，不伪装为已执行。
 
-## 11. 下一版设计契约（#43–#48，未实现）
+## 11. 下一版设计契约（#45–#48，未实现）
 
-- 本版新增需求的设计/接口/验收以 `docs/design/` 四份文档为准：`telegram-inline-fy.md`（#44）、`telegram-reply-trigger.md`（#45）、`provider-model-list.md`（#46）、`ui-read-frog-alignment.md`（#47/#48）。设计未实现前，不把其中接口/行为描述为当前生产能力。
-- #44：`@bot fy <text>` 固定中文翻译，立即占位、chosen 后异步翻译；per-user 可配置限流；`queueFor` 的 chosen 分支先识别 `fy`（query/result_id 前缀）并直接投递独立 `fyTranslate` 队列（独立 workers/容量，满 503；不得先进入现有 `chosen` 2/32 或普通队列）；无导出卡，译文可见 + `<details><summary>点击查看原文</summary>` 原文折叠，原文=译文只显示一份；成功无 via/#trace，失败可带 #trace。
+- 未实现需求的设计/接口/验收以 `docs/design/` 三份文档为准：`telegram-reply-trigger.md`（#45）、`provider-model-list.md`（#46）、`ui-read-frog-alignment.md`（#47/#48）；#44 `telegram-inline-fy.md` 已实现。设计未实现前，不把其中接口/行为描述为当前生产能力。
 - #45：回复 @BOT 仅处理被回复消息中恰好一个受支持 X 链接并复用现有解析+翻译；群/超级群必须显式 @BOT，私聊可省略；回复触发/被回复目标不支持（含非 X/空/多链接/媒体/caption/相册/转发/频道/服务/机器人消息）时统一固定错误，非回复 service update 忽略；不做解析/下载/上游/翻译/缓存/业务 trace；不扩展 `channel_post`。
 - #46/#47：`POST /admin/api/providers/{id}/models` 只使用已保存 Provider 配置，服务端代理 `/models`，复用认证/CSRF/限流/超时/SSRF/错误分类/脱敏/1 MiB 上限，不落库/不改 revision；Admin UI 采用 idle/loading/error/empty/success 状态机，未保存改动提示先保存。
 - #48：Admin/公网 UI 仅 clean-room 参考 Read Frog commit `7951ef0`（GPL-3.0，不复制代码/CSS/图标/品牌资产）；保留 XPost 蓝，只引入暗色语义 token/层级/elevation/状态色；公网 only-dark，保留 QR/媒体/PC 手机布局/导出；web-review E2E 迁移或并跑 Go-backed `xpostd`。
-- 依赖与顺序：#43 设计文档为全部实现前置；#44/#45 同改 `telegram.go`，仅按同文件修改顺序合并；#46 → #47；#48 可与其余并行。验收/共享文件详见各设计文档与 `docs/testing.md`。
+- 依赖与顺序：#46 → #47；#48 可与其余并行。验收/共享文件详见各设计文档与 `docs/testing.md`。

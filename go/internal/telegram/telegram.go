@@ -83,6 +83,9 @@ type Config struct {
 	// final-send budget. Zero uses the production defaults.
 	SendAttemptTimeout time.Duration
 	FailureReserve     time.Duration
+	// TextTranslatePerMin bounds inline `fy` translations per Telegram user.
+	// Zero uses defaultTextTranslatePerMin.
+	TextTranslatePerMin int
 }
 
 type Handler struct {
@@ -109,6 +112,8 @@ type Handler struct {
 	traceBindings map[string]traceBinding
 	recoveryMu    sync.Mutex
 	recoveries    map[string]time.Time
+
+	fyLimiter *textTranslateLimiter
 }
 
 type traceBinding struct {
@@ -161,6 +166,7 @@ func New(cfg Config, svc *service.Service) *Handler {
 		deliveries:    map[string]deliveryRef{},
 		traceBindings: map[string]traceBinding{},
 		recoveries:    map[string]time.Time{},
+		fyLimiter:     newTextTranslateLimiter(cfg.TextTranslatePerMin),
 	}
 }
 
@@ -343,7 +349,11 @@ func logUpdateDetail(ctx context.Context, raw map[string]any) {
 // button remains a fallback, but is never required.
 func (h *Handler) handleInline(ctx context.Context, inline map[string]any) error {
 	queryID := text(inline["id"])
-	raw := strings.TrimSpace(text(inline["query"]))
+	rawQuery := text(inline["query"])
+	if source, fy := parseTextTranslateQuery(rawQuery); fy {
+		return h.answerTextTranslateInline(ctx, inline, queryID, rawQuery, source)
+	}
+	raw := strings.TrimSpace(rawQuery)
 	target, ok := parseInlineTarget(raw)
 	if queryID == "" || !ok {
 		return h.answerInline(ctx, queryID, []any{})
@@ -431,6 +441,7 @@ type inlineTarget struct {
 	id              string
 	comment         string
 	trace           string
+	textSource      string
 	noFather        bool
 	noSon           bool
 	translationOnly bool
@@ -711,6 +722,9 @@ func (h *Handler) handleChosen(ctx context.Context, chosen map[string]any) error
 	if inlineMessageID == "" {
 		trace.Log(ctx, "chosen", "ignored without inline message id")
 		return nil // Inline messages without a keyboard cannot be edited.
+	}
+	if IsTextTranslateChosen(chosen) {
+		return h.handleChosenTextTranslate(ctx, chosen, inlineMessageID)
 	}
 	target, ok := chosenTarget(chosen)
 	if !ok {
@@ -2031,6 +2045,12 @@ func chosenTarget(chosen map[string]any) (inlineTarget, bool) {
 	raw := strings.TrimSpace(text(chosen["query"]))
 	_, comment := splitQuery(raw)
 	resultID := strings.TrimSpace(text(chosen["result_id"]))
+	if strings.HasPrefix(resultID, "xpost-t") {
+		if target, ok := textTranslateTarget(chosen, resultID); ok {
+			return target, true
+		}
+		return inlineTarget{}, false
+	}
 	if match := statusResultPattern.FindStringSubmatch(resultID); match != nil {
 		flags := parseFlagSuffix(match[2])
 		return inlineTarget{kind: "status", id: match[1], comment: comment, trace: match[3],

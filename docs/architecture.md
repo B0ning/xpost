@@ -43,7 +43,7 @@ flowchart LR
 
 - **浏览器解析页**：`GET /:user/status/:id`、`/status/:id` 返回 `public/tweet.html` 壳；客户端先 `/api/tweet?quick=1` 再请求完整数据；后台也可能用同一条 trace 独立补全 Full（2 分钟预算）。导出卡由浏览器 Canvas 生成并通过 `POST /api/card/:id` 缓存到内存；也可直接请求 `/api/card/:id` 使用服务端兜底渲染。
 - **机器人 OG 预览**：机器人 UA 访问推文/文章页时最多等 8s 完整数据（失败回退 Base），把 OG/Twitter Card meta 注入页面壳；`og:image` 固定指向 `PUBLIC_ASSET_BASE/api/card/{id}`。完全无数据且非 404 时仍返回无 OG 的页面壳（200），不再返回 202 刷新页。
-- **Telegram**：`POST /tg/webhook` 校验 secret、读取最多 1 MiB、按类型投递到三个有界队列并立即回 200；队列满返回 503 让 Telegram 重试。`inline_query`/`callback_query` 走 4 worker/64 队列，`chosen_inline_result` 走 2 worker/32 队列，`message`/其它走 4 worker/64 队列；单条更新 240s 兜底并捕获 panic。inline 立即返回 12% 进度候选；选中后自动解析，首次内容编辑以空 `reply_markup` 一并清除临时「查看原帖」按钮，不单独发清键盘请求；慢解析更新进度、停止进度后才写最终 Rich Message。私聊发链接/纯 ID 先发 12% 占位再更新；回复机器人富文本可把长评论（最多 3000 字）并入重渲染并删除用户回复。
+- **Telegram**：`POST /tg/webhook` 校验 secret、读取最多 1 MiB、按类型投递到有界队列并立即回 200；队列满返回 503 让 Telegram 重试。`inline_query`/`callback_query` 走 4 worker/64 队列，`chosen_inline_result` 走 2 worker/32 队列，显式 `fy` 的 `chosen_inline_result` 走独立 `fyTranslate` 队列（默认 2 worker/32 容量，可用 `TELEGRAM_TEXT_TRANSLATE_WORKERS`/`TELEGRAM_TEXT_TRANSLATE_QUEUE_LEN` 调整），`message`/其它走 4 worker/64 队列；单条更新 240s 兜底并捕获 panic。inline 立即返回 12% 进度候选；选中后自动解析，首次内容编辑以空 `reply_markup` 一并清除临时按钮，不单独发清键盘请求；慢解析更新进度、停止进度后才写最终 Rich Message。`@bot fy <text>` 立即返回固定文案占位与 noop 键盘，不调用翻译 Provider；chosen 时重新校验查询边界与 hash，在 `fyTranslate` 队列内复用 `Translator` 异步翻译并编辑为「译文可见 + 原文折叠」Rich Message（无导出卡、无 via、成功无 #trace；失败/限流为固定错误 + #trace；Rich 被拒时降级纯文本）；per-user 限流默认 6 次/分钟。私聊发链接/纯 ID 先发 12% 占位再更新；回复机器人富文本可把长评论（最多 3000 字）并入重渲染并删除用户回复。
 - **长文章**：`/i/article/:id` 先反查承载帖；短文章可直接组成富文本，长文章在 Rich Message 中折叠展示标题、via、按原始块顺序约 400 字 teaser 和完整 `x.com/i/article/...` 链接；不再发布或依赖 Telegraph 服务。
 - **Admin 与 Provider 回退**：app 层在静态路由前处理 `/admin/providers`（含尾斜杠）与 `/admin/providers.js`/`.css` 静态资源：返回 `public/admin/` 的独立管理页外壳（无首页/解析页导航、`noindex,nofollow`、公开可加载但无任何 Provider 数据；未配置管理员环境变量时只显示未启用登录壳）。其余 `/admin/api/*` 与 `/admin`、`/admin/`、未知 `/admin/*` 走 Admin handler；管理员密码为空时这些路径返回 404，也不打开 Provider store。配置密码后打开 ProviderStore，并将其注入 Translator/Service 与管理页；登录会话/CSRF/Origin 校验读写 Provider 配置、单测已保存 Provider、以真实回退引擎执行整链测试（使用隔离临时引擎，不写生产缓存/冷却）。页面支持 Provider/分组 CRUD、复制/删除/启停、上下按钮排序、只写密钥、单 Provider/整链测试、412 冲突重载与退出清空工作区。Provider 分组回退链按启用分组顺序展开 Provider（重复 Provider 只保留首次）；单 Provider 重试/超时按配置执行，失败进入 Provider 级冷却（默认 60s；429 按 Retry-After 限制 30–300s），成功清除冷却；revision 变化清空冷却并失效旧翻译/Full flight。无 ProviderStore（管理员未设置或 store 打开失败）时 Translator 退回 `TRANSLATE_*` 单 Provider 兼容路径。
 
@@ -62,6 +62,7 @@ flowchart LR
 | 卡片失败冷却 | 进程内存 | 5 分钟，最多 500 条；`linkPanel` 不缓存失败 |
 | 图片/视频代理 | 无缓存 | 每次直接转发上游字节，不写磁盘/内存缓存 |
 | Telegram 去重/编辑状态 | 进程内存 | `update_id`、用户消息去重；编辑/占位有短时去重窗口；重启清空 |
+| Inline `fy` 限流桶 | 进程内存 | 按 `from.id` 的 1 分钟滑动窗口（默认 6 次）；inline 预览只检查、chosen 消费；用户表有界淘汰；重启清空 |
 | Admin 会话/限流 | 进程内存 | 最多 32 个会话、12 小时 TTL；限流计数 per-IP 表有界淘汰 |
 | Provider 配置 | `/data/providers.json` 持久卷 | AES-256-GCM 加密 + 原子写 + `.bak`；revision 递增；`--replace` 前备份并在新卷恢复；是唯一跨重启业务数据 |
 | Provider 冷却/翻译 revision | 进程内存 | Provider 冷却默认 60s（429 按 Retry-After 30–300s），成功清除；revision 变化清空冷却、翻译/文章翻译缓存与 Full 缓存，取消旧翻译/Full flight，旧文章翻译结果按 revision 丢弃且不写缓存 |
@@ -69,7 +70,7 @@ flowchart LR
 ## 并发与保护
 
 - HTTP 服务：`ReadHeaderTimeout=5s`、`ReadTimeout=30s`、`WriteTimeout=0`（冷解析和视频流可能超长）、`IdleTimeout=90s`；优雅退出 10s。
-- Telegram 更新由三个固定 worker 池消费（见上），队列满 503；单条 240s 截止；panic 捕获并计入失败指标。
+- Telegram 更新由四个固定 worker 池消费（updates / fastUpdates / chosen / fyTranslate，见上），队列满 503；单条 240s 截止；panic 捕获并计入失败指标。
 - 服务端 Canvas 渲染最多 2 路并发，单次卡片请求总预算默认 25s（`CARD_TIMEOUT_MS`），覆盖槽位等待、解析/翻译、媒体抓取/节点准备与编码；超时释放槽位并返回 `CARD_TIMEOUT`。同一缓存键单飞且后台任务从首个调用者取消中分离（`context.WithoutCancel`），调用者超时仍会等待后台清理后再返回；上游媒体抓取并发为 4。
 - `/api/tweet` 每 IP 令牌桶：容量 60、补充 120 次/分钟；卡片上传：同源校验 + 每 IP 5 次/分钟；Admin 登录与测试另有独立 per-IP/全局限流。`/api/card` GET、`/api/img`、`/api/video`、`/api/hls` 不做限流，避免 Telegram 抓媒体时被 429 丢弃。
 - Provider 保存由 store 互斥串行化，读取走不可变快照；文件原子替换并保留 `.bak`。每次翻译/测试按当前快照解析链；每个 Provider 最多 `max_attempts` 次（默认 2、上限 5）、每次受 `timeout_ms` 与请求预算约束，按 `error_class` 决定重试/回退（auth/client_error 不重试，429/408/5xx/网络/输出/响应错误可重试，回退 Provider 重试带 200/500ms + 抖动退避）。revision 变化时 Translator 取消旧翻译 flight、Service 取消旧 Full flight，旧文章翻译结果按 revision 丢弃且不写缓存；旧结果既不返回也不缓存，新请求自动基于新 revision 重试。
@@ -92,8 +93,8 @@ flowchart LR
 
 - 结构化日志：`LOG_LEVEL`（默认 `info`）、`LOG_FORMAT`（`json|text`），每条带解析上下文的日志包含 `trace_id`；HTTP 访问日志只写 method/path/status/duration，不写 query；错误路径不记录正文/链接/密钥。
 - Trace：`internal/trace` 在进程内存保留最近 400 条 trace、每条 128 个事件环形缓冲，单事件 detail 截断 600 字符；`GET /api/trace/{id}` 返回 `id/events/summary`，私有事件清空 detail。上游 `upstream-request`/`upstream-hedge`/`upstream-fallback`/`upstream-status`/`upstream-article` 记录镜像、端点、attempts、status、outcome、duration，不含 URL/查询串/key/正文/文章 id。网页 quick 的后台 full 复用原 trace id（独立 2 分钟超时），写入 `full`/`background-full`/`translate` 等事件。Provider 翻译的 `translate` 事件记录 `group_id/group_name/provider_id/provider_name/attempt/max_attempts/error_class/duration_ms/outcome/fallback` 及全链失败摘要，Provider 名/摘要经快照密钥脱敏。
-- Health：`GET /api/health` 的 `ok` 始终为 `true`（HTTP 200 存活）；`ready` 等价于 `cardReady`；`degraded` 在卡片未就绪、webhook 设置/查询失败、webhook `last_error` 非空且非 `none`/`<nil>`、部署日志失败时为 `true`，原因写入 `degradedReasons`；`last_error_message` 缺失按 `none` 处理。`disabled`/`skipped` 等显式未配置状态不算降级。
-- Metrics：`GET /metrics` 输出固定集合（含 0 序列）：更新入队/丢弃/完成/失败/in-flight、三个队列深度、卡片排队/等槽超时/活跃/完成/失败、固定 label 的 `xpost_upstream_failures_total{op,reason}`（`op=status|article`）与 `xpost_translate_failures_total{stage,reason}`（`stage=tweet|quote|article`，`reason=not_found|timeout|canceled|error`）；翻译回退新增 `xpost_translate_attempts_total`、`xpost_translate_success_total`、`xpost_translate_provider_failures_total`、`xpost_translate_fallbacks_total`、`xpost_translate_cooldown_skips_total` 及按有界错误类别出现的 `xpost_translate_provider_failures_by_class_total{error_class}`。
+- Health：`GET /api/health` 的 `ok` 始终为 `true`（HTTP 200 存活）；`ready` 等价于 `cardReady`；`degraded` 在卡片未就绪、webhook 设置/查询失败、webhook `last_error` 非空且非 `none`/`<nil>`、部署日志失败时为 `true`，原因写入 `degradedReasons`；`last_error_message` 缺失按 `none` 处理。`disabled`/`skipped` 等显式未配置状态不算降级；响应含 `updateQueue`/`inlineQueue`/`chosenQueue`/`fyTranslateQueue` 深度。
+- Metrics：`GET /metrics` 输出固定集合（含 0 序列）：更新入队/丢弃/完成/失败/in-flight、四个队列深度（含 `xpost_fy_translate_queue_depth`）、卡片排队/等槽超时/活跃/完成/失败、固定 label 的 `xpost_upstream_failures_total{op,reason}`（`op=status|article`）与 `xpost_translate_failures_total{stage,reason}`（`stage=tweet|quote|article`，`reason=not_found|timeout|canceled|error`）；翻译回退新增 `xpost_translate_attempts_total`、`xpost_translate_success_total`、`xpost_translate_provider_failures_total`、`xpost_translate_fallbacks_total`、`xpost_translate_cooldown_skips_total` 及按有界错误类别出现的 `xpost_translate_provider_failures_by_class_total{error_class}`。
 - 部署完成消息（`sendDeployLog`）由应用启动时发送，包含公网地址、完整的 `<PUBLIC_BASE>/admin/providers` 管理页地址与 build；未配置管理员环境变量时在该行注明返回 404。`/api/health.deployLog` 只暴露发送状态，不暴露消息正文。
 - 无外部 metrics/告警系统，依赖平台日志、`/api/health` 与 `/metrics`。
 
@@ -104,16 +105,16 @@ flowchart LR
 - 上游 404→404 `TWEET_NOT_FOUND`，其他失败→502 `TWEET_FAILED`，超时→504 `TWEET_TIMEOUT`；参数错误→400；卡片超时→504 `CARD_TIMEOUT`、取消→503、失败→502、不存在→404；图片上游失败→502/504 且不缓存；webhook 校验失败→401、队列满→503；Telegram 发送失败写日志并按多档降级变体重试（媒体/卡片/纯文本逐级回退）。
 - 历史旧文档中的 202 刷新页、磁盘卡片缓存、图片占位图、独立清键盘请求、多组未实现的媒体/卡片限流均不属于当前 Go 实现。
 
-## 下一版设计边界（#43–#48，未实现）
+## 下一版设计边界（#45–#48，未实现）
 
 以下为已定稿设计、尚未实现的行为；当前数据流/边界以本文上文为准：
 
-- **#44 Inline `fy`**：`inline_query` 快速路径立即返回占位候选，不调用 Provider；`chosen_inline_result` 在 webhook `queueFor` 的 chosen 分支先按 `chosen.query`/`result_id` 前缀识别 `fy`，直接投递独立 `fyTranslate` 队列（独立 workers/容量，满时 webhook 503；禁止先进入现有 `chosen` 2/32 或普通队列），再调用现有 `Translator`（Provider 回退/冷却/缓存/revision 隔离不变）并编辑 Rich Message。纯文本无导出卡；译文可见 + `<details><summary>点击查看原文</summary>` 原文折叠；per-user 限流见 `docs/design/telegram-inline-fy.md`。
 - **#45 回复 @BOT**：在 `Handle` 前置无 trace 的纯文本/mention/回复目标分类；仅当被回复消息为纯文本且恰好一个受支持 X 链接时复用现有 `deliver`/`Service`/翻译/卡片。回复触发/被回复目标不支持时统一固定错误（非回复 service update 忽略），不进入解析/下载/上游/翻译/缓存/业务 trace（允许最小去重/传输日志）；群/超级群必须 @BOT，私聊可省略；不扩展 `channel_post`。详见 `docs/design/telegram-reply-trigger.md`。
 - **#46 Admin 模型拉取**：新增 `POST /admin/api/providers/{id}/models`，从已保存快照取 BaseURL/APIKey，服务端代理 OpenAI-compatible `GET <base_url>/models`，复用认证/CSRF/Origin/限流/8s 超时/SSRF/错误分类/脱敏/1 MiB 响应上限；不修改 ProviderStore schema/revision，不落库/不写翻译缓存。详见 `docs/design/provider-model-list.md`。
 - **#47/#48 UI**：Admin 与公网解析页采用 only-dark 语义 token/层级/elevation/状态色（保留 XPost 蓝），Read Frog 仅 clean-room 参考（commit `7951ef0`，GPL-3.0，不复制代码/CSS/图标/品牌资产）。#47 增加模型拉取/搜索选择状态机与字段反馈；#48 保留 QR/媒体/PC 手机布局/导出功能，并把 web-review E2E 迁移或并跑 Go-backed `xpostd`。详见 `docs/design/ui-read-frog-alignment.md`。
 
 ## 当前边界
 
+- Inline `fy` 文本翻译已接入：独立 `fyTranslate` 队列、per-user 限流、译文+原文折叠样式与纯文本降级均按 [telegram-inline-fy.md](./design/telegram-inline-fy.md) 执行。
 - Provider 分组回退链/ChainTester、Admin API 与 AI Provider 独立管理页均已接入；Provider revision 变化时翻译缓存、冷却状态与挂起请求按版本隔离，旧结果不写回新版本。
 - 单实例运行：内存缓存、队列、trace 与 Admin 会话不跨实例共享；旧 Node 参考实现不参与生产。
