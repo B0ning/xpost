@@ -5,23 +5,24 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"regexp"
 	"strconv"
-
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 
 	"xpost/internal/logging"
+	"xpost/internal/provider"
 	"xpost/internal/trace"
 )
 
 const maxCache = 500
+
+var errTranslationRevisionChanged = errors.New("translation revision changed")
 
 type Config struct {
 	Base    string
@@ -29,6 +30,10 @@ type Config struct {
 	Model   string
 	Timeout time.Duration
 	Client  *http.Client
+	// Providers enables the provider/group fallback engine using hot-reloadable
+	// snapshots. When nil, legacy Base/Key/Model settings remain the single
+	// provider (TRANSLATE_* compatibility).
+	Providers provider.ProviderStore
 }
 
 func ConfigFromEnv() Config {
@@ -42,23 +47,103 @@ func ConfigFromEnv() Config {
 }
 
 type Translator struct {
-	cfg     Config
-	mu      sync.Mutex
-	cache   map[string]string
-	pending map[string]*call
+	cfg       Config
+	mu        sync.Mutex
+	cache     map[string]string
+	pending   map[string]*call
+	revision  uint64
+	providers provider.ProviderStore
+	// fixedSnapshot makes one-off chain tests independent of any ProviderStore
+	// or production Translator cache/cooldown state.
+	fixedSnapshot *provider.Snapshot
+	engine        *providerEngine
+	legacy        chainCandidate
 }
 
 type call struct {
-	done chan struct{}
-	text string
-	err  error
+	done     chan struct{}
+	text     string
+	err      error
+	revision uint64
+	cancel   context.CancelFunc
 }
 
 func New(cfg Config) *Translator {
 	if cfg.Client == nil {
 		cfg.Client = &http.Client{Timeout: 60 * time.Second}
 	}
-	return &Translator{cfg: cfg, cache: make(map[string]string), pending: make(map[string]*call)}
+	t := &Translator{
+		cfg: cfg, cache: make(map[string]string), pending: make(map[string]*call),
+		providers: cfg.Providers, legacy: legacyChainCandidate(cfg),
+	}
+	var revision uint64
+	if cfg.Providers != nil {
+		if snap := cfg.Providers.Snapshot(); snap != nil {
+			revision = snap.Revision()
+		}
+	}
+	t.revision = revision
+	t.engine = newProviderEngine(t, revision)
+	return t
+}
+
+// Revision returns the provider configuration revision currently in effect.
+// Reading it also drops stale translation cache/pending state when the stored
+// provider snapshot changed.
+func (t *Translator) Revision() uint64 {
+	t.syncRevision()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.revision
+}
+
+// Metrics returns a snapshot of bounded translation fallback counters.
+func (t *Translator) Metrics() TranslationMetrics {
+	return t.engine.metricsSnapshot()
+}
+
+func (t *Translator) syncRevision() {
+	if t.providers == nil {
+		return
+	}
+	snap := t.providers.Snapshot()
+	if snap == nil {
+		return
+	}
+	revision := snap.Revision()
+	t.mu.Lock()
+	if revision == t.revision {
+		t.mu.Unlock()
+		return
+	}
+	stale := t.pending
+	t.pending = make(map[string]*call)
+	clear(t.cache)
+	t.revision = revision
+	t.mu.Unlock()
+	for _, pending := range stale {
+		if pending.cancel != nil {
+			pending.cancel()
+		}
+	}
+	t.engine.syncRevision(revision)
+}
+
+func (t *Translator) operationBudget(parent context.Context) time.Duration {
+	timeout := t.cfg.Timeout
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	budget := 2 * timeout
+	if deadline, ok := parent.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < budget {
+			budget = remaining
+		}
+	}
+	if budget <= 0 {
+		budget = time.Millisecond
+	}
+	return budget
 }
 
 func ShouldTranslate(text, lang string) bool {
@@ -115,22 +200,44 @@ func (t *Translator) Translate(ctx context.Context, text string) (string, error)
 	if value == "" {
 		return "", nil
 	}
-	t.mu.Lock()
-	if cached, ok := t.cache[value]; ok {
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		t.syncRevision()
+		t.mu.Lock()
+		if cached, ok := t.cache[value]; ok {
+			t.mu.Unlock()
+			logging.Debug(ctx, "translate cache hit", "model", t.cfg.Model, "runes", len([]rune(cached)))
+			return cached, nil
+		}
+		if pending, ok := t.pending[value]; ok {
+			t.mu.Unlock()
+			output, err := awaitTranslation(ctx, pending)
+			if errors.Is(err, errTranslationRevisionChanged) {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return "", ctxErr
+				}
+				continue
+			}
+			return output, err
+		}
+		current := &call{done: make(chan struct{}), revision: t.revision}
+		opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), t.operationBudget(ctx))
+		current.cancel = cancel
+		t.pending[value] = current
 		t.mu.Unlock()
-		logging.Debug(ctx, "translate cache hit", "model", t.cfg.Model, "runes", len([]rune(cached)))
-		return cached, nil
-	}
-	if pending, ok := t.pending[value]; ok {
-		t.mu.Unlock()
-		return awaitTranslation(ctx, pending)
-	}
-	current := &call{done: make(chan struct{})}
-	t.pending[value] = current
-	t.mu.Unlock()
 
-	go t.runPendingTranslation(ctx, value, current)
-	return awaitTranslation(ctx, current)
+		go t.runPendingTranslation(opCtx, value, current)
+		output, err := awaitTranslation(ctx, current)
+		if errors.Is(err, errTranslationRevisionChanged) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
+			}
+			continue
+		}
+		return output, err
+	}
 }
 
 func awaitTranslation(ctx context.Context, current *call) (string, error) {
@@ -142,65 +249,32 @@ func awaitTranslation(ctx context.Context, current *call) (string, error) {
 	}
 }
 
-func (t *Translator) operationTimeout() time.Duration {
-	timeout := t.cfg.Timeout
-	if timeout <= 0 {
-		timeout = 45 * time.Second
-	}
-	// One validation retry may follow the first attempt; each HTTP attempt is
-	// itself bounded by cfg.Timeout inside chat.
-	return 2 * timeout
-}
-
-func (t *Translator) runPendingTranslation(parent context.Context, value string, current *call) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), t.operationTimeout())
-	defer cancel()
-	output, err := t.call(ctx, value)
+func (t *Translator) runPendingTranslation(ctx context.Context, value string, current *call) {
+	defer current.cancel()
+	output, err := t.engine.translate(ctx, value)
+	// Observe provider-store saves even when nobody has called Translate since;
+	// an old-revision result must never be handed to waiters as current.
+	t.syncRevision()
 	t.mu.Lock()
-	if err == nil {
-		if len(t.cache) >= maxCache {
-			for key := range t.cache {
-				delete(t.cache, key)
-				break
+	if t.revision != current.revision {
+		current.text, current.err = "", errTranslationRevisionChanged
+	} else {
+		if err == nil {
+			if len(t.cache) >= maxCache {
+				for key := range t.cache {
+					delete(t.cache, key)
+					break
+				}
 			}
+			t.cache[value] = output
 		}
-		t.cache[value] = output
+		current.text, current.err = output, err
 	}
-	current.text, current.err = output, err
 	if t.pending[value] == current {
 		delete(t.pending, value)
 	}
 	close(current.done)
 	t.mu.Unlock()
-}
-
-func (t *Translator) call(parent context.Context, text string) (string, error) {
-	started := time.Now()
-	output, err := t.chat(parent, text, false)
-	if err == nil {
-		logging.Debug(parent, "translate ok", "model", t.cfg.Model, "attempt", "first",
-			"runes", len([]rune(output)), "duration_ms", time.Since(started).Milliseconds())
-		return output, nil
-	}
-	if !retryableOutput(err) {
-		logging.Warn(parent, "translate failed", "model", t.cfg.Model, "attempt", "first",
-			"reason", err.Error(), "duration_ms", time.Since(started).Milliseconds())
-		return "", err
-	}
-	logging.Debug(parent, "translate rejected", "model", t.cfg.Model, "attempt", "first",
-		"reason", err.Error(), "duration_ms", time.Since(started).Milliseconds())
-	// The 2B model occasionally answers a short post with commentary, or echoes
-	// English back. One explicit retry recovers most of those without looping.
-	started = time.Now()
-	output, err = t.chat(parent, text, true)
-	if err != nil {
-		logging.Warn(parent, "translate failed", "model", t.cfg.Model, "attempt", "retry",
-			"reason", err.Error(), "duration_ms", time.Since(started).Milliseconds())
-		return "", err
-	}
-	logging.Debug(parent, "translate ok", "model", t.cfg.Model, "attempt", "retry",
-		"runes", len([]rune(output)), "duration_ms", time.Since(started).Milliseconds())
-	return output, nil
 }
 
 // retryableOutput reports validation failures where a second, more explicit
@@ -212,38 +286,74 @@ func retryableOutput(err error) bool {
 		strings.Contains(message, "prompt echo")
 }
 
+const systemPrompt = "你是中文母语译者。把下面内容译成自然、口语化的简体中文：像真人说话，不照搬英文句式，不要翻译腔；保留产品名、数字和事实，不解释、不点评，也不添加原文没有的信息。只输出译文。"
+
+// chat keeps the legacy single-provider helper for callers and tests that
+// exercise the TRANSLATE_* configuration directly.
 func (t *Translator) chat(parent context.Context, text string, explicit bool) (string, error) {
 	ctx, cancel := context.WithTimeout(parent, t.cfg.Timeout)
 	defer cancel()
+	return t.chatProvider(ctx, t.legacy, text, explicit)
+}
+
+func (t *Translator) httpClient(entry chainCandidate) *http.Client {
+	if entry.legacy {
+		if t.cfg.Client != nil {
+			return t.cfg.Client
+		}
+		return http.DefaultClient
+	}
+	allowPrivate := false
+	if t.fixedSnapshot != nil {
+		allowPrivate = t.fixedSnapshot.AllowPrivateBase()
+	} else if t.providers != nil {
+		if snap := t.providers.Snapshot(); snap != nil {
+			allowPrivate = snap.AllowPrivateBase()
+		}
+	}
+	if t.cfg.Client != nil {
+		client := *t.cfg.Client
+		client.Timeout = 0
+		client.CheckRedirect = provider.CheckRedirect(allowPrivate)
+		return &client
+	}
+	return &http.Client{CheckRedirect: provider.CheckRedirect(allowPrivate)}
+}
+
+func (t *Translator) chatProvider(ctx context.Context, entry chainCandidate, text string, explicit bool) (string, error) {
+	p := entry.provider
 	userContent := text
 	if explicit {
 		userContent = "把下面这段内容翻译成中文，只输出译文，不要解释：\n\n" + text
 	}
 	payload := map[string]any{
-		"model": t.cfg.Model,
+		"model": p.Model,
 		"messages": []map[string]string{
-			{"role": "system", "content": "你是中文母语译者。把下面内容译成自然、口语化的简体中文：像真人说话，不照搬英文句式，不要翻译腔；保留产品名、数字和事实，不解释、不点评，也不添加原文没有的信息。只输出译文。"},
+			{"role": "system", "content": systemPrompt},
 			{"role": "user", "content": userContent},
 		},
-		"temperature": 0.4,
+		"temperature": p.Temperature,
 		"stream":      false,
 	}
-	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(t.cfg.Base, "/")+"/chat/completions", bytes.NewReader(body))
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", &invalidResponseError{}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(p.BaseURL, "/")+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("authorization", "Bearer "+t.cfg.Key)
+	req.Header.Set("authorization", "Bearer "+p.APIKey)
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("Origin", "https://gemini.google.com")
 	req.Header.Set("X-Origin", "https://gemini.google.com")
-	resp, err := t.cfg.Client.Do(req)
+	resp, err := t.httpClient(entry).Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("translate HTTP %d", resp.StatusCode)
+		return "", &httpStatusError{status: resp.StatusCode, retryAfterHeader: resp.Header.Get("Retry-After")}
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
@@ -257,28 +367,28 @@ func (t *Translator) chat(parent context.Context, text string, explicit bool) (s
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(raw, &result); err != nil {
-		return "", err
+		return "", &invalidResponseError{}
 	}
 	if len(result.Choices) == 0 {
-		return "", errors.New("empty translation")
+		return "", &outputValidationError{reason: "empty translation"}
 	}
 	output := strings.TrimSpace(result.Choices[0].Message.Content)
 	if output == "" {
-		return "", errors.New("empty translation")
+		return "", &outputValidationError{reason: "empty translation"}
 	}
 	if strings.Contains(output, "翻译引擎") || strings.Contains(output, "只输出译文") || strings.Contains(output, "逐句对照") {
-		return "", errors.New("prompt echo rejected")
+		return "", &outputValidationError{reason: "prompt echo rejected"}
 	}
 	if len([]rune(output)) > maxInt(4000, len([]rune(text))*6) {
-		return "", errors.New("translation too long")
+		return "", &outputValidationError{reason: "translation too long"}
 	}
 	// A translation shown next to its source must actually be in Chinese. The
 	// upstream model sometimes echoes English back (or only annotates a term),
 	// which produced a duplicate English block labelled 翻译.
 	if !isTranslation(text, output) {
-		// The model's rejected output is post text: the store keeps it, stdout must not.
-		trace.LogPrivate(ctx, "translate", "rejected non-Chinese output runes=%d: %.80q", len([]rune(output)), output)
-		return "", errors.New("translation not in Chinese")
+		// The rejected output is post text; record only its size, never content.
+		trace.LogPrivate(ctx, "translate", "rejected non-Chinese output runes=%d", len([]rune(output)))
+		return "", &outputValidationError{reason: "translation not in Chinese"}
 	}
 	return output, nil
 }

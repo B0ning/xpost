@@ -418,6 +418,7 @@ func (h *Handler) handleChainTest(w http.ResponseWriter, r *http.Request, starte
 		return
 	}
 	result.Output = truncateRunes(snapshot.Sanitize(result.Output), MaxChainOutputRunes)
+	result.ErrorClass = snapshot.Sanitize(result.ErrorClass)
 	if result.Category == "" {
 		if result.OK {
 			result.Category = "ok"
@@ -436,6 +437,7 @@ func (h *Handler) handleChainTest(w http.ResponseWriter, r *http.Request, starte
 		result.LatencyMS = 0
 	}
 	for index := range result.Attempts {
+		result.Attempts[index].ErrorClass = snapshot.Sanitize(result.Attempts[index].ErrorClass)
 		if result.Attempts[index].LatencyMS < 0 {
 			result.Attempts[index].LatencyMS = 0
 		}
