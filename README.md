@@ -70,7 +70,8 @@ CLOADY_APP=xpost CLOADY_RUNTIME=go CLOADY_PORT=3000 CLOADY_REGION=usw1 \
 node scripts/deploy.mjs --replace
 ```
 
-- `DEPLOY_NOTES.md` 只写**本次**部署的更新、修复和移除项；部署脚本把它作为 `DEPLOY_NOTES` 注入应用，并把已发送的条目记到 `.deploy-notes-sent`，发送前剔除重复条目，因此更新日志不会跨版本重复。应用启动后向 UID `946019147` 发送一次本次更新与部署信息（地址、build），并通过 `/api/health` 的 `deployLog` 暴露发送状态。
+- `DEPLOY_NOTES.md` 只写**本次**部署的更新、修复和移除项；部署脚本把它作为 `DEPLOY_NOTES` 注入应用，并把已发送的条目记到 `.deploy-notes-sent`，发送前剔除重复条目，因此更新日志不会跨版本重复。应用启动后向 UID `946019147` 发送一次本次更新与部署信息（地址、AI Provider 管理页完整地址、build），并通过 `/api/health` 的 `deployLog` 暴露发送状态。
+- AI Provider 独立管理页：`<PUBLIC_BASE>/admin/providers`（无公开入口、`noindex,nofollow`、暗色 PC 双栏/手机单列）；需要设置管理员环境变量 `ADMIN_PASSWORD`、`PROVIDER_CONFIG_KEY` 与持久卷内的 `PROVIDER_STORE_PATH`，未配置管理员口令时页面只显示未启用登录壳、`/admin/api/*` 返回 404。部署日志中的管理页地址始终使用完整 URL。
 - 部署脚本修复了旧 `BUILD` 变量覆盖新构建号的问题，并注入 `PUBLIC_DIR`、`FONT_FILE`、`FONT_FILE_SEMIBOLD`、`DEPLOY_LOG_CHAT`、`DEPLOY_NOTES`，不恢复已废弃的 Telegraph/Node 变量。
 - `--replace` 会删除并重建同名应用，保留 Bot token、自定义域名和加密 provider 配置，但不重新申请证书；新端点先作为 `PUBLIC_ASSET_BASE`/`TELEGRAM_PUBLIC_BASE`，重启后生效。
 - Go 部署包包含 `docker-compose.yml`，创建应用时声明持久卷 `xpost-provider-data:/data`（Cloady 的卷只在创建时固定，删除应用会永久删除卷/数据）。`PROVIDER_STORE_PATH` 默认 `/data/providers.json`；已有自定义值时保留，但必须位于 `/data/` 下，否则脚本在删除旧应用前中止。

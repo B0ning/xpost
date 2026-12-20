@@ -50,6 +50,15 @@
 | `PROVIDER_STORE_PATH` | `/data/providers.json` | AI Provider 加密配置文件路径；必须位于 `docker-compose.yml` 声明的 `/data` 持久卷内。部署脚本在无自定义值时写入该默认值 |
 | `PROVIDER_CONFIG_KEY` | 无（secret） | Provider 文件 AES-256-GCM 密钥，32 字节 base64；现有应用的该变量会作为 secret 保留，本地环境提供时会注入为新应用的 secret（不打印） |
 | `ALLOW_PRIVATE_AI_BASE` | 未设置 | `1` 或 `true` 时允许本地/私网 OpenAI 兼容端点（链路本地仍拒绝） |
+| `ADMIN_PASSWORD` | 空 | 管理员口令；未设置或空白时 `/admin/api/*` 与除管理页外壳外的 `/admin/*` 全部返回 404。设置后可登录独立管理页 |
+
+### AI Provider 管理页
+
+- 地址：`<PUBLIC_BASE>/admin/providers`（独立页面，不挂解析页/首页导航，`<meta name="robots" content="noindex,nofollow">`）。页面本身可公开加载登录壳，但不含任何 Provider 数据；所有 `/admin/api/*` 读取、写入、测试与退出操作都需要管理员会话与 CSRF token。
+- 登录：`POST /admin/api/login`（JSON 口令，会话 12 小时，Cookie `Path=/admin; HttpOnly; SameSite=Strict`）；单 IP 5 次/5 分钟、全局 20 次/5 分钟的登录限流，超限返回 429 与 `Retry-After`。未配置 `ADMIN_PASSWORD` 时页面显示未启用提示，API 返回 404。
+- Provider/分组：按整份配置 GET/PUT `/admin/api/providers`（ETag / `If-Match` / `expectedRevision` 冲突检测），页面支持 Provider 新增/编辑/复制/删除/启停、分组 CRUD、组内与分组排序（PC 与手机均提供上下按钮）；密钥只写不读，已配置显示“已配置”，留空保留，替换写入新值，清除需明确点击清除按钮。
+- 测试：`POST /admin/api/providers/{id}/test` 使用已保存 Provider 配置；`POST /admin/api/chain/test` 在整链引擎接线前返回 `CHAIN_TESTER_UNAVAILABLE`，页面会给出友好提示。错误摘要不包含密钥或上游原始响应。
+- 部署完成消息（`DEPLOY_NOTES` 发送的更新日志）会附带完整的 `<PUBLIC_BASE>/admin/providers` 地址；即使未配置 `ADMIN_PASSWORD` 也会保留该地址并注明返回 404。
 
 ### 部署脚本（Cloady）
 
