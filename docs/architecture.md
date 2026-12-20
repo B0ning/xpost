@@ -2,7 +2,7 @@
 
 ## 总览
 
-生产是单进程 Go 服务（`go/`）。`cmd/xpostd` 启动 HTTP；`internal/app` 负责路由、缓存、媒体代理、OG 页与 Telegram webhook；`internal/telegram` 处理 inline/chosen/私聊；`internal/rich` 生成 Telegram Rich HTML；`internal/card` 绘制服务端兜底导出卡；`internal/service` 管推文、翻译与引用链缓存；`internal/upstream` 调 FxTwitter/vxTwitter；`internal/translate` 调翻译模型。`public/` 是浏览器解析页与导出卡客户端。
+生产是单进程 Go 服务（`go/`）。`cmd/xpostd` 启动 HTTP 与优雅退出；`internal/app` 负责路由、进程内缓存、媒体代理、OG 页、Telegram webhook、有界队列与独立管理页静态壳，并注入 Translator/ProviderStore/ChainTester；`internal/admin` 提供 `/admin/api/*` 认证与 Provider 配置 API；`internal/provider` 负责加密 Provider 文件存储与校验；`internal/telegram` 处理 inline/chosen/callback/私聊；`internal/rich` 生成 Telegram Rich HTML；`internal/card` 绘制服务端导出卡；`internal/service` 管推文/翻译/引用链/父帖链/文章缓存；`internal/upstream` 调 FxTwitter/vxTwitter/文章镜像；`internal/translate` 调翻译模型、执行 Provider 分组回退链/冷却/重试与整链测试；`internal/model`、`internal/textutil`、`internal/logging`、`internal/trace`、`internal/metrics` 分别提供数据模型、排版工具、结构化日志、追踪与 Prometheus 计数器。`public/` 是浏览器解析页、导出卡客户端与 `public/admin/` Provider 管理页。
 
 ```mermaid
 flowchart LR
@@ -13,66 +13,98 @@ flowchart LR
   UP --> SVC[service caches]
   SVC --> WEB[/api/tweet]
   SVC --> TG[/tg/webhook]
-  TG --> Q[bounded update queue]
-  Q --> RICH[rich HTML]
+  TG --> Q[bounded queues]
+  Q --> TELEGRAM[telegram / rich HTML]
+  TELEGRAM --> TGA[Telegram Bot API]
   SVC --> CARD[/api/card]
-  RICH --> TGA[Telegram Bot API]
-  CARD --> IMG[Telegram media fetch]
+  CARD --> RENDER[card renderer]
+  RENDER --> MEDIA[image/video hosts]
+  ADMIN[/admin API] --> STORE[(encrypted provider file)]
+  STORE --> FALLBACK[translate fallback engine]
+  FALLBACK --> SVC
 ```
 
-## 数据模型
+## 数据模型与视图
 
-`internal/model` 把 FxTwitter/vxTwitter 的字段统一为 `Tweet`：正文、译文、作者、媒体、引用/父帖、投票、文章、链接卡、社区笔记与敏感标记。引用最多 3 层、父帖最多 6 层；媒体最多 20 项（网页完整展示，导出卡按自身规则省略超量媒体）。
+`internal/model` 把 FxTwitter/vxTwitter 的字段统一为 `Tweet`：正文、译文、作者、媒体（最多 20 项）、引用/父帖、投票、文章、链接卡、社区笔记与敏感标记。引用最多 3 层、父帖最多 6 层，循环会断开。`model.View` 表达线程裁剪和仅译文视图：`NoFather`（`f`/`noFather`）、`NoSon`（`s`/`noSon`）、`TranslationOnly`（`t`/`translationOnly`）；隐藏父帖/引用不改变 `standalone` 判定。网页和导出卡都按视图投影，但 Base/Full 缓存保留完整数据供其他读者复用。
 
 ## 上游抓取
 
-`internal/upstream` 主用 FxTwitter：404 直接返回；非 404 失败或等待超过 900ms（`VX_FALLBACK_AFTER`）后并发启动 vxTwitter（非 404 失败时同时启动 Fx 备用域），先成功者胜并取消败者；单个镜像请求超时默认 6s（`TWITTER_FETCH_TIMEOUT`），单次 `FetchStatus` 总预算默认 10s（`TWITTER_FETCH_BUDGET`）；文章反查最多验证 4 个候选，总预算默认 15s（`TWITTER_ARTICLE_BUDGET`）。
+`internal/upstream` 主用 FxTwitter：
+
+- 404 直接返回，不触发备用镜像；非 404 失败立即同时启动 Fx 备用域和 vxTwitter；
+- 主接口超过 `VX_FALLBACK_AFTER`（默认 900ms）仍未返回时启动 vxTwitter hedge；先成功者获胜并取消败者（`context.Cancel` 任务组）；
+- 每个镜像请求超时默认 6s（`TWITTER_FETCH_TIMEOUT`），仅 5xx 自动重试一次；单次 `FetchStatus` 总预算默认 10s（`TWITTER_FETCH_BUDGET`）；
+- vxTwitter 依次尝试 `/i/status/{id}`、`/2/status/{id}`；Fx 主接口成功后若 quote 需要补全，会用剩余预算同步调一次 vxTwitter（计入同一 trace `attempts`）；
+- 文章反查最多验证 4 个候选，总预算默认 15s（`TWITTER_ARTICLE_BUDGET`），先试 Fx 搜索接口，再走 `ARTICLE_MIRROR_BASE` 搜索页（最多读取 1 MiB、只允许同一 origin 重定向）；
+- 每次实际 `HTTPClient.Do` 前原子累加 `attempts`，因此 hedge/fallback 取消时 trace 计数不会漏记或飘移。
 
 ## 请求路径
 
-- **浏览器解析页**：`GET /:user/status/:id` 返回壳；客户端先 `/api/tweet?quick=1` 再取完整数据；导出卡由浏览器 Canvas 生成，`POST /api/card/:id` 缓存。
-- **机器人预览**：机器人 UA 走 `tweetPage`，最多等 8s 完整数据；OG 图优先帖子首图，其次导出卡、头像。
-- **Telegram**：inline 立即返回进度结果；chosen 进入**有界更新队列**（4 worker，队列 64；满则 503 让 Telegram 重试），解析后发送 Rich Message。
-- **长文章**：短文章 inline 全文；长文章 inline teaser（标题、via、按原块顺序约 400 字、完整 x.com 文章链接），不再使用 Telegraph。
+- **浏览器解析页**：`GET /:user/status/:id`、`/status/:id` 返回 `public/tweet.html` 壳；客户端先 `/api/tweet?quick=1` 再请求完整数据；后台也可能用同一条 trace 独立补全 Full（2 分钟预算）。导出卡由浏览器 Canvas 生成并通过 `POST /api/card/:id` 缓存到内存；也可直接请求 `/api/card/:id` 使用服务端兜底渲染。
+- **机器人 OG 预览**：机器人 UA 访问推文/文章页时最多等 8s 完整数据（失败回退 Base），把 OG/Twitter Card meta 注入页面壳；`og:image` 固定指向 `PUBLIC_ASSET_BASE/api/card/{id}`。完全无数据且非 404 时仍返回无 OG 的页面壳（200），不再返回 202 刷新页。
+- **Telegram**：`POST /tg/webhook` 校验 secret、读取最多 1 MiB、按类型投递到三个有界队列并立即回 200；队列满返回 503 让 Telegram 重试。`inline_query`/`callback_query` 走 4 worker/64 队列，`chosen_inline_result` 走 2 worker/32 队列，`message`/其它走 4 worker/64 队列；单条更新 240s 兜底并捕获 panic。inline 立即返回 12% 进度候选；选中后自动解析，首次内容编辑以空 `reply_markup` 一并清除临时「查看原帖」按钮，不单独发清键盘请求；慢解析更新进度、停止进度后才写最终 Rich Message。私聊发链接/纯 ID 先发 12% 占位再更新；回复机器人富文本可把长评论（最多 3000 字）并入重渲染并删除用户回复。
+- **长文章**：`/i/article/:id` 先反查承载帖；短文章可直接组成富文本，长文章在 Rich Message 中折叠展示标题、via、按原始块顺序约 400 字 teaser 和完整 `x.com/i/article/...` 链接；不再发布或依赖 Telegraph 服务。
+- **Admin 与 Provider 回退**：app 层在静态路由前处理 `/admin/providers`（含尾斜杠）与 `/admin/providers.js`/`.css` 静态资源：返回 `public/admin/` 的独立管理页外壳（无首页/解析页导航、`noindex,nofollow`、公开可加载但无任何 Provider 数据；未配置管理员环境变量时只显示未启用登录壳）。其余 `/admin/api/*` 与 `/admin`、`/admin/`、未知 `/admin/*` 走 Admin handler；管理员密码为空时这些路径返回 404，也不打开 Provider store。配置密码后打开 ProviderStore，并将其注入 Translator/Service 与管理页；登录会话/CSRF/Origin 校验读写 Provider 配置、单测已保存 Provider、以真实回退引擎执行整链测试（使用隔离临时引擎，不写生产缓存/冷却）。页面支持 Provider/分组 CRUD、复制/删除/启停、上下按钮排序、只写密钥、单 Provider/整链测试、412 冲突重载与退出清空工作区。Provider 分组回退链按启用分组顺序展开 Provider（重复 Provider 只保留首次）；单 Provider 重试/超时按配置执行，失败进入 Provider 级冷却（默认 60s；429 按 Retry-After 限制 30–300s），成功清除冷却；revision 变化清空冷却并失效旧翻译/Full flight。无 ProviderStore（管理员未设置或 store 打开失败）时 Translator 退回 `TRANSLATE_*` 单 Provider 兼容路径。
 
-## 缓存
+## 缓存与持久化
+
+全部缓存都在进程内存中，重启/重新部署即清空；没有数据库，也没有磁盘卡片缓存。
 
 | 缓存 | 位置 | 容量/时长 |
 | --- | --- | --- |
-| 基础/完整推文 | 进程内存 | 10 分钟，最多 1000 条，单飞 |
-| 翻译 | 进程内存 | 500 条，失败不缓存 |
-| 文章反查 | 进程内存 | 10 分钟 / 200 条 |
-| 导出卡 | 进程内存 | 30 分钟；卡片 100 条/64MB，封面 100 条/16MB，链接面板 100 条/16MB；重启/部署丢失 |
-| 图片代理 | 进程内存 | 10 分钟 / 64MB；单条最大 8MB |
-| 卡片失败 | 进程内存 | 5 分钟，避免重复慢渲染 |
-| inline / 编辑去重 | 进程内存 | 5 分钟 / 60 秒 |
-
-没有数据库。`--replace` 部署会删除重建应用，内存缓存随之丢失，这是已知取舍。
+| 基础推文 Base | 进程内存 | 10 分钟，最多 1000 条，单飞；共享任务从调用者取消中分离，受 Full 预算约束 |
+| 完整推文 Full | 进程内存 | 10 分钟，最多 1000 条；缺翻译/引用/父帖的 partial 结果只复用 30 秒 |
+| 翻译文本 | 进程内存 | 最多 500 条，仅缓存成功结果；按文本单飞去重；ProviderStore revision 变化时清空并取消旧挂起结果；旧兼容单 Provider 仅输出校验失败重试一次 |
+| 文章翻译 | 进程内存 | 按文章 ID + 内容签名单飞；完整结果最多缓存 200 条（无 ID 的文章不跨请求缓存） |
+| 文章 ID 反查 | 进程内存 | 10 分钟，约 200 条（含负缓存） |
+| 导出卡 | 进程内存 | 30 分钟 TTL；普通/Telegram 卡 100 条/64 MiB，封面 100 条/16 MiB，链接面板 100 条/16 MiB；按最旧优先淘汰 |
+| 卡片失败冷却 | 进程内存 | 5 分钟，最多 500 条；`linkPanel` 不缓存失败 |
+| 图片/视频代理 | 无缓存 | 每次直接转发上游字节，不写磁盘/内存缓存 |
+| Telegram 去重/编辑状态 | 进程内存 | `update_id`、用户消息去重；编辑/占位有短时去重窗口；重启清空 |
+| Admin 会话/限流 | 进程内存 | 最多 32 个会话、12 小时 TTL；限流计数 per-IP 表有界淘汰 |
+| Provider 配置 | `/data/providers.json` 持久卷 | AES-256-GCM 加密 + 原子写 + `.bak`；revision 递增；`--replace` 前备份并在新卷恢复；是唯一跨重启业务数据 |
+| Provider 冷却/翻译 revision | 进程内存 | Provider 冷却默认 60s（429 按 Retry-After 30–300s），成功清除；revision 变化清空冷却、翻译/文章翻译缓存与 Full 缓存，取消旧翻译/Full flight，旧文章翻译结果按 revision 丢弃且不写缓存 |
 
 ## 并发与保护
 
-- Telegram 更新由固定 worker 池消费，队列满返回 503；单条更新 240s 上限，panic 被捕获并计数。
-- 服务端 Canvas 渲染最多 2 路并发；单次卡片请求总预算默认 25s（`CARD_TIMEOUT_MS`），覆盖槽位等待、解析/翻译、媒体抓取/节点准备与编码，超时释放槽位并返回 `CARD_TIMEOUT`。
-- 读接口每 IP 60 桶 / 120 每分钟；卡片上传同源 + 每 IP 5 次/分钟。
+- HTTP 服务：`ReadHeaderTimeout=5s`、`ReadTimeout=30s`、`WriteTimeout=0`（冷解析和视频流可能超长）、`IdleTimeout=90s`；优雅退出 10s。
+- Telegram 更新由三个固定 worker 池消费（见上），队列满 503；单条 240s 截止；panic 捕获并计入失败指标。
+- 服务端 Canvas 渲染最多 2 路并发，单次卡片请求总预算默认 25s（`CARD_TIMEOUT_MS`），覆盖槽位等待、解析/翻译、媒体抓取/节点准备与编码；超时释放槽位并返回 `CARD_TIMEOUT`。同一缓存键单飞且后台任务从首个调用者取消中分离（`context.WithoutCancel`），调用者超时仍会等待后台清理后再返回；上游媒体抓取并发为 4。
+- `/api/tweet` 每 IP 令牌桶：容量 60、补充 120 次/分钟；卡片上传：同源校验 + 每 IP 5 次/分钟；Admin 登录与测试另有独立 per-IP/全局限流。`/api/card` GET、`/api/img`、`/api/video`、`/api/hls` 不做限流，避免 Telegram 抓媒体时被 429 丢弃。
+- Provider 保存由 store 互斥串行化，读取走不可变快照；文件原子替换并保留 `.bak`。每次翻译/测试按当前快照解析链；每个 Provider 最多 `max_attempts` 次（默认 2、上限 5）、每次受 `timeout_ms` 与请求预算约束，按 `error_class` 决定重试/回退（auth/client_error 不重试，429/408/5xx/网络/输出/响应错误可重试，回退 Provider 重试带 200/500ms + 抖动退避）。revision 变化时 Translator 取消旧翻译 flight、Service 取消旧 Full flight，旧文章翻译结果按 revision 丢弃且不写缓存；旧结果既不返回也不缓存，新请求自动基于新 revision 重试。
 
 ## 媒体管线
 
-图片/视频代理只允许配置的 HTTPS 主机（默认 pbs.twimg.com、video.twimg.com、i.ytimg.com 等），最多 4 次重定向；图片类型白名单；上游失败先重试一次，仍失败返回 502 且不缓存，不再返回纯色占位。图片代理保留 15s 总超时；视频代理使用独立流式 client（无总超时，保留 Dial/TLS/ResponseHeaderTimeout 与请求 ctx 取消），支持 Range/206；HLS 分片重写回本站。
-
-## 可观测性
-
-- 结构化日志（`LOG_LEVEL`、`LOG_FORMAT`），Telegram 日志带 `trace_id`，与消息里的 `#编号` 对应；`GET /api/trace/{id}` 返回内存事件（400 条 × 128 事件环形有界）。
-- 上游请求/回退写入调用方 trace：`upstream-request` 记录镜像/端点分类、attempts、status、outcome、duration；`upstream-hedge`/`upstream-fallback` 记录触发原因；`upstream-status`/`upstream-article` 记录最终结果。事件不包含 URL、查询串、key、正文或文章 id。quick 解析的后台 full 复用原 trace id（独立 2 分钟超时），补全阶段写入 `full`/`background-full` 及 `translate` 事件。
-- `GET /api/health`：构建号、卡片就绪、webhook 状态、更新队列深度，并新增 `ready`、`degraded`、`degradedReasons`。`ok` 始终为 `true`（HTTP 200 存活探针，兼容现有监控）；`ready` 等价于卡片渲染器就绪；`degraded` 在卡片未就绪、webhook 设置/查询失败、webhook 回报 `last_error` 非 `none` 或部署日志失败时为 `true`，对应原因写入 `degradedReasons`（`card_not_ready`、`telegram_webhook_failed`、`telegram_webhook_error`、`deploy_log_failed`）；`disabled`/`skipped` 等显式未配置状态不算降级。
-- `GET /metrics`：Prometheus 文本，包含更新入队/丢弃/完成/失败、webhook/inline/chosen 队列深度、卡片并发/完成/失败/超时，以及固定 label 的 `xpost_upstream_failures_total{op,reason}`（op=`status|article`，reason=`not_found|timeout|canceled|error`）与 `xpost_translate_failures_total{stage,reason}`（stage=`tweet|quote|article`）。所有 label 组合始终输出（含 0），不随输入增长。
-- 无外部 metrics/告警系统，需靠平台日志与健康检查。
+- 图片/视频代理只允许 HTTPS 且主机在 `IMAGE_PROXY_HOSTS`（默认 `pbs.twimg.com`、`abs.twimg.com`、`video.twimg.com`、`twimg.com`、`i.ytimg.com`，支持子域），重定向上限 4 次且必须仍为 HTTPS/白名单主机；客户端拨号超时 5s、TLS 8s、响应头 10s。
+- **图片**：每候选最多 2 次尝试，5xx、网络错误、读取失败或超过 8 MiB 会重试；4xx 或类型不符放弃该候选；带 `page` 时解码/切片失败直接返回 502，不再重试；`i.ytimg.com` 的 `maxresdefault.jpg` 失败或缺失会回退 `mqdefault.jpg`；单图上限 8 MiB、Content-Type 白名单（PNG/JPEG/GIF/WebP/AVIF）；总超时 15s。支持旧链接 `page` 按 1.8:1 切片。失败返回 502/504 且 `Cache-Control: no-store`，不返回占位图；成功响应带 `Content-Length`、`Cache-Control: public, max-age=604800, immutable`。
+- **视频**：独立流式 client（`Timeout=0`，保留传输层超时与请求 ctx 取消），透传 Range/206、`Content-Range`、`Content-Length`、`Accept-Ranges`、`ETag`，响应 `Cache-Control: public, max-age=86400`。
+- **HLS**：处理器上下文 30s，但复用 `UpstreamClient`（生产默认总超时 15s），默认实际上限 15s；响应最多 2 MiB；若需 30s 应单独配置 client。把 m3u8 中分片行与 `URI="..."` 重写为 `/api/hls?u=...`，响应 `Cache-Control: no-store`。
+- 卡片渲染器下载头像/媒体/封面最多 4 并发，遵守渲染 ctx deadline；媒体字节不跨请求缓存，仅失败目标在单例 Renderer 内按 host/目标记 5 分钟失败冷却。
 
 ## 导出卡
 
-- 浏览器主路径：`public/tweet.js` Canvas 3× 输出，PNG/JPEG/分页。
-- 服务端兜底：`internal/card` 1080px 宽、动态高度，多语言字体，供冷链接与机器人首图。
-- `/api/card/:id` GET/HEAD 读缓存，未命中单飞渲染；`?cover=1` 返回 16:9 预览；POST 接收浏览器导出的 PNG/JPEG（≤8MB）。
+- 浏览器主路径：`public/tweet.js` Canvas 输出 PNG/JPEG；上传到 `POST /api/card/:id` 仅写默认 web 卡内存缓存，不会覆盖 Telegram 专用卡。
+- 服务端兜底：`internal/card` 输出 1080px 宽、动态高度（≤6000px），PingFang Medium/Semibold + 多语言 fallback，支持 RTL、X 矢量尾注图标、透明反色二维码、链接/文章面板；PNG 超过 1.5MB 或高度超限时整体缩放保留比例。独立纯图帖（无附加块且媒体 ≤3）等比横排原图；独立帖媒体总数 >3 时不画媒体，按类型提示查看折叠回复/原帖；带父帖/引用的多图不在卡片重复展示。
+- `/api/card/:id` 支持 `?cover=1`（顶部 1080×566 封面，底部渐隐）、`?telegram=album`、`?noFold=1`、`?panel=link&root=` 与线程视图 flags；各策略独立缓存键。
+
+## 可观测性
+
+- 结构化日志：`LOG_LEVEL`（默认 `info`）、`LOG_FORMAT`（`json|text`），每条带解析上下文的日志包含 `trace_id`；HTTP 访问日志只写 method/path/status/duration，不写 query；错误路径不记录正文/链接/密钥。
+- Trace：`internal/trace` 在进程内存保留最近 400 条 trace、每条 128 个事件环形缓冲，单事件 detail 截断 600 字符；`GET /api/trace/{id}` 返回 `id/events/summary`，私有事件清空 detail。上游 `upstream-request`/`upstream-hedge`/`upstream-fallback`/`upstream-status`/`upstream-article` 记录镜像、端点、attempts、status、outcome、duration，不含 URL/查询串/key/正文/文章 id。网页 quick 的后台 full 复用原 trace id（独立 2 分钟超时），写入 `full`/`background-full`/`translate` 等事件。Provider 翻译的 `translate` 事件记录 `group_id/group_name/provider_id/provider_name/attempt/max_attempts/error_class/duration_ms/outcome/fallback` 及全链失败摘要，Provider 名/摘要经快照密钥脱敏。
+- Health：`GET /api/health` 的 `ok` 始终为 `true`（HTTP 200 存活）；`ready` 等价于 `cardReady`；`degraded` 在卡片未就绪、webhook 设置/查询失败、webhook `last_error` 非空且非 `none`/`<nil>`、部署日志失败时为 `true`，原因写入 `degradedReasons`；`last_error_message` 缺失按 `none` 处理。`disabled`/`skipped` 等显式未配置状态不算降级。
+- Metrics：`GET /metrics` 输出固定集合（含 0 序列）：更新入队/丢弃/完成/失败/in-flight、三个队列深度、卡片排队/等槽超时/活跃/完成/失败、固定 label 的 `xpost_upstream_failures_total{op,reason}`（`op=status|article`）与 `xpost_translate_failures_total{stage,reason}`（`stage=tweet|quote|article`，`reason=not_found|timeout|canceled|error`）；翻译回退新增 `xpost_translate_attempts_total`、`xpost_translate_success_total`、`xpost_translate_provider_failures_total`、`xpost_translate_fallbacks_total`、`xpost_translate_cooldown_skips_total` 及按有界错误类别出现的 `xpost_translate_provider_failures_by_class_total{error_class}`。
+- 部署完成消息（`sendDeployLog`）由应用启动时发送，包含公网地址、完整的 `<PUBLIC_BASE>/admin/providers` 管理页地址与 build；未配置管理员环境变量时在该行注明返回 404。`/api/health.deployLog` 只暴露发送状态，不暴露消息正文。
+- 无外部 metrics/告警系统，依赖平台日志、`/api/health` 与 `/metrics`。
 
 ## 错误处理
 
-上游 404→404，其他失败→502，参数错误→400；图片失败→502（不缓存）；webhook 校验失败→401，队列满→503；Telegram 发送失败写日志并按降级链重试。
+- 普通 API 错误 JSON 为 `{"error":{"code","message"}}`；Admin API 错误为 `{"error":{"code","category","durationMs","problems?}}`（管理页 HTML 自身为静态壳，缺少资源/方法错误返回普通 JSON）。
+- 翻译全链失败返回 `all_providers_failed` 及按 Group/Provider 的 attempts/error_class 摘要，不含 key/URL/正文；管理页整链测试复用同一引擎并以 HTTP 200 `ChainTestResult` 返回成功或 `ok:false`（`code=CHAIN_TEST_FAILED`、`errorClass=all_providers_failed`）加逐 attempt 结果；仅存储不可用或未注入 ChainTester 时返回 503。
+- 上游 404→404 `TWEET_NOT_FOUND`，其他失败→502 `TWEET_FAILED`，超时→504 `TWEET_TIMEOUT`；参数错误→400；卡片超时→504 `CARD_TIMEOUT`、取消→503、失败→502、不存在→404；图片上游失败→502/504 且不缓存；webhook 校验失败→401、队列满→503；Telegram 发送失败写日志并按多档降级变体重试（媒体/卡片/纯文本逐级回退）。
+- 历史旧文档中的 202 刷新页、磁盘卡片缓存、图片占位图、独立清键盘请求、多组未实现的媒体/卡片限流均不属于当前 Go 实现。
+
+## 当前边界
+
+- Provider 分组回退链/ChainTester、Admin API 与 AI Provider 独立管理页均已接入；Provider revision 变化时翻译缓存、冷却状态与挂起请求按版本隔离，旧结果不写回新版本。
+- 单实例运行：内存缓存、队列、trace 与 Admin 会话不跨实例共享；旧 Node 参考实现不参与生产。

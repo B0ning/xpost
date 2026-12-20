@@ -1,5 +1,7 @@
 # 服务端导出卡渲染引擎重构设计
 
+> **历史设计稿（Node 时期）**：文中 Node/Telegraph 渲染与磁盘缓存方案仅为当时设计背景，已被 Go `internal/card` + 内存缓存实现取代。当前架构与测试见 [文档索引](../README.md)、[architecture.md](../architecture.md)、[testing.md](../testing.md)。
+
 > 状态：设计稿，未落地。范围：`lib/server-card.js`、`server.js` 卡片端点/缓存、`lib/telegraph.js` 上传、`lib/telegram.js` inline、`lib/page.js` / `lib/article-page.js` 预览。
 > 约束：Cloady 1GB 内存 / 0.5 CPU / Node 20，`scripts/deploy.mjs:196-210` 明确禁止 >1GB；本文只做设计，不改业务代码、不部署、不调用生产写接口。
 > 测试与视觉回归的完整体系见 `docs/design/render-test-harness.md`，本文只定义渲染引擎相关的验收项。

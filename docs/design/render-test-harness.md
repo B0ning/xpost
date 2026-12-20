@@ -1,5 +1,7 @@
 # 渲染引擎测试、基准与视觉回归体系
 
+> **历史设计稿（Node 时期）**：文中 `server.js`/`lib/`、`data/cards` 与旧渲染/Telegraph 流程均为当时背景，部分未落地并已被 Go 实现取代。当前测试与实现见 [文档索引](../README.md)、[testing.md](../testing.md)、[architecture.md](../architecture.md)。
+
 > 状态：设计稿，尚未落地。  
 > 范围：只定义测试资产、基准方法、验收阈值与迁移步骤；**不修改业务代码，不部署，不调用生产写接口**。  
 > 适用对象：`lib/server-card.js`（1080 服务端兜底卡）、`public/tweet.js`（1620 浏览器导出）、`server.js` 卡片端点与缓存、`lib/page.js` 预览 URL、`lib/telegraph.js` 图片上传、`scripts/deploy.mjs` 部署约束。  
