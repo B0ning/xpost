@@ -105,17 +105,17 @@ flowchart LR
 - 上游 404→404 `TWEET_NOT_FOUND`，其他失败→502 `TWEET_FAILED`，超时→504 `TWEET_TIMEOUT`；参数错误→400；卡片超时→504 `CARD_TIMEOUT`、取消→503、失败→502、不存在→404；图片上游失败→502/504 且不缓存；webhook 校验失败→401、队列满→503；Telegram 发送失败写日志并按多档降级变体重试（媒体/卡片/纯文本逐级回退）。
 - 历史旧文档中的 202 刷新页、磁盘卡片缓存、图片占位图、独立清键盘请求、多组未实现的媒体/卡片限流均不属于当前 Go 实现。
 
-## 下一版设计边界（#46–#47，未实现）
+## 下一版设计边界（#47，未实现）
 
 以下为已定稿设计、尚未实现的行为；当前数据流/边界以本文上文为准：
 
-- **#46 Admin 模型拉取**：新增 `POST /admin/api/providers/{id}/models`，从已保存快照取 BaseURL/APIKey，服务端代理 OpenAI-compatible `GET <base_url>/models`，复用认证/CSRF/Origin/限流/8s 超时/SSRF/错误分类/脱敏/1 MiB 响应上限；不修改 ProviderStore schema/revision，不落库/不写翻译缓存。详见 `docs/design/provider-model-list.md`。
-- **#47 Admin UI**：Admin 采用 only-dark 语义 token/层级/elevation/状态色（保留 XPost 蓝），Read Frog 仅 clean-room 参考（commit `7951ef0`，GPL-3.0，不复制代码/CSS/图标/品牌资产）。#47 增加模型拉取/搜索选择状态机与字段反馈；详见 `docs/design/ui-read-frog-alignment.md`。
+- **#47 Admin UI**：Admin 采用 only-dark 语义 token/层级/elevation/状态色（保留 XPost 蓝），Read Frog 仅 clean-room 参考（commit `7951ef0`，GPL-3.0，不复制代码/CSS/图标/品牌资产）。#47 增加模型拉取/搜索选择状态机（消费已实现的 #46 API）与字段反馈；详见 `docs/design/ui-read-frog-alignment.md`。
 
 ## 当前边界
 
 - Inline `fy` 文本翻译已接入：独立 `fyTranslate` 队列、per-user 限流、译文+原文折叠样式与纯文本降级均按 [telegram-inline-fy.md](./design/telegram-inline-fy.md) 执行。
 - 回复 @BOT 触发 X 解析已接入：群/超级群显式 @BOT、私聊可省略；受支持目标复用现有解析/翻译/卡片；不支持目标统一固定错误且无业务 trace/缓存/上游/翻译/卡片调用，详见 [telegram-reply-trigger.md](./design/telegram-reply-trigger.md)。
+- **Admin 模型拉取 API（#46）**：`POST /admin/api/providers/{id}/models` 从已保存快照取 BaseURL/APIKey，服务端代理 OpenAI-compatible `GET <base_url>/models`，复用认证/CSRF/Origin/限流/8s 超时/SSRF/错误分类/脱敏/1 MiB 响应上限；不修改 ProviderStore schema/revision，不落库/不写翻译缓存。详见 `docs/design/provider-model-list.md`。
 - **公网静态 UI（#48）**：`public/style.css` 的 `:root` 直接定义 only-dark 语义 token（中性分层背景/表面/边框、XPost 蓝、状态色、elevation、focus-visible），HTML 固定 `data-theme="dark"`/`color-scheme: only dark`，无浅色分支/主题切换；保留首页居中输入、解析页 PC 双栏 sticky 二维码、手机 QR 前置/底部固定操作栏/≥44px 触控、媒体完整展示、查看器/导出预览、深底浅色二维码与 OG/播放器页；`test/web-review.e2e.mjs` 运行在 Go-backed `xpostd` 上并断言上述契约与 only-dark token。详见 `docs/design/ui-read-frog-alignment.md` 与 `docs/testing.md`。
 - Provider 分组回退链/ChainTester、Admin API 与 AI Provider 独立管理页均已接入；Provider revision 变化时翻译缓存、冷却状态与挂起请求按版本隔离，旧结果不写回新版本。
 - 单实例运行：内存缓存、队列、trace 与 Admin 会话不跨实例共享；旧 Node 参考实现不参与生产。

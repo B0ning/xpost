@@ -328,6 +328,12 @@ func effectivePort(u *url.URL) string {
 	}
 }
 
+// ModelsURL returns the OpenAI-compatible /models endpoint for a provider base
+// URL. BaseURL validation happens when the provider is saved.
+func ModelsURL(baseURL string) string {
+	return strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/models"
+}
+
 // NewHTTPClient returns a client with the provider redirect policy and an
 // explicit timeout. Callers can further customize the transport if needed.
 func NewHTTPClient(allowPrivate bool, timeout time.Duration) *http.Client {

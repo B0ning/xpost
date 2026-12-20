@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"xpost/internal/provider"
@@ -25,6 +26,27 @@ type updateProvidersRequest struct {
 
 type providerTestRequest struct {
 	Text string `json:"text,omitempty"`
+}
+
+type providerModelsRequest struct{}
+
+func (r *providerModelsRequest) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if fields == nil || len(fields) != 0 {
+		return errors.New("body must be an empty JSON object")
+	}
+	return nil
+}
+
+type providerModelsEntry struct {
+	ID *string `json:"id"`
+}
+
+type providerModelsEnvelope struct {
+	Data *[]providerModelsEntry `json:"data"`
 }
 
 type chainTestRequest struct {
@@ -277,6 +299,116 @@ func (h *Handler) handleProviderTest(w http.ResponseWriter, r *http.Request, sta
 	writeJSON(w, http.StatusOK, h.runProviderTest(r.Context(), snapshot, item, text))
 }
 
+func (h *Handler) handleProviderModels(w http.ResponseWriter, r *http.Request, started time.Time, id string) {
+	if !h.requireJSON(w, r, started) || !h.requireOrigin(w, r, started) {
+		return
+	}
+	session, ok := h.requireSession(w, r, started)
+	if !ok || !h.requireCSRF(w, r, started, session.csrf) {
+		return
+	}
+	snapshot, ok := h.snapshotOrError(w, started)
+	if !ok {
+		return
+	}
+	item, found := snapshot.Provider(id)
+	if !found {
+		writeAPIError(w, http.StatusNotFound, "PROVIDER_NOT_FOUND", "not_found", started)
+		return
+	}
+	var request providerModelsRequest
+	if !h.decodeBody(w, r, &request, true, started) {
+		return
+	}
+	if allowed, wait := h.testLimiter.allow(clientIP(r), h.now().UTC()); !allowed {
+		h.writeRateLimited(w, wait, started)
+		return
+	}
+	result, category := h.runProviderModels(r.Context(), snapshot, item)
+	if category != "" {
+		status := http.StatusBadGateway
+		if category == "timeout" {
+			status = http.StatusGatewayTimeout
+		}
+		writeAPIError(w, status, "MODELS_FETCH_FAILED", category, started)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) runProviderModels(parent context.Context, snapshot *provider.Snapshot, item provider.Provider) (result ProviderModelsResponse, category string) {
+	started := time.Now()
+	result = ProviderModelsResponse{ProviderID: item.ID, Models: make([]string, 0)}
+	defer func() {
+		result.LatencyMS = time.Since(started).Milliseconds()
+		if result.LatencyMS < 0 {
+			result.LatencyMS = 0
+		}
+	}()
+
+	timeout := h.providerModelsTimeout
+	if item.Timeout() > 0 && item.Timeout() < timeout {
+		timeout = item.Timeout()
+	}
+	if timeout <= 0 {
+		timeout = DefaultProviderModelsTimeout
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, provider.ModelsURL(item.BaseURL), nil)
+	if err != nil {
+		return result, "network"
+	}
+	request.Header.Set("Accept", "application/json")
+	if item.APIKey != "" {
+		request.Header.Set("Authorization", "Bearer "+item.APIKey)
+	}
+	client := provider.NewHTTPClient(snapshot.AllowPrivateBase(), timeout)
+	response, err := client.Do(request)
+	if err != nil {
+		return result, classifyProviderError(err, parent, ctx)
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return result, classifyProviderStatus(response.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, int64(MaxProviderModelsResponseBytes)+1))
+	if err != nil {
+		return result, classifyProviderError(err, parent, ctx)
+	}
+	if len(body) > MaxProviderModelsResponseBytes {
+		return result, "invalid_response"
+	}
+
+	var envelope providerModelsEnvelope
+	if err := json.Unmarshal(body, &envelope); err != nil || envelope.Data == nil {
+		return result, "invalid_response"
+	}
+	seen := make(map[string]bool, len(*envelope.Data))
+	for _, entry := range *envelope.Data {
+		if entry.ID == nil {
+			return result, "invalid_response"
+		}
+		id := strings.TrimSpace(*entry.ID)
+		if id == "" || hasControl(id) || utf8.RuneCountInString(id) > provider.MaxModelLength {
+			continue
+		}
+		// Never reflect a configured credential even if an upstream echoes it
+		// back inside a model id.
+		if snapshot.Sanitize(id) != id {
+			continue
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		result.Models = append(result.Models, id)
+	}
+	result.Count = len(result.Models)
+	return result, ""
+}
+
 func (h *Handler) runProviderTest(parent context.Context, snapshot *provider.Snapshot, item provider.Provider, text string) ProviderTestResponse {
 	started := time.Now()
 	result := ProviderTestResponse{ProviderID: item.ID, Model: item.Model}
@@ -462,7 +594,7 @@ func truncateRunes(value string, limit int) string {
 
 func hasControl(value string) bool {
 	for _, r := range value {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return true
 		}
 	}

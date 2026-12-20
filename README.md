@@ -50,6 +50,7 @@ npm install && npm start   # 127.0.0.1:8787
 - 限流与重试：`/api/tweet` 每 IP 令牌桶 60 桶、120 次/分钟，超限返回 429 + `Retry-After`；卡片上传另有同源校验 + 每 IP 5 次/分钟。`/api/card` GET、`/api/img`、`/api/video`/`/api/hls` 不做业务限流，避免 Telegram 抓取媒体时被 429 丢弃。上游镜像 5xx 自动重试一次（404 不重试）。
 - HTTP：`/api/health`、`/api/version`、`/metrics`、`/api/trace/{id}`、`/api/tweet`（quick/full）、`/api/card`（GET/HEAD/POST）、`/api/img`、`/api/video`（Range/206）、`/api/hls`、机器人 OG 页、`/tg/webhook`；可选 AI Provider 独立管理页 `/admin/providers` 与认证 JSON API `/admin/api/*`。
 - AI Provider 管理页：独立页面（不挂首页/解析页导航，`noindex,nofollow`，暗色 PC 双栏/手机单列），可管理 Provider/分组与回退顺序、只写 API Key、执行单 Provider 测试与整链测试。设置管理员环境变量 `ADMIN_PASSWORD`、`PROVIDER_CONFIG_KEY` 与持久卷 `PROVIDER_STORE_PATH` 后登录使用；未配置管理员口令时页面可加载登录壳并提示未启用，`/admin/api/*` 返回 404。整链测试使用当前 Provider 快照和真实回退引擎（隔离临时引擎，不写生产缓存/冷却），返回逐 attempt 的延迟、category 与 errorClass。
+- Provider 模型列表 API：`POST /admin/api/providers/{id}/models` 使用已保存 Provider 的 BaseURL/APIKey 在服务端请求 OpenAI-compatible `<base_url>/models`，返回规范化、去重、保序的模型 ID 列表（空列表也返回 200）；超时取 Provider `timeout_ms` 与 8s 较小值，响应上限 1 MiB，密钥不出服务端；不写 ProviderStore/revision/翻译缓存，与 Admin 测试共享 10/IP/分钟、30 全局/分钟限流。
 - 媒体代理仅允许配置的 HTTPS 主机（`IMAGE_PROXY_HOSTS`），重定向受限且必须保持 HTTPS/白名单主机；图片类型白名单、单图上限 8MB；图片失败返回 502/504 且不缓存，不再返回暗色占位图；无图片代理内存缓存。
 
 ## 结构
@@ -87,11 +88,11 @@ node scripts/deploy.mjs --replace
 - Go 部署的 `build` 是打包内容（`go/`、`public/`、字体等）的稳定 sha256 前 12 位（`go-...`），可用 `BUILD_ID` 覆盖。
 - 部署后校验 `/api/version` 的 `build`；`fixx.cc.cd` 的 TLS 证书仍需单独恢复。
 
-## 下一版设计（#46–#47，未实现）
+## 下一版设计（#47，未实现）
 
-以下为已定稿、待实现的设计文档（#46–#47）；当前行为见“能力”与“主题”：
+以下为已定稿、待实现的设计文档（#47）；当前行为见“能力”与“主题”：
 
-- [#46 Provider 模型拉取 API](docs/design/provider-model-list.md) 与 [#47 Admin UI](docs/design/ui-read-frog-alignment.md)：`POST /admin/api/providers/{id}/models` 服务端代理、模型列表搜索选择，Admin 参考 Read Frog 暗色语义 token/UX（clean-room，GPL-3.0 不复制资产）。
+- [#47 Admin UI](docs/design/ui-read-frog-alignment.md)：Admin 管理页切换为 Read Frog 风格暗色语义 token/UX，并接入已实现的模型拉取 API 与模型搜索选择状态机（clean-room，GPL-3.0 不复制资产）。
 
 ## 文档与验证
 

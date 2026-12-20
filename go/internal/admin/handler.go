@@ -30,9 +30,10 @@ type Handler struct {
 	publicScheme string
 	allowed      map[string]struct{}
 
-	now                 func() time.Time
-	providerTestTimeout time.Duration
-	chainTestTimeout    time.Duration
+	now                   func() time.Time
+	providerTestTimeout   time.Duration
+	providerModelsTimeout time.Duration
+	chainTestTimeout      time.Duration
 
 	mu           sync.Mutex
 	sessions     map[string]*session
@@ -65,17 +66,21 @@ func New(cfg Config) *Handler {
 		now = time.Now
 	}
 	h := &Handler{
-		cfg:                 cfg,
-		allowed:             map[string]struct{}{},
-		now:                 now,
-		providerTestTimeout: cfg.ProviderTestTimeout,
-		chainTestTimeout:    cfg.ChainTestTimeout,
-		sessions:            map[string]*session{},
-		loginLimiter:        newWindowLimiter(LoginPerIPLimit, LoginGlobalLimit, LoginRateWindow),
-		testLimiter:         newWindowLimiter(ProviderTestPerIPLimit, ProviderTestGlobalLimit, ProviderTestRateWindow),
+		cfg:                   cfg,
+		allowed:               map[string]struct{}{},
+		now:                   now,
+		providerTestTimeout:   cfg.ProviderTestTimeout,
+		providerModelsTimeout: cfg.ProviderModelsTimeout,
+		chainTestTimeout:      cfg.ChainTestTimeout,
+		sessions:              map[string]*session{},
+		loginLimiter:          newWindowLimiter(LoginPerIPLimit, LoginGlobalLimit, LoginRateWindow),
+		testLimiter:           newWindowLimiter(ProviderTestPerIPLimit, ProviderTestGlobalLimit, ProviderTestRateWindow),
 	}
 	if h.providerTestTimeout <= 0 {
 		h.providerTestTimeout = DefaultProviderTestTimeout
+	}
+	if h.providerModelsTimeout <= 0 {
+		h.providerModelsTimeout = DefaultProviderModelsTimeout
 	}
 	if h.chainTestTimeout <= 0 {
 		h.chainTestTimeout = DefaultChainTestTimeout
@@ -149,28 +154,33 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleChainTest(w, r, started)
 	default:
-		if id, ok := providerTestID(r.URL.Path); ok {
+		if id, action, ok := providerActionID(r.URL.Path); ok {
 			if r.Method != http.MethodPost {
 				writeMethodNotAllowed(w, started, "POST")
 				return
 			}
-			h.handleProviderTest(w, r, started, id)
+			switch action {
+			case "test":
+				h.handleProviderTest(w, r, started, id)
+			case "models":
+				h.handleProviderModels(w, r, started, id)
+			}
 			return
 		}
 		writeAPIError(w, http.StatusNotFound, "NOT_FOUND", "not_found", started)
 	}
 }
 
-func providerTestID(path string) (string, bool) {
+func providerActionID(path string) (string, string, bool) {
 	const prefix = "/admin/api/providers/"
 	if !strings.HasPrefix(path, prefix) {
-		return "", false
+		return "", "", false
 	}
 	parts := strings.Split(strings.TrimPrefix(path, prefix), "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] != "test" {
-		return "", false
+	if len(parts) != 2 || parts[0] == "" || (parts[1] != "test" && parts[1] != "models") {
+		return "", "", false
 	}
-	return parts[0], true
+	return parts[0], parts[1], true
 }
 
 func (h *Handler) setSecurityHeaders(w http.ResponseWriter) {

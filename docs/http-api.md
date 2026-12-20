@@ -36,7 +36,7 @@
 | GET/HEAD | `/admin/providers`（及 `/admin/providers/`） | AI Provider 独立管理页外壳（公开可加载登录壳、无 Provider 数据、`noindex,nofollow`；未配置管理员口令时提示未启用） |
 | GET/HEAD | `/admin/providers.js`, `/admin/providers.css` | 管理页静态资源（`no-cache`、`noindex,nofollow`、`nosniff`） |
 | GET | `/admin/api/session`, `/admin/api/providers` | Admin 会话与 Provider 配置（见下） |
-| POST | `/admin/api/login`, `/admin/api/logout`, `/admin/api/providers/{id}/test`, `/admin/api/chain/test` | Admin 登录与测试接口 |
+| POST | `/admin/api/login`, `/admin/api/logout`, `/admin/api/providers/{id}/test`, `/admin/api/providers/{id}/models`, `/admin/api/chain/test` | Admin 登录、测试与模型拉取接口 |
 | PUT | `/admin/api/providers` | 保存 Provider 配置（revision/If-Match） |
 
 路径中的 `{name}` 变体为历史链接兼容，处理器仍只读取查询参数 `u`。
@@ -210,7 +210,7 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 | 推文读取 | 60 桶容量，120 次/分钟补充 | `GET /api/tweet`（按 IP） |
 | 卡片上传 | 5 次/分钟 + 同源校验 | `POST /api/card/{id}`（按 IP） |
 | Admin 登录 | 5 次/5 分钟/IP，20 次/5 分钟全局 | `POST /admin/api/login` |
-| Admin Provider/Chain 测试 | 10 次/分钟/IP，30 次/分钟全局 | `POST /admin/api/providers/{id}/test`、`POST /admin/api/chain/test` |
+| Admin Provider/Chain 测试与模型拉取 | 10 次/分钟/IP，30 次/分钟全局（共享配额） | `POST /admin/api/providers/{id}/test`、`POST /admin/api/providers/{id}/models`、`POST /admin/api/chain/test` |
 | Inline `fy` 文本翻译 | 默认 6 次/分钟/Telegram 用户（`from.id`） | `chosen_inline_result`（inline 预览只检查不消费；`TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN` 可调） |
 
 HTTP API 超限统一返回 `429 RATE_LIMITED` + `Retry-After`（单位秒，至少 1）；Telegram inline `fy` 超限按上文返回固定提示/错误消息，不调用 Provider。`/api/card` GET、`/api/img`、`/api/video`、`/api/hls` 故意不做业务限流，避免 Telegram 抓取媒体时被 429 丢弃。
@@ -329,6 +329,17 @@ HTTP API 超限统一返回 `429 RATE_LIMITED` + `Retry-After`（单位秒，至
 - 始终返回 HTTP 200 和脱敏结果：`{ok, providerId, model, latencyMs, code, category}`；`ok=true` 时 `code:"OK"`/`category:"ok"`；失败 `code:"PROVIDER_TEST_FAILED"`，`category` 为 `auth`（401/403）、`rate_limited`（429）、`http_error`（其它非 2xx）、`timeout`、`canceled`、`network`、`invalid_response`（非法 JSON、无非空 choices 或响应过大）。
 - 不返回上游响应正文、URL 或 key。受测试限流（10/IP/分钟、30 全局/分钟）。
 
+#### `POST /admin/api/providers/{id}/models`
+
+要求登录、CSRF、同源、JSON（`Content-Type: application/json`，可带 charset）。请求体可空或 `{}`；未知字段、非法 JSON、数组/非对象按 `400 INVALID_JSON` 拒绝，超过 64 KiB 返回 `413 BODY_TOO_LARGE`；仅接受 POST，其它方法 `405 METHOD_NOT_ALLOWED` + `Allow: POST`。Provider 不存在返回 `404 PROVIDER_NOT_FOUND`；存储错误返回 `503`（`STORE_KEY_MISSING`/`STORE_CORRUPT`/`STORE_INVALID`/`STORE_UNAVAILABLE`）。
+
+- 从当前 Provider 快照读取已保存 Provider（不回显 API key）；对 `<base_url>/models` 发一次 OpenAI-compatible `GET`，`Accept: application/json`；仅在已保存 `APIKey` 非空时发送 `Authorization: Bearer <key>`。超时取 Provider `timeout_ms` 与 8s 的较小值，使用 `provider.NewHTTPClient`（HTTPS/私网/链路本地/同源重定向策略），不重试。
+- 上游响应体最多读取 1 MiB：仅接受 JSON 对象且 `data` 为数组（缺失/非数组/非法 JSON/项缺少字符串 `id`/超限均为 `invalid_response`）；`data:[]` 返回成功空列表。`models` 按 `data[].id` 原顺序：`TrimSpace`，丢弃空/控制字符/超过 200 rune/与已配置密钥冲突的项，去重并保留首次出现；不返回 `owned_by`/`created` 等字段。
+- 成功返回 `200`（`Content-Type: application/json; charset=utf-8`，带 `Cache-Control: no-store` 等 Admin 安全头）：
+  `{"providerId":"p1","models":["gpt-4o-mini","deepseek-chat"],"count":2,"latencyMs":123}`；空列表为 `"models":[]`、`"count":0`。
+- 错误沿用 Admin error envelope：上游 401/403 → `502 MODELS_FETCH_FAILED` + `auth`；上游 429 → `502 MODELS_FETCH_FAILED` + `rate_limited`；其它非 2xx → `502` + `http_error`；超时 → `504` + `timeout`；取消/网络/连接/重定向拒绝 → `502` + `canceled`/`network`；非法/超限响应 → `502` + `invalid_response`；请求过频 → `429 RATE_LIMITED` + `Retry-After`（与 Provider 测试/整链测试共享 10/IP/分钟、30 全局/分钟配额）。错误不包含上游响应体、URL、API key 或 Provider 名称。
+- 每次请求只读当前快照，不修改 ProviderStore、schema 或 revision，不落盘、不写翻译缓存/冷却/卡片缓存，也不做服务端模型列表缓存。
+
 #### `POST /admin/api/chain/test`
 
 要求登录、CSRF、同源、JSON；请求体 `{"text":"..."}` 必填、1–500 字符、禁止控制字符。
@@ -339,12 +350,11 @@ HTTP API 超限统一返回 `429 RATE_LIMITED` + `Retry-After`（单位秒，至
 - 每个 attempt 含 `groupId`、`providerId`、`ok`、`latencyMs`、`category`、`errorClass`（失败时）；`category` 由错误类别映射：`auth`、`rate_limited`、`timeout`、`canceled`、`network`、`invalid_response`（`invalid_output`/`invalid_response`）、`http_error`（`client_error`/`server_error`）、`ok` 或 `error`。原始错误类别集合：`timeout|canceled|network|rate_limited|auth|client_error|server_error|invalid_output|invalid_response|other`。错误类别与输出均经快照密钥脱敏，不包含 key、URL 查询串、原文或上游响应正文。
 - 错误：`504 CHAIN_TEST_TIMEOUT`、`502 CHAIN_TEST_CANCELED`、`502 CHAIN_TEST_FAILED`（不泄露底层错误文本）。
 
-## 下一版设计接口（#46–#47，未实现）
+## 下一版设计接口（#47，未实现）
 
 > 当前路由与行为以本文上文为准；以下为设计定稿、尚未实现的接口/行为，详见对应设计文档。
 
-- **#46 `POST /admin/api/providers/{id}/models`**：要求登录、CSRF、同源、JSON（空 body 或 `{}`）；只使用已保存 Provider 快照的 BaseURL/APIKey，服务端请求 `<base_url>/models`（OpenAI-compatible），超时 `min(provider.timeout_ms, 8s)`，响应上限 1 MiB，不重试；不修改 ProviderStore/revision，不写翻译缓存。成功 `200 {"providerId","models":[...],"count","latencyMs"}`；错误沿用 Admin error envelope（`MODELS_FETCH_FAILED` + category、`PROVIDER_NOT_FOUND`、持久化 503、限流 429；上游 429 固定映射 `502 MODELS_FETCH_FAILED`/`rate_limited`）。完整契约/错误表见 [design/provider-model-list.md](./design/provider-model-list.md)。
-- **#47 Admin UI**：`/admin/providers` 增加模型拉取/搜索选择状态机，并采用 only-dark 语义 token/层级（Read Frog clean-room 参考，见 [design/ui-read-frog-alignment.md](./design/ui-read-frog-alignment.md)）。
+- **#47 Admin UI**：`/admin/providers` 增加模型拉取/搜索选择状态机，并采用 only-dark 语义 token/层级（Read Frog clean-room 参考，见 [design/ui-read-frog-alignment.md](./design/ui-read-frog-alignment.md)）；模型拉取后端契约见上方的 `POST /admin/api/providers/{id}/models` 与 [design/provider-model-list.md](./design/provider-model-list.md)。
 
 ## Legacy Node 说明
 
