@@ -57,7 +57,7 @@
 | `degradedReasons` | 数组，可能含 `card_not_ready`、`telegram_webhook_failed`、`telegram_webhook_error`、`deploy_log_failed` |
 | `deployLog` | 部署日志发送状态：`skipped`、`skipped: already sent`、`sending`、`sent`、`waiting for public base`、`failed: ...`、`unknown` |
 | `telegramWebhook` | webhook 配置状态：`disabled`、`set failed: ...`、`set ok; info failed: ...`、`url=... pending=... last_error=...`、`unknown` |
-| `updateQueue`、`inlineQueue`、`chosenQueue` | 三个 Telegram 更新队列当前等待深度 |
+| `updateQueue`、`inlineQueue`、`chosenQueue`、`fyTranslateQueue` | 四个 Telegram 更新队列当前等待深度 |
 
 降级判断：
 
@@ -70,7 +70,7 @@
 
 Prometheus 文本（`text/plain; version=0.0.4`）。固定 label 组合始终输出（含 0）；翻译 Provider 按错误类别的序列在首次失败后出现，label 集合固定有界：
 
-- 更新队列：`xpost_updates_queued_total`、`xpost_updates_dropped_total`、`xpost_updates_done_total`、`xpost_updates_failed_total`、`xpost_updates_in_flight`、`xpost_webhook_queue_depth`、`xpost_inline_queue_depth`、`xpost_chosen_queue_depth`
+- 更新队列：`xpost_updates_queued_total`、`xpost_updates_dropped_total`、`xpost_updates_done_total`、`xpost_updates_failed_total`、`xpost_updates_in_flight`、`xpost_webhook_queue_depth`、`xpost_inline_queue_depth`、`xpost_chosen_queue_depth`、`xpost_fy_translate_queue_depth`
 - 卡片渲染：`xpost_cards_queued_total`、`xpost_card_wait_timeouts_total`、`xpost_cards_active`、`xpost_cards_done_total`、`xpost_cards_failed_total`
 - 上游失败：`xpost_upstream_failures_total{op,reason}`（`op=status|article`，`reason=not_found|timeout|canceled|error`）
 - 翻译失败：`xpost_translate_failures_total{stage,reason}`（`stage=tweet|quote|article`，`reason` 同上）
@@ -174,15 +174,17 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 - 必须配置 `TELEGRAM_BOT_TOKEN`；头部 `x-telegram-bot-api-secret-token` 必须等于 `sha256(TELEGRAM_BOT_TOKEN)`（十六进制小写）；缺失/不匹配/未配置 token 返回 `401 UNAUTHORIZED`。
 - 最多读取 1 MiB 请求体，JSON 解析失败返回 `400 BAD_REQUEST`。按 update 类型入队：
   - `inline_query`、`callback_query` → 快速队列（4 workers / 64 容量）
-  - `chosen_inline_result` → chosen 队列（2 workers / 32 容量）
+  - 非 `fy` 的 `chosen_inline_result` → chosen 队列（2 workers / 32 容量）
+  - 显式 `fy` 的 `chosen_inline_result`（`query` 以 `fy` 开头或 `result_id` 以 `xpost-t` 开头）→ 独立 `fyTranslate` 队列（默认 2 workers / 32 容量，环境变量可调）
   - `message` 及其它 → 普通队列（4 workers / 64 容量）
 - 入队成功立即返回 `200` 文本 `ok`；队列满返回 `503 BUSY` + `Retry-After: 1`（让 Telegram 重试），不吞掉更新。worker 同步执行单条 update，兜底 240s 截止时间并捕获 panic。
 - 同一 `update_id` 与同一用户消息（`chat_id:message_id`）有内存去重，避免 Telegram 重试产生重复占位/结果。
 
 支持的 update 行为：
 
-- `inline_query`：立即返回进度候选（12% 进度条 + `via` 灰色 footer + 追踪码），不等待上游解析；候选临时附带 url 按钮「查看原帖」，用于让 Telegram 在选中后提供 `inline_message_id`。状态类候选会预热 `thumbnail_url` 为对应导出卡 URL（`-p` 用普通卡，其余用 Telegram 专辑卡）。查询 ≥256 字符时返回「评论过长，改用私聊回复」提示候选；无效/空查询返回空结果。
-- `chosen_inline_result`：自动开始解析并进入 chosen 队列；选中后无需点击按钮。临时「查看原帖」按钮由首次内容编辑携带的空 `reply_markup` 一并清除（不再单独发起清键盘请求）；解析慢时先更新进度，最终写入 Rich Message；快速命中直接写最终结果。重复/过期结果有去重。
+- `inline_query`：X 链接解析候选立即返回进度候选（12% 进度条 + `via` 灰色 footer + 追踪码），不等待上游解析；候选临时附带 url 按钮「查看原帖」，用于让 Telegram 在选中后提供 `inline_message_id`。状态类候选会预热 `thumbnail_url` 为对应导出卡 URL（`-p` 用普通卡，其余用 Telegram 专辑卡）。查询 ≥256 字符时返回「评论过长，改用私聊回复」提示候选；无效/空查询返回空结果。
+- `inline_query` 的 `fy` 文本翻译（大小写不敏感，边界 `fy` 后需空白或结束）：立即返回固定「翻译为中文」占位候选 + 临时 noop 键盘（`fy:noop`），不调用翻译 Provider、不生成导出卡；空文本返回用法提示，整条 query ≥256 字符返回缩短提示，超过 per-user 限流（默认 6/分钟）返回限流提示候选。
+- `chosen_inline_result`：X 结果自动开始解析并进入 chosen 队列；选中后无需点击按钮。临时「查看原帖」按钮由首次内容编辑携带的空 `reply_markup` 一并清除（不再单独发起清键盘请求）；解析慢时先更新进度，最终写入 Rich Message；快速命中直接写最终结果。`fy` 结果在独立 `fyTranslate` 队列中重新校验 query 边界/hash/长度后调用现有 Translator；成功渲染译文可见 + `<details><summary>点击查看原文</summary>` 原文折叠（原文=译文只显示一份；无导出卡、无 via、成功无 #trace；Rich 被拒降级纯文本），失败/限流为固定错误 + #trace（不泄露原文/key）。重复/过期结果有去重。
 - `callback_query`：先 `answerCallbackQuery`；支持旧消息按钮恢复（含追问评论 token），使用 quiet 模式直接写最终结果；非法或无 `inline_message_id` 忽略。
 - `message`：`/start`、`/help` 返回使用说明；回复机器人已送达的富文本消息视为长评论（最多 3000 字，随后删除用户回复消息并入富文本）；普通链接/纯 ID 消息先发 12% 占位再解析并更新为 Rich Message，支持 `-f`/`-s`/`-t`/`-T` 等参数；解析失败发送带追踪码的错误消息。
 
@@ -207,8 +209,9 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 | 卡片上传 | 5 次/分钟 + 同源校验 | `POST /api/card/{id}`（按 IP） |
 | Admin 登录 | 5 次/5 分钟/IP，20 次/5 分钟全局 | `POST /admin/api/login` |
 | Admin Provider/Chain 测试 | 10 次/分钟/IP，30 次/分钟全局 | `POST /admin/api/providers/{id}/test`、`POST /admin/api/chain/test` |
+| Inline `fy` 文本翻译 | 默认 6 次/分钟/Telegram 用户（`from.id`） | `chosen_inline_result`（inline 预览只检查不消费；`TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN` 可调） |
 
-超限统一返回 `429 RATE_LIMITED` + `Retry-After`（单位秒，至少 1）。`/api/card` GET、`/api/img`、`/api/video`、`/api/hls` 故意不做业务限流，避免 Telegram 抓取媒体时被 429 丢弃。
+HTTP API 超限统一返回 `429 RATE_LIMITED` + `Retry-After`（单位秒，至少 1）；Telegram inline `fy` 超限按上文返回固定提示/错误消息，不调用 Provider。`/api/card` GET、`/api/img`、`/api/video`、`/api/hls` 故意不做业务限流，避免 Telegram 抓取媒体时被 429 丢弃。
 
 ## 管理页与管理 API（`/admin/*`）
 
@@ -334,12 +337,12 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 - 每个 attempt 含 `groupId`、`providerId`、`ok`、`latencyMs`、`category`、`errorClass`（失败时）；`category` 由错误类别映射：`auth`、`rate_limited`、`timeout`、`canceled`、`network`、`invalid_response`（`invalid_output`/`invalid_response`）、`http_error`（`client_error`/`server_error`）、`ok` 或 `error`。原始错误类别集合：`timeout|canceled|network|rate_limited|auth|client_error|server_error|invalid_output|invalid_response|other`。错误类别与输出均经快照密钥脱敏，不包含 key、URL 查询串、原文或上游响应正文。
 - 错误：`504 CHAIN_TEST_TIMEOUT`、`502 CHAIN_TEST_CANCELED`、`502 CHAIN_TEST_FAILED`（不泄露底层错误文本）。
 
-## 下一版设计接口（#43–#48，未实现）
+## 下一版设计接口（#45–#48，未实现）
 
 > 当前路由与行为以本文上文为准；以下为设计定稿、尚未实现的接口/行为，详见对应设计文档。
 
 - **#46 `POST /admin/api/providers/{id}/models`**：要求登录、CSRF、同源、JSON（空 body 或 `{}`）；只使用已保存 Provider 快照的 BaseURL/APIKey，服务端请求 `<base_url>/models`（OpenAI-compatible），超时 `min(provider.timeout_ms, 8s)`，响应上限 1 MiB，不重试；不修改 ProviderStore/revision，不写翻译缓存。成功 `200 {"providerId","models":[...],"count","latencyMs"}`；错误沿用 Admin error envelope（`MODELS_FETCH_FAILED` + category、`PROVIDER_NOT_FOUND`、持久化 503、限流 429；上游 429 固定映射 `502 MODELS_FETCH_FAILED`/`rate_limited`）。完整契约/错误表见 [design/provider-model-list.md](./design/provider-model-list.md)。
-- **#44/#45 `/tg/webhook` 设计行为**：`inline_query` 的 `fy` 文本翻译仅立即返回占位候选，`chosen_inline_result` 由 `queueFor` 在 chosen 分支先识别 `fy` 并直接投递独立 `fyTranslate` 队列（绕过现有 `chosen` 2/32，满 503）异步翻译并编辑；回复 @BOT 仅检测被回复纯文本消息中恰好一个受支持 X 链接并复用现有解析/翻译；回复触发/被回复目标不支持（含非 X/空/多链接/媒体/caption/相册/转发/频道/服务/机器人消息）时统一固定错误且不做解析/下载/上游/翻译/缓存/业务 trace，非回复 service update 忽略。群/超级群必须显式 @BOT，私聊可省略；不扩展 `channel_post`。详见 [design/telegram-inline-fy.md](./design/telegram-inline-fy.md) 与 [design/telegram-reply-trigger.md](./design/telegram-reply-trigger.md)。
+- **#45 `/tg/webhook` 设计行为**：回复 @BOT 仅检测被回复纯文本消息中恰好一个受支持 X 链接并复用现有解析/翻译；回复触发/被回复目标不支持（含非 X/空/多链接/媒体/caption/相册/转发/频道/服务/机器人消息）时统一固定错误且不做解析/下载/上游/翻译/缓存/业务 trace，非回复 service update 忽略。群/超级群必须显式 @BOT，私聊可省略；不扩展 `channel_post`。详见 [design/telegram-reply-trigger.md](./design/telegram-reply-trigger.md)。
 - **#47/#48 UI**：`/admin/providers` 增加模型拉取/搜索选择状态机；公网解析页采用 only-dark 语义 token/层级改造，保留现有功能/布局/E2E 契约（Read Frog clean-room 参考，见 [design/ui-read-frog-alignment.md](./design/ui-read-frog-alignment.md)）。
 
 ## Legacy Node 说明

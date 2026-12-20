@@ -835,6 +835,109 @@ const (
 	mediaCaptionRunes = 100
 )
 
+// TextTranslationFoldSummary is the native <details> label that keeps the
+// source folded under the visible translation.
+const TextTranslationFoldSummary = "点击查看原文"
+
+const (
+	textTranslationTruncatedHTML  = `<p><i>内容过长，已截断</i></p>`
+	textTranslationTruncatedPlain = "\n\n（内容过长，已截断）"
+	textTranslationPlainMaxRunes  = 4096
+)
+
+// BuildTextTranslation renders a translated plain-text message: the
+// translation is visible, the source is folded behind a <details> block, and
+// no export card, via link, or trace id is attached. HTML is escaped and
+// paragraphs follow the same rules as the rest of the rich renderer.
+func BuildTextTranslation(source, translation string) string {
+	source = strings.TrimSpace(source)
+	translation = strings.TrimSpace(translation)
+	if translation == "" {
+		translation = source
+	}
+	same := translation == source
+	render := func(visible, original string, truncated bool) string {
+		var out strings.Builder
+		out.WriteString(formattedLines(visible))
+		if truncated {
+			out.WriteString(textTranslationTruncatedHTML)
+		}
+		if !same {
+			out.WriteString(`<details><summary>` + TextTranslationFoldSummary + `</summary>`)
+			out.WriteString(formattedLines(original))
+			out.WriteString(`</details>`)
+		}
+		return out.String()
+	}
+	document := render(translation, source, false)
+	if richFits(document) {
+		return document
+	}
+	if !same {
+		// Give the folded source the first chance to yield: it is secondary
+		// content, so a small translation should stay intact when the original
+		// is what pushed the document over a limit.
+		fitted := fitRenderedText(source, "…", func(candidate string) bool {
+			return richFits(render(translation, candidate, true))
+		})
+		if richFits(render(translation, fitted, true)) {
+			return render(translation, fitted, true)
+		}
+	}
+	translation = fitRenderedText(translation, "…", func(candidate string) bool {
+		return richFits(render(candidate, source, true))
+	})
+	if !richFits(render(translation, source, true)) && !same {
+		source = fitRenderedText(source, "…", func(candidate string) bool {
+			return richFits(render(translation, candidate, true))
+		})
+	}
+	return render(translation, source, true)
+}
+
+// fitRenderedText returns the longest rune prefix of value (plus suffix) that
+// satisfies fits. fits must render the final document, so the result respects
+// both the rune and HTML byte limits.
+func fitRenderedText(value, suffix string, fits func(string) bool) string {
+	runes := []rune(value)
+	low, high := 0, len(runes)
+	for low < high {
+		mid := (low + high + 1) / 2
+		if fits(string(runes[:mid]) + suffix) {
+			low = mid
+		} else {
+			high = mid - 1
+		}
+	}
+	return string(runes[:low]) + suffix
+}
+
+// BuildTextTranslationPlain is the text-only fallback when Telegram rejects
+// the rich document. It keeps the same visible-first order and stays within
+// the plain message rune cap.
+func BuildTextTranslationPlain(source, translation string) string {
+	source = strings.TrimSpace(source)
+	translation = strings.TrimSpace(translation)
+	if translation == "" {
+		translation = source
+	}
+	body := translation
+	if translation != source {
+		body += "\n\n原文：" + source
+	}
+	runes := []rune(body)
+	limit := textTranslationPlainMaxRunes
+	suffix := []rune(textTranslationTruncatedPlain)
+	if len(runes)+len(suffix) <= limit {
+		return body
+	}
+	keep := limit - len(suffix)
+	if keep < 0 {
+		keep = 0
+	}
+	return string(runes[:keep]) + textTranslationTruncatedPlain
+}
+
 // Each original item consumes one slot, regardless of its dimensions.
 // Adjacent photos share a slideshow; adjacent playable GIFs share one too, while
 // ordinary videos stay independent blocks in source order.

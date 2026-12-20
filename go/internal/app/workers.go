@@ -10,6 +10,7 @@ import (
 
 	"xpost/internal/logging"
 	"xpost/internal/metrics"
+	"xpost/internal/telegram"
 	"xpost/internal/translate"
 )
 
@@ -20,9 +21,13 @@ const (
 	fastUpdateQueueLen = 64
 	chosenWorkers      = 2
 	chosenQueueLen     = 32
-	updateDeadline     = 240 * time.Second
-	cardSlots          = 2
-	cardSlotWait       = 25 * time.Second
+	// fyTranslateWorkers/QueueLen bound explicit inline text translation apart
+	// from the X chosen lane; app.Config can override both.
+	fyTranslateWorkers  = 2
+	fyTranslateQueueLen = 32
+	updateDeadline      = 240 * time.Second
+	cardSlots           = 2
+	cardSlotWait        = 25 * time.Second
 )
 
 // serverMetrics is the small, dependency-free counter set exposed at /metrics.
@@ -137,6 +142,9 @@ func (s *server) metricsHandler(w http.ResponseWriter, _ *http.Request) {
 	write("xpost_webhook_queue_depth", "Updates waiting in the worker queue.", "gauge", int64(s.updates.depth()))
 	write("xpost_inline_queue_depth", "Inline and callback updates waiting in the fast queue.", "gauge", int64(s.fastUpdates.depth()))
 	write("xpost_chosen_queue_depth", "Chosen inline results waiting in their dedicated queue.", "gauge", int64(s.chosen.depth()))
+	if s.fyTranslate != nil {
+		write("xpost_fy_translate_queue_depth", "Inline text translation updates waiting in their dedicated queue.", "gauge", int64(s.fyTranslate.depth()))
+	}
 	write("xpost_cards_queued_total", "Card renders that waited for a render slot.", "counter", m.cardsQueued.Load())
 	write("xpost_card_wait_timeouts_total", "Card renders that timed out waiting for a slot.", "counter", m.cardsWaitTimeouts.Load())
 	write("xpost_cards_active", "Card renders using a slot.", "gauge", m.cardsActive.Load())
@@ -185,6 +193,13 @@ func (s *server) queueFor(update map[string]any) *updateQueue {
 	case "inline_query", "callback_query":
 		return s.fastUpdates
 	case "chosen_inline_result":
+		// Explicit inline text translation has its own bounded lane. Route it
+		// before touching the X chosen queue so a slow Provider chain cannot
+		// starve X deliveries and vice versa.
+		if chosen, _ := update["chosen_inline_result"].(map[string]any); chosen != nil &&
+			telegram.IsTextTranslateChosen(chosen) {
+			return s.fyTranslate
+		}
 		// A chosen result is a user-visible delivery, not a background parse;
 		// keep it off the slow lane without letting it block inline popups.
 		return s.chosen

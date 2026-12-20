@@ -1,6 +1,6 @@
 # Inline 文本翻译（`fy`）设计
 
-> 状态：设计定稿，待实现（issue #44）；Owner 决策 2026-12-21。本文只定义契约与验收，当前代码尚未实现。
+> 状态：已实现（issue #44）；Owner 决策 2026-12-21。本文保留契约与验收口径，当前实现见 `go/internal/telegram/fy.go`、`go/internal/rich/rich.go` 与 `go/internal/app/workers.go`。
 > 范围：Telegram inline `@bot fy <text>` 文本翻译、消息样式、队列/限流、测试与文档同步；不包含回复任意文本翻译、目标语种选择、导出卡。
 > 依赖：无实现前置；与 #45 仅共享 Telegram handler 分发边界，#45 不复用本文文本翻译渲染/队列；仅按同文件修改顺序合并。
 
