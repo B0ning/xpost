@@ -46,10 +46,10 @@ let browser;
 let providerMock;
 let mainServer;
 let disabledServer;
+let unavailableServer;
 let mainBase;
 let disabledBase;
-let mainLogs = '';
-let disabledLogs = '';
+let unavailableBase;
 const capturedRequests = [];
 const capturedResponses = [];
 const pageErrors = [];
@@ -72,12 +72,16 @@ function startProviderMock(expectedKey) {
           payload = null;
         }
         const authorization = String(req.headers.authorization || '');
+        const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+        const userText = messages.map((message) => String(message?.content || '')).join('\n');
+        const slow = userText.includes('SLOW_TEST');
         const record = {
           method: req.method,
           path: req.url,
           model: payload?.model ?? '',
           authorized: authorization === `Bearer ${expectedKey}`,
           hasAuthHeader: authorization.startsWith('Bearer '),
+          slow,
         };
         requests.push(record);
         if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
@@ -85,13 +89,20 @@ function startProviderMock(expectedKey) {
           res.end('{"error":"not found"}');
           return;
         }
-        if (record.model === 'fail-model') {
-          res.writeHead(401, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ error: 'upstream-secret-body', detail: 'do-not-display' }));
+        const respond = () => {
+          if (record.model === 'fail-model') {
+            res.writeHead(401, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'upstream-secret-body', detail: 'do-not-display' }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ choices: [{ message: { content: '模拟中文译文' } }] }));
+        };
+        if (slow) {
+          setTimeout(respond, 650);
           return;
         }
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ choices: [{ message: { content: 'mock translated text' } }] }));
+        respond();
       });
     });
     server.on('error', reject);
@@ -151,7 +162,7 @@ async function waitForServer(base, getLogs) {
   throw new Error(`Go 服务未启动${logs ? `\n${logs.slice(-2000)}` : ''}`);
 }
 
-async function startGoServer({ port, base, providerBase, disabled, name }) {
+async function startGoServer({ port, base, providerBase, disabled, storeUnavailable = false, name }) {
   const env = {
     ...process.env,
     PORT: String(port),
@@ -168,7 +179,7 @@ async function startGoServer({ port, base, providerBase, disabled, name }) {
   env['ADMIN_PASSWORD'] = disabled ? '' : adminPassword;
   if (!disabled) {
     env.PROVIDER_STORE_PATH = path.join(tempDir, `providers-${name}.json`);
-    env.PROVIDER_CONFIG_KEY = storeKey;
+    env.PROVIDER_CONFIG_KEY = storeUnavailable ? '' : storeKey;
     env.TRANSLATE_BASE = `${providerBase}/v1`;
     env.TRANSLATE_KEY = seedKey;
     env.TRANSLATE_MODEL = 'legacy-model';
@@ -254,17 +265,21 @@ try {
     providerMock = await startProviderMock(providerKey);
     const mainPort = await getFreePort();
     const disabledPort = await getFreePort();
+    const unavailablePort = await getFreePort();
     mainBase = `http://127.0.0.1:${mainPort}`;
     disabledBase = `http://127.0.0.1:${disabledPort}`;
+    unavailableBase = `http://127.0.0.1:${unavailablePort}`;
 
     mainServer = await startGoServer({
       port: mainPort, base: mainBase, providerBase: providerMock.base, disabled: false, name: 'main',
     });
-    mainLogs = mainServer.logs();
     disabledServer = await startGoServer({
       port: disabledPort, base: disabledBase, providerBase: null, disabled: true, name: 'disabled',
     });
-    disabledLogs = disabledServer.logs();
+    unavailableServer = await startGoServer({
+      port: unavailablePort, base: unavailableBase, providerBase: providerMock.base,
+      disabled: false, storeUnavailable: true, name: 'unavailable',
+    });
 
     browser = await chromium.launch({ executablePath, headless: true });
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -469,6 +484,7 @@ try {
     const testAData = JSON.parse(await testAResponse.text());
     assert.equal(testAData.ok, true);
     assert.equal(testAData.model, 'ok-model');
+    assert.ok(!JSON.stringify(testAData).includes('模拟中文译文'));
     await waitContains(page, '[data-testid="provider-test-result"]', '测试通过');
     const successCall = providerMock.requests.filter((item) => item.model === 'ok-model').at(-1);
     assert.ok(successCall && successCall.authorized === true, '保存的 Provider 密钥未正确发送到上游');
@@ -558,16 +574,88 @@ try {
     await mobilePage.screenshot({ path: path.join(shotDir, 'mobile-390.png') });
     await mobilePage.close();
 
-    // 整链测试：未注入 ChainTester 时友好提示不可用。
+    // 整链测试：#25 已接线，使用已保存 Provider/分组走真实回退链，验证成功结果与失败 attempt 展示。
+    const groupE2E = rev8.groups.find((group) => group.name === 'E2E Group');
+    assert.ok(groupE2E, 'E2E Group missing from saved snapshot');
+    await page.fill('[data-testid="chain-test-text"]', 'Chain test source.');
     const [chainResponse] = await Promise.all([
       page.waitForResponse((response) => response.url().endsWith('/admin/api/chain/test') && response.request().method() === 'POST'),
       page.click('[data-testid="chain-test-btn"]'),
     ]);
-    assert.equal(chainResponse.status(), 503);
+    assert.equal(chainResponse.status(), 200);
     const chainData = JSON.parse(await chainResponse.text());
-    assert.equal(chainData.error.code, 'CHAIN_TESTER_UNAVAILABLE');
-    await waitContains(page, '[data-testid="chain-test-result"]', 'CHAIN_TESTER_UNAVAILABLE');
-    assert.ok((await page.locator('[data-testid="chain-test-result"]').innerText()).includes('暂未接入'));
+    assert.equal(chainData.ok, true);
+    assert.equal(chainData.providerId, providerA.id);
+    assert.equal(chainData.groupId, groupE2E.id);
+    assert.equal(chainData.category, 'ok');
+    assert.equal(chainData.code, 'OK');
+    assert.ok(!chainData.errorClass);
+    assert.equal(chainData.output, '模拟中文译文');
+    assert.equal(chainData.attempts.length, 2);
+    const failedAttempt = chainData.attempts[0];
+    assert.equal(failedAttempt.providerId, providerB.id);
+    assert.equal(failedAttempt.groupId, groupE2E.id);
+    assert.equal(failedAttempt.ok, false);
+    assert.equal(failedAttempt.category, 'auth');
+    assert.equal(failedAttempt.errorClass, 'auth');
+    assert.ok(failedAttempt.latencyMs >= 0);
+    const succeededAttempt = chainData.attempts[1];
+    assert.equal(succeededAttempt.providerId, providerA.id);
+    assert.equal(succeededAttempt.groupId, groupE2E.id);
+    assert.equal(succeededAttempt.ok, true);
+    assert.equal(succeededAttempt.category, 'ok');
+    assert.ok(!succeededAttempt.errorClass);
+    const chainResponseText = JSON.stringify(chainData);
+    for (const forbidden of [seedKey, providerKey, 'upstream-secret-body', providerMock.base, 'Chain test source.']) {
+      assert.ok(!chainResponseText.includes(forbidden), `整链响应泄漏 ${forbidden}`);
+    }
+    await waitContains(page, '[data-testid="chain-test-result"]', '整链测试通过');
+    const chainResultText = await page.locator('[data-testid="chain-test-result"]').innerText();
+    for (const want of ['整链测试通过', 'E2E Provider A2', 'E2E Provider B', '通过', '失败', '认证失败', '· auth']) {
+      assert.ok(chainResultText.includes(want), `整链结果缺少 ${want}: ${chainResultText}`);
+    }
+    assert.equal(await page.locator('[data-testid="chain-test-result"] pre').textContent(), '模拟中文译文');
+    for (const forbidden of [seedKey, providerKey, 'upstream-secret-body']) {
+      assert.ok(!chainResultText.includes(forbidden), `整链 DOM 泄漏 ${forbidden}`);
+    }
+
+    // 慢 Provider 测试期间切换 Provider：旧请求返回时不得覆盖新选中 Provider 的结果。
+    await selectProvider(page, 'E2E Provider B');
+    await page.fill('[data-testid="provider-test-text"]', 'SLOW_TEST');
+    const slowTestStarted = page.waitForRequest((request) => (
+      request.url().includes('/admin/api/providers/') && request.url().endsWith('/test')
+      && request.method() === 'POST' && (request.postData() || '').includes('SLOW_TEST')
+    ));
+    const slowTestResponse = page.waitForResponse((response) => (
+      response.url().includes('/admin/api/providers/') && response.url().endsWith('/test')
+      && response.request().method() === 'POST' && (response.request().postData() || '').includes('SLOW_TEST')
+    ));
+    await page.click('[data-testid="test-provider-btn"]');
+    await slowTestStarted;
+    await selectProvider(page, 'E2E Provider A2');
+    await page.fill('[data-testid="provider-test-text"]', 'Hello');
+    const [fastTestResponse] = await Promise.all([
+      page.waitForResponse((response) => (
+        response.url().includes('/admin/api/providers/') && response.url().endsWith('/test')
+        && response.request().method() === 'POST' && !(response.request().postData() || '').includes('SLOW_TEST')
+      )),
+      page.click('[data-testid="test-provider-btn"]'),
+    ]);
+    assert.equal(fastTestResponse.status(), 200);
+    const fastTestData = JSON.parse(await fastTestResponse.text());
+    assert.equal(fastTestData.ok, true);
+    assert.equal(fastTestData.model, 'ok-model');
+    await waitContains(page, '[data-testid="provider-test-result"]', '测试通过');
+    const slowResponse = await slowTestResponse;
+    assert.equal(slowResponse.status(), 200);
+    const slowData = JSON.parse(await slowResponse.text());
+    assert.equal(slowData.ok, false);
+    assert.equal(slowData.model, 'fail-model');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const afterStaleText = await page.locator('[data-testid="provider-test-result"]').innerText();
+    assert.ok(afterStaleText.includes('测试通过') && afterStaleText.includes('ok-model'), `新 Provider 结果被旧响应覆盖: ${afterStaleText}`);
+    assert.ok(!afterStaleText.includes('测试失败') && !afterStaleText.includes('认证失败'), `旧 Provider 失败状态泄漏到新容器: ${afterStaleText}`);
+    assert.equal(await page.locator('[data-testid="provider-test-result"]').isVisible(), true);
 
     // 明确清除保存的密钥。
     await selectProvider(page, 'E2E Provider A2');
@@ -628,12 +716,190 @@ try {
     assert.equal(await page.locator('[data-testid="revision-label"]').textContent(), 'rev 10');
     await page.locator('[data-testid="sidebar-tree"] [data-action="select-group"]').filter({ hasText: 'E2E Group Server' }).waitFor();
 
-    // 退出登录后 API 失效、页面回到仅登录表单。
-    const [logoutResponse] = await Promise.all([
+    // 保存开始即失效在途 Provider 测试：失败保存也不能让旧慢结果渲染出来。
+    await selectProvider(page, 'E2E Provider B');
+    await page.fill('[data-testid="provider-test-text"]', 'SLOW_TEST');
+    const saveRaceStarted = page.waitForRequest((request) => (
+      request.url().includes('/admin/api/providers/') && request.url().endsWith('/test')
+      && request.method() === 'POST' && (request.postData() || '').includes('SLOW_TEST')
+    ));
+    const saveRaceResponse = page.waitForResponse((response) => (
+      response.url().includes('/admin/api/providers/') && response.url().endsWith('/test')
+      && response.request().method() === 'POST' && (response.request().postData() || '').includes('SLOW_TEST')
+    ));
+    await page.click('[data-testid="test-provider-btn"]');
+    await saveRaceStarted;
+    await page.fill('[data-testid="provider-name"]', '');
+    const [saveFailResponse] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/admin/api/providers') && response.request().method() === 'PUT'),
+      page.click('[data-testid="save-btn"]'),
+    ]);
+    assert.equal(saveFailResponse.status(), 400);
+    await page.locator('[data-testid="save-error"]').waitFor({ state: 'visible' });
+    const saveRaceSlow = await saveRaceResponse;
+    assert.equal(saveRaceSlow.status(), 200);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(await page.locator('[data-testid="provider-test-result"]').isVisible(), false);
+    assert.ok(!(await page.locator('[data-testid="provider-editor"]').innerText()).includes('测试失败'));
+    const [saveRaceReload] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/admin/api/providers') && response.request().method() === 'GET'),
+      page.click('[data-testid="reload-btn"]'),
+    ]);
+    assert.equal(saveRaceReload.status(), 200);
+    await page.locator('[data-testid="save-error"]').waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.querySelector('[data-testid="provider-name"]')?.value === 'E2E Provider B');
+    assert.equal(await page.locator('[data-testid="provider-test-result"]').isVisible(), false);
+
+    // 重载开始即失效在途测试：重载请求挂起/失败期间旧慢结果也不得回写。
+    await selectProvider(page, 'E2E Provider B');
+    await page.fill('[data-testid="provider-test-text"]', 'SLOW_TEST');
+    const reloadRaceStarted = page.waitForRequest((request) => (
+      request.url().includes('/admin/api/providers/') && request.url().endsWith('/test')
+      && request.method() === 'POST' && (request.postData() || '').includes('SLOW_TEST')
+    ));
+    const reloadRaceResponse = page.waitForResponse((response) => (
+      response.url().includes('/admin/api/providers/') && response.url().endsWith('/test')
+      && response.request().method() === 'POST' && (response.request().postData() || '').includes('SLOW_TEST')
+    ));
+    await page.click('[data-testid="test-provider-btn"]');
+    await reloadRaceStarted;
+    let releaseReloadRequest;
+    const reloadGate = new Promise((resolve) => { releaseReloadRequest = resolve; });
+    let reloadRouteSeenResolve;
+    const reloadRouteSeen = new Promise((resolve) => { reloadRouteSeenResolve = resolve; });
+    let reloadRouteDoneResolve;
+    const reloadRouteDone = new Promise((resolve) => { reloadRouteDoneResolve = resolve; });
+    const reloadHandler = async (route) => {
+      if (route.request().method() !== 'GET') {
+        await route.continue();
+        return;
+      }
+      reloadRouteSeenResolve();
+      await reloadGate;
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: { code: 'STORE_UNAVAILABLE', category: 'persistence', durationMs: 0 } }),
+      });
+      reloadRouteDoneResolve();
+    };
+    await page.route('**/admin/api/providers', reloadHandler);
+    await page.click('[data-testid="reload-btn"]');
+    await reloadRouteSeen;
+    const reloadRaceSlow = await reloadRaceResponse;
+    assert.equal(reloadRaceSlow.status(), 200);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(await page.locator('[data-testid="provider-test-result"]').count(), 0);
+    releaseReloadRequest();
+    await reloadRouteDone;
+    await page.unroute('**/admin/api/providers', reloadHandler);
+    await page.locator('[data-testid="workspace-error"]').waitFor({ state: 'visible' });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(await page.locator('[data-testid="provider-test-result"]').isVisible(), false);
+    assert.ok(!(await page.locator('[data-testid="provider-editor"]').innerText()).includes('测试失败'));
+    const [reloadRaceRecover] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/admin/api/providers') && response.request().method() === 'GET'),
+      page.click('[data-testid="reload-btn"]'),
+    ]);
+    assert.equal(reloadRaceRecover.status(), 200);
+    await page.locator('[data-testid="workspace-error"]').waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.querySelector('[data-testid="provider-name"]')?.value === 'E2E Provider B');
+    assert.equal(await page.locator('[data-testid="provider-test-result"]').isVisible(), false);
+
+    // 旧会话的慢测试返回 401：重新登录后的新会话不能被旧 CSRF 响应登出。
+    await selectProvider(page, 'E2E Provider B');
+    await page.fill('[data-testid="provider-test-text"]', 'OLD_SESSION_401');
+    let releaseOld401;
+    const old401Gate = new Promise((resolve) => { releaseOld401 = resolve; });
+    let old401RouteSeenResolve;
+    const old401RouteSeen = new Promise((resolve) => { old401RouteSeenResolve = resolve; });
+    let old401DoneResolve;
+    const old401Done = new Promise((resolve) => { old401DoneResolve = resolve; });
+    const old401Handler = async (route) => {
+      if (route.request().method() !== 'POST' || !(route.request().postData() || '').includes('OLD_SESSION_401')) {
+        await route.continue();
+        return;
+      }
+      old401RouteSeenResolve();
+      await old401Gate;
+      await route.fulfill({
+        status: 401,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: { code: 'UNAUTHENTICATED', category: 'auth', durationMs: 0 } }),
+      });
+      old401DoneResolve();
+    };
+    await page.route('**/admin/api/providers/*/test', old401Handler);
+    await page.click('[data-testid="test-provider-btn"]');
+    await old401RouteSeen;
+    const [oldSessionLogout] = await Promise.all([
       page.waitForResponse((response) => response.url().endsWith('/admin/api/logout') && response.request().method() === 'POST'),
       page.click('[data-testid="logout-btn"]'),
     ]);
-    assert.equal(logoutResponse.status(), 200);
+    assert.equal(oldSessionLogout.status(), 200);
+    await page.locator('#login-view').waitFor({ state: 'visible' });
+    await page.fill('#login-form input', adminPassword);
+    const [reloginResponse] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/admin/api/login') && response.request().method() === 'POST'),
+      page.click('#login-submit'),
+    ]);
+    assert.equal(reloginResponse.status(), 200);
+    await page.locator('#workspace-view').waitFor({ state: 'visible' });
+    await page.waitForFunction(() => document.querySelector('[data-testid="revision-label"]')?.textContent === 'rev 10');
+    releaseOld401();
+    await old401Done;
+    await page.unroute('**/admin/api/providers/*/test', old401Handler);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(await page.locator('#workspace-view').isVisible(), true);
+    assert.equal(await page.locator('#login-view').isVisible(), false);
+    assert.equal((await apiProviders(page)).status, 200);
+    assert.ok(!(await page.locator('body').innerText()).includes('登录已失效'));
+
+    // 退出开始即失效在途测试，并在退出后验证会话与页面回到仅登录表单。
+    await selectProvider(page, 'E2E Provider B');
+    await page.fill('[data-testid="provider-test-text"]', 'SLOW_TEST');
+    const logoutRaceStarted = page.waitForRequest((request) => (
+      request.url().includes('/admin/api/providers/') && request.url().endsWith('/test')
+      && request.method() === 'POST' && (request.postData() || '').includes('SLOW_TEST')
+    ));
+    const logoutRaceResponse = page.waitForResponse((response) => (
+      response.url().includes('/admin/api/providers/') && response.url().endsWith('/test')
+      && response.request().method() === 'POST' && (response.request().postData() || '').includes('SLOW_TEST')
+    ));
+    await page.click('[data-testid="test-provider-btn"]');
+    await logoutRaceStarted;
+    let releaseLogoutRequest;
+    const logoutGate = new Promise((resolve) => { releaseLogoutRequest = resolve; });
+    let logoutRouteSeenResolve;
+    const logoutRouteSeen = new Promise((resolve) => { logoutRouteSeenResolve = resolve; });
+    let logoutRouteDoneResolve;
+    const logoutRouteDone = new Promise((resolve) => { logoutRouteDoneResolve = resolve; });
+    const logoutHandler = async (route) => {
+      if (route.request().method() !== 'POST') {
+        await route.continue();
+        return;
+      }
+      logoutRouteSeenResolve();
+      await logoutGate;
+      await route.continue();
+      logoutRouteDoneResolve();
+    };
+    await page.route('**/admin/api/logout', logoutHandler);
+    const finalLogoutResponsePromise = page.waitForResponse((response) => (
+      response.url().endsWith('/admin/api/logout') && response.request().method() === 'POST'
+    ));
+    await page.click('[data-testid="logout-btn"]');
+    await logoutRouteSeen;
+    const logoutRaceSlow = await logoutRaceResponse;
+    assert.equal(logoutRaceSlow.status(), 200);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(await page.locator('[data-testid="provider-test-result"]').isVisible(), false);
+    assert.ok(!(await page.locator('[data-testid="provider-editor"]').innerText()).includes('测试失败'));
+    releaseLogoutRequest();
+    await logoutRouteDone;
+    await page.unroute('**/admin/api/logout', logoutHandler);
+    const finalLogoutResponse = await finalLogoutResponsePromise;
+    assert.equal(finalLogoutResponse.status(), 200);
     await page.locator('#login-view').waitFor({ state: 'visible' });
     await waitContains(page, '#login-notice', '已安全退出');
     assert.equal(await page.locator('#workspace-view').isVisible(), false);
@@ -700,13 +966,41 @@ try {
     assert.ok(!(await disabledPage.content()).includes('Legacy Translate'));
     await disabledContext.close();
 
+    // Provider 存储不可用（缺少有效 PROVIDER_CONFIG_KEY）时页面与链路测试均给出友好提示。
+    const unavailableContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const unavailablePage = await unavailableContext.newPage();
+    await unavailablePage.goto(`${unavailableBase}/admin/providers`, { waitUntil: 'domcontentloaded' });
+    await unavailablePage.locator('#login-view').waitFor({ state: 'visible' });
+    await waitContains(unavailablePage, '#login-notice', 'PROVIDER_CONFIG_KEY');
+    await unavailablePage.fill('#login-form input', adminPassword);
+    const [unavailableLogin] = await Promise.all([
+      unavailablePage.waitForResponse((response) => response.url().endsWith('/admin/api/login') && response.request().method() === 'POST'),
+      unavailablePage.click('#login-submit'),
+    ]);
+    assert.equal(unavailableLogin.status(), 200);
+    await unavailablePage.locator('#workspace-view').waitFor({ state: 'visible' });
+    await waitContains(unavailablePage, '[data-testid="workspace-error"]', 'PROVIDER_CONFIG_KEY');
+    assert.ok((await unavailablePage.locator('[data-testid="workspace-error"]').innerText()).includes('STORE_KEY_MISSING'));
+    const [unavailableChainResponse] = await Promise.all([
+      unavailablePage.waitForResponse((response) => response.url().endsWith('/admin/api/chain/test') && response.request().method() === 'POST'),
+      unavailablePage.click('[data-testid="chain-test-btn"]'),
+    ]);
+    assert.equal(unavailableChainResponse.status(), 503);
+    const unavailableChainData = JSON.parse(await unavailableChainResponse.text());
+    assert.equal(unavailableChainData.error.code, 'STORE_KEY_MISSING');
+    await waitContains(unavailablePage, '[data-testid="chain-test-result"]', 'STORE_KEY_MISSING');
+    const unavailableChainText = await unavailablePage.locator('[data-testid="chain-test-result"]').innerText();
+    assert.ok(unavailableChainText.includes('PROVIDER_CONFIG_KEY'));
+    assert.ok(!unavailableChainText.includes('暂未接入'));
+    assert.ok(!unavailableChainText.includes(seedKey) && !unavailableChainText.includes(providerKey));
+    await unavailableContext.close();
+
     // 响应体、请求、DOM、日志与 mock 都不得泄漏 Provider 密钥/上游原始响应。
     await flushResponses();
     for (const response of capturedResponses) {
       assert.ok(!response.text.includes(seedKey), `响应泄漏旧密钥: ${response.url}`);
       assert.ok(!response.text.includes(providerKey), `响应泄漏新密钥: ${response.url}`);
       assert.ok(!response.text.includes('upstream-secret-body'), `响应泄漏上游失败响应: ${response.url}`);
-      assert.ok(!response.text.includes('mock translated text'), `响应泄漏上游成功响应: ${response.url}`);
     }
     for (const request of capturedRequests) {
       assert.ok(!request.url.includes(seedKey) && !request.url.includes(providerKey), 'URL 不应包含密钥');
@@ -720,7 +1014,7 @@ try {
       assert.ok(!line.includes(seedKey) && !line.includes(providerKey), '浏览器日志/错误不应包含密钥');
     }
     assert.deepEqual(pageErrors, []);
-    for (const logs of [mainServer.logs(), disabledServer.logs()]) {
+    for (const logs of [mainServer.logs(), disabledServer.logs(), unavailableServer.logs()]) {
       assert.ok(!logs.includes(seedKey), '服务端日志泄漏旧密钥');
       assert.ok(!logs.includes(providerKey), '服务端日志泄漏新密钥');
       assert.ok(!logs.includes('upstream-secret-body'), '服务端日志泄漏上游原始响应');
@@ -736,6 +1030,7 @@ try {
   if (browser) await browser.close().catch(() => {});
   await stopProcess(mainServer?.proc);
   await stopProcess(disabledServer?.proc);
+  await stopProcess(unavailableServer?.proc);
   if (providerMock) await closeServer(providerMock.server);
   fs.rmSync(tempDir, { recursive: true, force: true });
 }
