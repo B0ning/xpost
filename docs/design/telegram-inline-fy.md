@@ -130,7 +130,7 @@ sequenceDiagram
 - `cd go && go test -count=1 ./internal/telegram ./internal/rich ./internal/app ./internal/translate`
 - `go test -race -count=1 ./internal/telegram ./internal/trace`
 - 全量门禁按 `docs/testing.md`：`npm run verify`（或 `SKIP_E2E=1 npm run verify` 仅显式跳过浏览器）。
-- 文档同步：`docs/http-api.md`、`docs/architecture.md`、`docs/configuration.md`、`docs/testing.md`、`README.md`、`SPEC.md` 的“下一版设计”标记改为已实现行为。
+- 文档同步：`docs/http-api.md`、`docs/architecture.md`、`docs/configuration.md`、`docs/testing.md`、`README.md`、`SPEC.md` 的“当前功能设计”状态标记为已实现行为。
 
 ## 8. 依赖、共享文件与后续 issue
 

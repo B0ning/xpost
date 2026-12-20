@@ -11,7 +11,7 @@ XPost 把 x.com / twitter.com 的帖子转换成可分享的网页解析页、�
 | [configuration.md](./configuration.md) | Go 环境变量、Provider 存储、部署、运维与故障排查 |
 | [testing.md](./testing.md) | Go/Node 测试命令、E2E、mock 与测试约定 |
 
-### 下一版设计（#43–#48，未实现）
+### 当前功能设计（#43–#48，已实现）
 
 | 设计文档 | 对应 issue / 内容 |
 | --- | --- |
