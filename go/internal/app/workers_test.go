@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"xpost/internal/logging"
+	"xpost/internal/metrics"
 	"xpost/internal/trace"
 )
 
@@ -109,15 +111,48 @@ func TestMetricsExposesQueueAndWorkerCounters(t *testing.T) {
 	metrics := &serverMetrics{}
 	metrics.updatesQueued.Add(2)
 	metrics.cardsDone.Add(3)
-	s := &server{metrics: metrics, updates: &updateQueue{ch: make(chan map[string]any, 4), metrics: metrics}, fastUpdates: &updateQueue{ch: make(chan map[string]any, 4), metrics: metrics}}
+	s := &server{
+		metrics:     metrics,
+		updates:     &updateQueue{ch: make(chan map[string]any, 4), metrics: metrics},
+		fastUpdates: &updateQueue{ch: make(chan map[string]any, 4), metrics: metrics},
+		chosen:      &updateQueue{ch: make(chan map[string]any, 4), metrics: metrics},
+	}
 	s.updates.ch <- map[string]any{}
+	s.chosen.ch <- map[string]any{}
 	rec := &responseRecorder{}
 	s.metricsHandler(rec, nil)
 	body := rec.body.String()
 	for _, want := range []string{
 		"xpost_updates_queued_total 2",
 		"xpost_webhook_queue_depth 1",
+		"xpost_chosen_queue_depth 1",
 		"xpost_cards_done_total 3",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q:\n%s", want, body)
+		}
+	}
+}
+
+func TestMetricsExposesFailureCounters(t *testing.T) {
+	sm := &serverMetrics{}
+	s := &server{
+		metrics:     sm,
+		updates:     &updateQueue{ch: make(chan map[string]any, 4)},
+		fastUpdates: &updateQueue{ch: make(chan map[string]any, 4)},
+		chosen:      &updateQueue{ch: make(chan map[string]any, 4)},
+	}
+	upstreamBefore := metrics.UpstreamFailureCount(metrics.UpstreamStatus, metrics.ReasonError)
+	translateBefore := metrics.TranslateFailureCount(metrics.TranslateTweet, metrics.ReasonError)
+	metrics.IncUpstreamFailure(metrics.UpstreamStatus, metrics.ReasonError)
+	metrics.IncTranslateFailure(metrics.TranslateTweet, metrics.ReasonError)
+
+	rec := &responseRecorder{}
+	s.metricsHandler(rec, nil)
+	body := rec.body.String()
+	for _, want := range []string{
+		fmt.Sprintf(`xpost_upstream_failures_total{op="status",reason="error"} %d`, upstreamBefore+1),
+		fmt.Sprintf(`xpost_translate_failures_total{stage="tweet",reason="error"} %d`, translateBefore+1),
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics missing %q:\n%s", want, body)

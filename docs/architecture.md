@@ -61,9 +61,10 @@ flowchart LR
 
 ## 可观测性
 
-- 结构化日志（`LOG_LEVEL`、`LOG_FORMAT`），Telegram 日志带 `trace_id`，与消息里的 `#编号` 对应；`GET /api/trace/{id}` 返回内存事件。
-- `GET /api/health`：构建号、卡片就绪、webhook 状态、更新队列深度。
-- `GET /metrics`：Prometheus 文本，包含更新入队/丢弃/完成/失败、队列深度、卡片并发/完成/失败/超时。
+- 结构化日志（`LOG_LEVEL`、`LOG_FORMAT`），Telegram 日志带 `trace_id`，与消息里的 `#编号` 对应；`GET /api/trace/{id}` 返回内存事件（400 条 × 128 事件环形有界）。
+- 上游请求/回退写入调用方 trace：`upstream-request` 记录镜像/端点分类、attempts、status、outcome、duration；`upstream-hedge`/`upstream-fallback` 记录触发原因；`upstream-status`/`upstream-article` 记录最终结果。事件不包含 URL、查询串、key、正文或文章 id。quick 解析的后台 full 复用原 trace id（独立 2 分钟超时），补全阶段写入 `full`/`background-full` 及 `translate` 事件。
+- `GET /api/health`：构建号、卡片就绪、webhook 状态、更新队列深度，并新增 `ready`、`degraded`、`degradedReasons`。`ok` 始终为 `true`（HTTP 200 存活探针，兼容现有监控）；`ready` 等价于卡片渲染器就绪；`degraded` 在卡片未就绪、webhook 设置/查询失败、webhook 回报 `last_error` 非 `none` 或部署日志失败时为 `true`，对应原因写入 `degradedReasons`（`card_not_ready`、`telegram_webhook_failed`、`telegram_webhook_error`、`deploy_log_failed`）；`disabled`/`skipped` 等显式未配置状态不算降级。
+- `GET /metrics`：Prometheus 文本，包含更新入队/丢弃/完成/失败、webhook/inline/chosen 队列深度、卡片并发/完成/失败/超时，以及固定 label 的 `xpost_upstream_failures_total{op,reason}`（op=`status|article`，reason=`not_found|timeout|canceled|error`）与 `xpost_translate_failures_total{stage,reason}`（stage=`tweet|quote|article`）。所有 label 组合始终输出（含 0），不随输入增长。
 - 无外部 metrics/告警系统，需靠平台日志与健康检查。
 
 ## 导出卡

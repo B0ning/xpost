@@ -67,6 +67,10 @@ const (
 	articleAPIBudget = 25 * time.Second
 	// cardArticleBudget leaves room for rendering inside the total card budget.
 	cardArticleBudget = 6 * time.Second
+	// backgroundFullTimeout bounds the detached quick-path enrichment so a
+	// caller that disconnects cannot leave work (or its trace events) running
+	// indefinitely.
+	backgroundFullTimeout = 2 * time.Minute
 )
 
 var (
@@ -478,7 +482,10 @@ func (s *server) configureTelegram(tg *telegram.Handler) {
 		logging.Warn(ctx, "telegram webhook info failed", "err", err)
 		return
 	}
-	last := strings.TrimSpace(fmt.Sprint(info["last_error_message"]))
+	last := ""
+	if raw, ok := info["last_error_message"].(string); ok {
+		last = strings.TrimSpace(raw)
+	}
 	if last == "" {
 		last = "none"
 	}
@@ -487,13 +494,47 @@ func (s *server) configureTelegram(tg *telegram.Handler) {
 		"pending", info["pending_update_count"], "last_error", last)
 }
 
+// healthStatus keeps liveness and readiness separate. ok stays true whenever
+// the HTTP handler answers, so existing monitors are unaffected. ready tracks
+// the card renderer (the core export/OG surface); degraded lists non-fatal
+// subsystem problems, including a failed Telegram webhook setup or deploy log.
+func (s *server) healthStatus() (cardReady, ready, degraded bool, reasons []string) {
+	reasons = []string{}
+	cardReady = s.cfg.Cards != nil && s.cfg.Cards.Ready() == nil
+	if !cardReady {
+		reasons = append(reasons, "card_not_ready")
+	}
+	webhook := s.getWebhookStatus()
+	switch {
+	case strings.HasPrefix(webhook, "set failed"),
+		strings.HasPrefix(webhook, "set ok; info failed"):
+		reasons = append(reasons, "telegram_webhook_failed")
+	default:
+		if index := strings.LastIndex(webhook, "last_error="); index >= 0 {
+			if last := webhook[index+len("last_error="):]; last != "" && last != "none" && last != "<nil>" {
+				reasons = append(reasons, "telegram_webhook_error")
+			}
+		}
+	}
+	if strings.HasPrefix(s.getDeployStatus(), "failed") {
+		reasons = append(reasons, "deploy_log_failed")
+	}
+	ready = cardReady
+	degraded = len(reasons) > 0
+	return
+}
+
 func (s *server) health(w http.ResponseWriter, _ *http.Request) {
+	cardReady, ready, degraded, reasons := s.healthStatus()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":              true,
 		"name":            "XPost",
 		"uptime":          int(time.Since(s.cfg.StartedAt).Seconds()),
 		"build":           s.cfg.Build,
-		"cardReady":       s.cfg.Cards != nil && s.cfg.Cards.Ready() == nil,
+		"ready":           ready,
+		"degraded":        degraded,
+		"degradedReasons": reasons,
+		"cardReady":       cardReady,
 		"deployLog":       s.getDeployStatus(),
 		"telegramWebhook": s.getWebhookStatus(),
 		"updateQueue":     s.updates.depth(),
@@ -574,8 +615,35 @@ func (s *server) tweet(w http.ResponseWriter, r *http.Request) {
 			copyTweet := *payload
 			copyTweet.TranslationPending = true
 			payload = &copyTweet
+			traceID := trace.ID(r.Context())
 			go func() {
-				_, _ = s.cfg.Tweets.Full(context.Background(), id)
+				// The request is done but its trace should still show the
+				// completion phase. Reuse the same bounded trace entry instead
+				// of allocating a new one; detached work gets its own deadline.
+				bgCtx, cancel := context.WithTimeout(context.Background(), backgroundFullTimeout)
+				defer cancel()
+				if s.cfg.Traces != nil && traceID != "" {
+					bgCtx = s.cfg.Traces.ToContext(bgCtx, traceID)
+				}
+				started := time.Now()
+				_, err := s.cfg.Tweets.Full(bgCtx, id)
+				outcome := "ok"
+				switch {
+				case errors.Is(err, context.DeadlineExceeded):
+					outcome = "timeout"
+				case errors.Is(err, context.Canceled):
+					outcome = "canceled"
+				case errors.Is(err, service.ErrNotFound), errors.Is(err, upstream.ErrNotFound):
+					outcome = "not_found"
+				case err != nil:
+					outcome = "error"
+				}
+				elapsed := time.Since(started).Milliseconds()
+				trace.Log(bgCtx, "background-full", "outcome=%s duration_ms=%d", outcome, elapsed)
+				if err != nil {
+					logging.Warn(bgCtx, "background full failed", "id", id, "outcome", outcome,
+						"duration_ms", elapsed)
+				}
 			}()
 		}
 		writeJSONEtag(w, r, payload)

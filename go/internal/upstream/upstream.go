@@ -12,9 +12,12 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"xpost/internal/logging"
+	"xpost/internal/metrics"
+	"xpost/internal/trace"
 )
 
 var (
@@ -90,7 +93,7 @@ type fetchResult struct {
 	err    error
 }
 
-func (c *Client) FetchStatus(ctx context.Context, id string) (map[string]any, error) {
+func (c *Client) FetchStatus(ctx context.Context, id string) (status map[string]any, err error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil, ErrNotFound
@@ -98,43 +101,74 @@ func (c *Client) FetchStatus(ctx context.Context, id string) (map[string]any, er
 	started := time.Now()
 	opCtx, cancelOp := context.WithTimeout(ctx, c.cfg.Budget)
 	defer cancelOp()
+	var attempts atomic.Int64
+	var (
+		vxCh, fallbackCh chan fetchResult
+		vxStarted        bool
+		fallbackStarted  bool
+	)
+	chosenMirror := "none"
+	// Registered after cancelOp so it runs before the context is canceled and
+	// can still tell a real budget timeout from an explicit cancellation.
+	defer func() {
+		outcome := "hit"
+		switch {
+		case err == nil:
+		case errors.Is(err, ErrNotFound):
+			outcome = "not_found"
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(opCtx.Err(), context.DeadlineExceeded):
+			outcome = "timeout"
+		case errors.Is(err, context.Canceled), errors.Is(opCtx.Err(), context.Canceled):
+			outcome = "canceled"
+		default:
+			outcome = "error"
+		}
+		trace.Log(ctx, "upstream-status",
+			"op=status outcome=%s mirror=%s attempts=%d hedged=%t fallback=%t duration_ms=%d",
+			outcome, chosenMirror, attempts.Load(), vxStarted, fallbackStarted,
+			time.Since(started).Milliseconds())
+		if err != nil {
+			recordUpstreamFailure(metrics.UpstreamStatus, opCtx, err)
+		}
+	}()
 	tasksCtx, cancelTasks := context.WithCancel(opCtx)
 	defer cancelTasks()
 
 	primaryCh := make(chan fetchResult, 1)
 	go func() {
-		status, err := c.fetchFx(tasksCtx, c.cfg.FXBase, id)
+		status, err := c.fetchFx(tasksCtx, c.cfg.FXBase, "fx", id, &attempts)
 		primaryCh <- fetchResult{status: status, err: err}
 	}()
 
 	var (
-		vxCh, fallbackCh chan fetchResult
-		vxStarted        bool
-		fallbackStarted  bool
-		primaryDone      bool
-		vxDone           bool
-		fallbackDone     bool
-		primaryErr       error
+		primaryDone  bool
+		vxDone       bool
+		fallbackDone bool
+		primaryErr   error
 	)
-	startVX := func() {
+	startVX := func(reason string) {
 		if vxStarted {
 			return
 		}
 		vxStarted = true
+		trace.Log(ctx, "upstream-hedge", "mirror=vx reason=%s elapsed_ms=%d",
+			reason, time.Since(started).Milliseconds())
 		vxCh = make(chan fetchResult, 1)
 		go func() {
-			status, err := c.fetchVX(tasksCtx, id)
+			status, err := c.fetchVX(tasksCtx, id, &attempts)
 			vxCh <- fetchResult{status: status, err: err}
 		}()
 	}
-	startFallback := func() {
+	startFallback := func(reason string) {
 		if fallbackStarted {
 			return
 		}
 		fallbackStarted = true
+		trace.Log(ctx, "upstream-fallback", "mirror=fx-fallback reason=%s elapsed_ms=%d",
+			reason, time.Since(started).Milliseconds())
 		fallbackCh = make(chan fetchResult, 1)
 		go func() {
-			status, err := c.fetchFx(tasksCtx, c.cfg.FXFallback, id)
+			status, err := c.fetchFx(tasksCtx, c.cfg.FXFallback, "fx-fallback", id, &attempts)
 			fallbackCh <- fetchResult{status: status, err: err}
 		}()
 	}
@@ -163,14 +197,15 @@ func (c *Client) FetchStatus(ctx context.Context, id string) (map[string]any, er
 		case <-opCtx.Done():
 			return fail()
 		case <-hedgeC:
-			startVX()
+			startVX("slow_primary")
 		case result := <-primaryCh:
 			primaryDone = true
 			primaryErr = result.err
 			if result.err == nil {
 				cancelTasks()
+				chosenMirror = "fx"
 				if quoteNeedsEnrichment(result.status) {
-					if vx, err := c.fetchVX(opCtx, id); err == nil && hasQuote(vx) {
+					if vx, err := c.fetchVX(opCtx, id, &attempts); err == nil && hasQuote(vx) {
 						result.status["quote"] = vx["quote"]
 					}
 				}
@@ -180,18 +215,20 @@ func (c *Client) FetchStatus(ctx context.Context, id string) (map[string]any, er
 			}
 			if errors.Is(result.err, ErrNotFound) {
 				cancelTasks()
+				chosenMirror = "fx"
 				logging.Debug(opCtx, "upstream not found", "id", id, "mirror", "fx",
 					"duration_ms", time.Since(started).Milliseconds())
 				return nil, ErrNotFound
 			}
 			// A non-404 failure races both backups immediately instead of
 			// waiting for the hedge timer or trying them serially.
-			startFallback()
-			startVX()
+			startFallback("primary_error")
+			startVX("primary_error")
 		case result := <-vxCh:
 			vxDone = true
 			if result.err == nil {
 				cancelTasks()
+				chosenMirror = "vx"
 				logging.Info(opCtx, "upstream fallback hit", "id", id, "mirror", "vx",
 					"duration_ms", time.Since(started).Milliseconds())
 				return result.status, nil
@@ -200,6 +237,7 @@ func (c *Client) FetchStatus(ctx context.Context, id string) (map[string]any, er
 			fallbackDone = true
 			if result.err == nil {
 				cancelTasks()
+				chosenMirror = "fx-fallback"
 				logging.Info(opCtx, "upstream fallback hit", "id", id, "mirror", "fx-fallback",
 					"duration_ms", time.Since(started).Milliseconds())
 				return result.status, nil
@@ -211,25 +249,47 @@ func (c *Client) FetchStatus(ctx context.Context, id string) (map[string]any, er
 	}
 }
 
-func (c *Client) ResolveArticleID(ctx context.Context, articleID string) (string, error) {
+func (c *Client) ResolveArticleID(ctx context.Context, articleID string) (resolved string, err error) {
 	articleID = strings.TrimSpace(articleID)
 	if !allDigits(articleID) || len(articleID) < 5 {
 		return "", ErrNotFound
 	}
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.ArticleBudget)
 	defer cancel()
+	defer func() {
+		outcome := "hit"
+		switch {
+		case err == nil:
+		case errors.Is(err, ErrNotFound):
+			outcome = "not_found"
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded):
+			outcome = "timeout"
+		case errors.Is(err, context.Canceled), errors.Is(ctx.Err(), context.Canceled):
+			outcome = "canceled"
+		default:
+			outcome = "error"
+		}
+		trace.Log(ctx, "upstream-article", "op=article outcome=%s duration_ms=%d",
+			outcome, time.Since(started).Milliseconds())
+		if err != nil {
+			recordUpstreamFailure(metrics.UpstreamArticle, ctx, err)
+		}
+	}()
 	if ctx.Err() != nil {
 		return "", ErrFetch
 	}
 	transient := false
-	for _, base := range []string{c.cfg.FXBase, c.cfg.FXFallback} {
+	for _, source := range []struct{ base, mirror string }{
+		{c.cfg.FXBase, "fx"}, {c.cfg.FXFallback, "fx-fallback"},
+	} {
 		if ctx.Err() != nil {
 			transient = true
 			break
 		}
-		query := fmt.Sprintf("%s/2/search?q=%s&count=10", strings.TrimRight(base, "/"), url.QueryEscape(articleID))
+		query := fmt.Sprintf("%s/2/search?q=%s&count=10", strings.TrimRight(source.base, "/"), url.QueryEscape(articleID))
 		var payload map[string]any
-		if err := c.getJSON(ctx, query, &payload); err != nil {
+		if err := c.getJSON(ctx, query, source.mirror, "search", &payload, nil); err != nil {
 			if !errors.Is(err, ErrNotFound) {
 				transient = true
 			}
@@ -328,12 +388,23 @@ func (c *Client) resolveArticleViaMirror(ctx context.Context, articleID string) 
 // Redirects must stay on that exact origin (scheme, host and port), so a
 // compromised mirror cannot point the request, or the reply, at another host.
 func (c *Client) fetchArticleMirror(ctx context.Context, articleID string) (string, error) {
+	started := time.Now()
+	outcome := "error"
+	status := 0
+	attempts := 0
+	defer func() {
+		trace.Log(ctx, "upstream-request",
+			"mirror=article endpoint=article-search attempts=%d status=%d outcome=%s duration_ms=%d",
+			attempts, status, outcome, time.Since(started).Milliseconds())
+	}()
 	base := strings.TrimSpace(c.cfg.ArticleMirror)
 	if base == "" {
+		outcome = "invalid_config"
 		return "", ErrNotFound
 	}
 	parsedBase, err := url.Parse(base)
 	if err != nil || parsedBase.Hostname() == "" {
+		outcome = "invalid_config"
 		return "", ErrNotFound
 	}
 	origin := strings.ToLower(parsedBase.Scheme + "://" + parsedBase.Host)
@@ -345,6 +416,7 @@ func (c *Client) fetchArticleMirror(ctx context.Context, articleID string) (stri
 	defer cancel()
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, target, nil)
 	if err != nil {
+		outcome = "invalid_request"
 		return "", ErrFetch
 	}
 	req.Header.Set("user-agent", articleMirrorAgent)
@@ -358,26 +430,38 @@ func (c *Client) fetchArticleMirror(ctx context.Context, articleID string) (stri
 		}
 		return nil
 	}
+	attempts = 1
 	resp, err := client.Do(req)
 	if err != nil {
+		outcome = contextOutcome(requestCtx)
 		return "", ErrFetch
 	}
 	defer resp.Body.Close()
+	status = resp.StatusCode
 	// Defence in depth: CheckRedirect already refused off-origin redirects, and
 	// nothing but the configured origin may answer.
 	if !sameOrigin(resp.Request.URL) {
+		outcome = "redirect_rejected"
 		return "", ErrFetch
 	}
 	if resp.StatusCode == http.StatusNotFound {
+		outcome = "not_found"
 		return "", ErrNotFound
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		outcome = "http_error"
 		return "", ErrFetch
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, articleMirrorBytes+1))
 	if err != nil || len(body) > articleMirrorBytes {
+		if err == nil || contextOutcome(requestCtx) == "request_failed" {
+			outcome = "read_error"
+		} else {
+			outcome = contextOutcome(requestCtx)
+		}
 		return "", ErrFetch
 	}
+	outcome = "ok"
 	return string(body), nil
 }
 
@@ -406,10 +490,10 @@ func articleIDOf(status map[string]any) string {
 	return asText(article["id"])
 }
 
-func (c *Client) fetchFx(ctx context.Context, base, id string) (map[string]any, error) {
+func (c *Client) fetchFx(ctx context.Context, base, mirror, id string, attempts *atomic.Int64) (map[string]any, error) {
 	target := fmt.Sprintf("%s/2/status/%s", strings.TrimRight(base, "/"), url.PathEscape(id))
 	var payload map[string]any
-	if err := c.getJSON(ctx, target, &payload); err != nil {
+	if err := c.getJSON(ctx, target, mirror, "status", &payload, attempts); err != nil {
 		return nil, err
 	}
 	status, _ := payload["status"].(map[string]any)
@@ -422,7 +506,7 @@ func (c *Client) fetchFx(ctx context.Context, base, id string) (map[string]any, 
 	return status, nil
 }
 
-func (c *Client) fetchVX(ctx context.Context, id string) (map[string]any, error) {
+func (c *Client) fetchVX(ctx context.Context, id string, attempts *atomic.Int64) (map[string]any, error) {
 	var lastErr error
 	for _, path := range []string{"/i/status/", "/2/status/"} {
 		if ctx.Err() != nil {
@@ -430,7 +514,7 @@ func (c *Client) fetchVX(ctx context.Context, id string) (map[string]any, error)
 		}
 		target := strings.TrimRight(c.cfg.VXBase, "/") + path + url.PathEscape(id)
 		var payload map[string]any
-		if err := c.getJSON(ctx, target, &payload); err != nil {
+		if err := c.getJSON(ctx, target, "vx", "status", &payload, attempts); err != nil {
 			lastErr = err
 			continue
 		}
@@ -442,58 +526,97 @@ func (c *Client) fetchVX(ctx context.Context, id string) (map[string]any, error)
 	return nil, lastErr
 }
 
-func (c *Client) getJSON(ctx context.Context, target string, result *map[string]any) error {
+func (c *Client) getJSON(ctx context.Context, target, mirror, endpoint string, result *map[string]any, attempts *atomic.Int64) (err error) {
+	started := time.Now()
+	outcome := "error"
+	status := 0
+	madeAttempts := 0
+	defer func() {
+		trace.Log(ctx, "upstream-request",
+			"mirror=%s endpoint=%s attempts=%d status=%d outcome=%s duration_ms=%d",
+			mirror, endpoint, madeAttempts, status, outcome, time.Since(started).Milliseconds())
+	}()
 	if ctx.Err() != nil {
+		outcome = contextOutcome(ctx)
 		return ErrFetch
 	}
-	started := time.Now()
 	host := hostOf(target)
 	requestCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, target, nil)
 	if err != nil {
+		outcome = "invalid_request"
 		logging.Debug(ctx, "upstream request invalid", "host", host, "err", err)
 		return ErrFetch
 	}
 	req.Header.Set("user-agent", "XPost-Go/0.1")
-	resp, attempts, err := c.doWithRetry(requestCtx, req)
+	resp, retries, err := c.doWithRetry(requestCtx, req, attempts)
+	madeAttempts = retries
 	if err != nil {
-		logging.Debug(ctx, "upstream request failed", "host", host, "attempts", attempts,
+		outcome = contextOutcome(requestCtx)
+		logging.Debug(ctx, "upstream request failed", "host", host, "attempts", retries,
 			"duration_ms", time.Since(started).Milliseconds(), "err", err)
 		return err
 	}
 	defer resp.Body.Close()
+	status = resp.StatusCode
 	logging.Debug(ctx, "upstream response", "host", host, "status", resp.StatusCode,
-		"attempts", attempts, "duration_ms", time.Since(started).Milliseconds())
+		"attempts", retries, "duration_ms", time.Since(started).Milliseconds())
 	if resp.StatusCode == http.StatusNotFound {
+		outcome = "not_found"
 		return ErrNotFound
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		outcome = "http_error"
 		return ErrFetch
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
+		outcome = contextOutcome(requestCtx)
+		if outcome == "request_failed" {
+			outcome = "read_error"
+		}
 		logging.Debug(ctx, "upstream read failed", "host", host, "err", err)
 		return ErrFetch
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(body)))
 	decoder.UseNumber()
 	if err := decoder.Decode(result); err != nil {
+		outcome = "decode_error"
 		logging.Debug(ctx, "upstream decode failed", "host", host, "err", err)
 		return ErrFetch
 	}
+	outcome = "ok"
 	return nil
+}
+
+func contextOutcome(ctx context.Context) string {
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(ctx.Err(), context.Canceled):
+		return "canceled"
+	default:
+		return "request_failed"
+	}
+}
+
+func recordUpstreamFailure(op metrics.UpstreamOp, ctx context.Context, err error) {
+	reason := metrics.ReasonForError(ctx, err)
+	if errors.Is(err, ErrNotFound) {
+		reason = metrics.ReasonNotFound
+	}
+	metrics.IncUpstreamFailure(op, reason)
 }
 
 // doWithRetry retries transient failures once. Upstream mirrors return 5xx under
 // load, and a single immediate retry turns most of those into successes; a 404
 // or a 4xx is a real answer and is returned as-is. attempts counts the requests
 // actually made, so the log shows whether the retry ran.
-func (c *Client) doWithRetry(ctx context.Context, req *http.Request) (*http.Response, int, error) {
+func (c *Client) doWithRetry(ctx context.Context, req *http.Request, counter *atomic.Int64) (*http.Response, int, error) {
 	var lastErr error
 	attempts := 0
 	for attempt := range 2 {
-		attempts = attempt + 1
 		if attempt > 0 {
 			select {
 			case <-time.After(200 * time.Millisecond):
@@ -509,6 +632,10 @@ func (c *Client) doWithRetry(ctx context.Context, req *http.Request) (*http.Resp
 					current.Body = body
 				}
 			}
+		}
+		attempts++
+		if counter != nil {
+			counter.Add(1)
 		}
 		resp, err := c.cfg.HTTPClient.Do(current)
 		if err != nil {
