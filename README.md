@@ -85,6 +85,15 @@ node scripts/deploy.mjs --replace
 - Go 部署的 `build` 是打包内容（`go/`、`public/`、字体等）的稳定 sha256 前 12 位（`go-...`），可用 `BUILD_ID` 覆盖。
 - 部署后校验 `/api/version` 的 `build`；`fixx.cc.cd` 的 TLS 证书仍需单独恢复。
 
+## 下一版设计（#43–#48，未实现）
+
+以下为已定稿、待实现的设计文档；当前线上行为不变，详细契约/验收/依赖见各文档：
+
+- [#44 Inline `fy` 文本翻译](docs/design/telegram-inline-fy.md)：`@bot fy <text>` 固定译成中文，译文可见 + 原文折叠，不带导出卡。
+- [#45 回复 @BOT 触发 X 解析](docs/design/telegram-reply-trigger.md)：仅检测被回复消息中恰好一个受支持 X 链接并复用解析+翻译；其他内容统一固定错误且不做处理。
+- [#46 Provider 模型拉取 API](docs/design/provider-model-list.md) 与 [#47 Admin UI](docs/design/ui-read-frog-alignment.md)：`POST /admin/api/providers/{id}/models` 服务端代理、模型列表搜索选择，Admin 参考 Read Frog 暗色语义 token/UX（clean-room，GPL-3.0 不复制资产）。
+- [#48 公网解析页 Read Frog 风格暗色 UI](docs/design/ui-read-frog-alignment.md)：保留 XPost 蓝与现有功能/布局，only-dark；web-review E2E 迁移或并跑 Go-backed `xpostd`。
+
 ## 文档与验证
 
 - 当前 Go 环境变量、Provider 持久卷迁移和运维见 [docs/configuration.md](docs/configuration.md)；HTTP/Admin API 见 [docs/http-api.md](docs/http-api.md)；模块与缓存架构见 [docs/architecture.md](docs/architecture.md)；测试与门禁见 [docs/testing.md](docs/testing.md)。

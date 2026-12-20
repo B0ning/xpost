@@ -334,6 +334,14 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 - 每个 attempt 含 `groupId`、`providerId`、`ok`、`latencyMs`、`category`、`errorClass`（失败时）；`category` 由错误类别映射：`auth`、`rate_limited`、`timeout`、`canceled`、`network`、`invalid_response`（`invalid_output`/`invalid_response`）、`http_error`（`client_error`/`server_error`）、`ok` 或 `error`。原始错误类别集合：`timeout|canceled|network|rate_limited|auth|client_error|server_error|invalid_output|invalid_response|other`。错误类别与输出均经快照密钥脱敏，不包含 key、URL 查询串、原文或上游响应正文。
 - 错误：`504 CHAIN_TEST_TIMEOUT`、`502 CHAIN_TEST_CANCELED`、`502 CHAIN_TEST_FAILED`（不泄露底层错误文本）。
 
+## 下一版设计接口（#43–#48，未实现）
+
+> 当前路由与行为以本文上文为准；以下为设计定稿、尚未实现的接口/行为，详见对应设计文档。
+
+- **#46 `POST /admin/api/providers/{id}/models`**：要求登录、CSRF、同源、JSON（空 body 或 `{}`）；只使用已保存 Provider 快照的 BaseURL/APIKey，服务端请求 `<base_url>/models`（OpenAI-compatible），超时 `min(provider.timeout_ms, 8s)`，响应上限 1 MiB，不重试；不修改 ProviderStore/revision，不写翻译缓存。成功 `200 {"providerId","models":[...],"count","latencyMs"}`；错误沿用 Admin error envelope（`MODELS_FETCH_FAILED` + category、`PROVIDER_NOT_FOUND`、持久化 503、限流 429；上游 429 固定映射 `502 MODELS_FETCH_FAILED`/`rate_limited`）。完整契约/错误表见 [design/provider-model-list.md](./design/provider-model-list.md)。
+- **#44/#45 `/tg/webhook` 设计行为**：`inline_query` 的 `fy` 文本翻译仅立即返回占位候选，`chosen_inline_result` 由 `queueFor` 在 chosen 分支先识别 `fy` 并直接投递独立 `fyTranslate` 队列（绕过现有 `chosen` 2/32，满 503）异步翻译并编辑；回复 @BOT 仅检测被回复纯文本消息中恰好一个受支持 X 链接并复用现有解析/翻译；回复触发/被回复目标不支持（含非 X/空/多链接/媒体/caption/相册/转发/频道/服务/机器人消息）时统一固定错误且不做解析/下载/上游/翻译/缓存/业务 trace，非回复 service update 忽略。群/超级群必须显式 @BOT，私聊可省略；不扩展 `channel_post`。详见 [design/telegram-inline-fy.md](./design/telegram-inline-fy.md) 与 [design/telegram-reply-trigger.md](./design/telegram-reply-trigger.md)。
+- **#47/#48 UI**：`/admin/providers` 增加模型拉取/搜索选择状态机；公网解析页采用 only-dark 语义 token/层级改造，保留现有功能/布局/E2E 契约（Read Frog clean-room 参考，见 [design/ui-read-frog-alignment.md](./design/ui-read-frog-alignment.md)）。
+
 ## Legacy Node 说明
 
 旧 `server.js`/`lib/` 的接口和缓存行为（如 `data/cards` 磁盘缓存、内存图片缓存 `x-proxy-cache`、1×1 占位图、单独清键盘请求、`RATE_LIMIT_DISABLED` 关闭全部限流及旧默认端口 `8787`）仅属于历史参考，不代表当前 Go 生产服务；Go 部署与测试以本文与 [testing.md](./testing.md) 为准。

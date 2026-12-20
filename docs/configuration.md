@@ -230,6 +230,20 @@ curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
 | `/admin/providers` 返回 404 | `PUBLIC_DIR` 缺少 `admin/providers.html`（静态资源未随包上传） |
 | 管理页保存后提示版本冲突 | 其他会话已写入新 revision；点击页面“重新加载”获取最新配置后重试 |
 
+## 下一版设计参数（#43–#48，未实现）
+
+以下变量/约束为设计契约，当前 Go 服务尚未读取；实现后名称/默认值按对应 issue 复核并在此表更新：
+
+| 变量/参数 | 设计默认值 | 说明 |
+| --- | --- | --- |
+| `TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN` | `6` | #44 `fy` 文本翻译 per-user（Telegram `from.id`）每分钟上限；`inline_query` 超限返回提示、`chosen` 超限返回错误，不调用 Provider |
+| `TELEGRAM_BOT_USERNAME` | 未设置 | 可选覆盖；未设置时由 `getMe` 获取并缓存 bot username（#45 mention/命令识别，不硬编码 `@ptxxbot`） |
+| Admin 模型拉取 | 复用 8s/限流 | #46 `POST /admin/api/providers/{id}/models` 使用已保存 Provider 的 `timeout_ms` 与 8s 较小值，复用 Admin 测试限流（10/IP/min、30 全局/min），不新增持久配置 |
+
+- #44/#45 Telegram 运维前提：BotFather 开启 inline 模式（`/setinline`）与 inline feedback（`/setinlinefeedback`，否则不会收到 `chosen_inline_result`）；群默认隐私模式下需显式 @BOT（官方 FAQ/Features 链接见 `docs/design/telegram-reply-trigger.md`）。
+- #46 不改变现有 `PROVIDER_*`/`TRANSLATE_*` 变量语义与 ProviderStore schemaVersion；模型列表不落库。
+- #47/#48 无新增环境变量；只涉及静态 token/样式与 E2E 验收，详见 `docs/design/ui-read-frog-alignment.md`。
+
 ## 安全边界
 
 - 媒体代理只允许 HTTPS 且主机在 `IMAGE_PROXY_HOSTS`（精确或子域）；重定向上限 4 次且必须保持 HTTPS 与白名单主机；图片最大 8 MiB、类型白名单（PNG/JPEG/GIF/WebP/AVIF）；失败返回 502/504 且 `no-store`，不返回占位图。

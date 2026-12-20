@@ -64,6 +64,22 @@ SKIP_E2E=1 npm run verify          # 完整门禁但显式跳过三个浏览器 
 SKIP_E2E=1 npm run test:e2e        # 单独显式跳过导出 E2E
 ```
 
+## 下一版设计验收（#43–#48，未实现）
+
+当前测试套件尚未包含以下验收；各实现 issue 按此矩阵补测试并在合并前同步更新本节：
+
+| Issue | 必测范围 | 命令/截图 |
+| --- | --- | --- |
+| #44 Inline `fy` | 语法/空白/256 截断/显式 fy 优先；占位不调用 Translator；chosen 异步翻译/编辑/清键盘；`queueFor` 先路由 `fyTranslate`（绕过 chosen 2/32）；无卡片、原文 `<details>`、原文=译文去重；失败/限流/分别填满 chosen 与 fyTranslate 双向隔离/满 503/revision；无原文/key 泄漏 | `cd go && go test -count=1 ./internal/telegram ./internal/rich ./internal/app ./internal/translate`；`go test -race -count=1 ./internal/telegram ./internal/trace` |
+| #45 回复 @BOT | getMe/mention/entity；纯文本恰好一个 X 链接进入 deliver；群无 @BOT 忽略；非 X/空/多链接/媒体/caption/相册/转发/频道/服务/机器人/富文本在回复触发/目标不支持时（私聊无 @BOT 或任意显式 @BOT）→ 固定错误且 Service/Upstream/Translator/Card 调用 0、无业务 trace；非回复 service update 忽略；群/私聊/隐私/去重 | `cd go && go test -count=1 ./internal/telegram ./internal/app ./internal/service ./internal/rich`；真实群 smoke（线上） |
+| #46 模型拉取 API | 认证/CSRF/Origin/限流/404/503；mock `GET /v1/models` 成功/空/401/403/429→502 rate_limited/5xx/timeout/畸形/超 1 MiB/重定向/私网；key/上游原文不泄漏；revision/文件无变化 | `cd go && go test -count=1 ./internal/admin ./internal/provider ./internal/app`；`go test -race -count=1 ./internal/admin ./internal/provider` |
+| #47 Admin UI | mock `/v1/models` 的 idle/loading/error/empty/success/搜索选择/未保存禁用/旧响应丢弃；现有 CRUD/ETag/冲突/链测/无 key 泄漏/PC 手机布局 | `node test/admin-providers.e2e.mjs`；更新 `test-results/admin-providers/desktop-1440.png`、`mobile-390.png` |
+| #48 公网 UI | Go-backed web-review（从旧 Node `server.js` 迁移或并跑）：QR 可解码/深底浅色/无底板、标签顺序/颜色、PC 双栏/sticky、手机 QR 前置/固定操作栏/44px 触控、媒体完整、导出预览；only-dark 语义 token 截图 | `node test/web-review.e2e.mjs`（Go-backed 后）+ `node test/export.e2e.mjs`；更新 `test-results/web-review/*.png` |
+
+- 通用文档/脚本检查：`git diff --check`、`node --check scripts/deploy.mjs scripts/deploy-lib.mjs scripts/verify.mjs`；最终按 `docs/testing.md` 跑 `npm run verify`（Chrome/Edge 不可用时显式 `SKIP_E2E=1`，不可默认跳过）。
+- Telegram 无法本机直连：单元用 fake Bot API/Update fixture；真实群隐私/客户端验收需线上执行并记录实际结果，不虚报。
+- 设计契约/验收/共享文件分别见 `docs/design/telegram-inline-fy.md`、`telegram-reply-trigger.md`、`provider-model-list.md`、`ui-read-frog-alignment.md`。
+
 ## 新增测试约定
 
 - 默认不访问外网；上游用 `httptest` 或注入 `HTTPClient`/transport，翻译用假服务器，Telegram 用假 `request`/Bot API 替身，不要调用真实 Bot API。

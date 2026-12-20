@@ -143,3 +143,12 @@ Tweet 数据要求：
 - 不把 Noto Sans SC 作为卡片默认字体；不横向压扁文字；不返回纯色/1×1 占位图。
 - 不把旧 Node 的环境变量、磁盘卡片缓存或全局关闭限流等行为写回 Go 生产。
 - 翻译链始终以 Provider 快照隔离请求，禁止让旧 revision 缓存或挂起结果串到新配置；Provider 存储不可用/未注入 ChainTester 时按真实错误返回 503，不伪装为已执行。
+
+## 11. 下一版设计契约（#43–#48，未实现）
+
+- 本版新增需求的设计/接口/验收以 `docs/design/` 四份文档为准：`telegram-inline-fy.md`（#44）、`telegram-reply-trigger.md`（#45）、`provider-model-list.md`（#46）、`ui-read-frog-alignment.md`（#47/#48）。设计未实现前，不把其中接口/行为描述为当前生产能力。
+- #44：`@bot fy <text>` 固定中文翻译，立即占位、chosen 后异步翻译；per-user 可配置限流；`queueFor` 的 chosen 分支先识别 `fy`（query/result_id 前缀）并直接投递独立 `fyTranslate` 队列（独立 workers/容量，满 503；不得先进入现有 `chosen` 2/32 或普通队列）；无导出卡，译文可见 + `<details><summary>点击查看原文</summary>` 原文折叠，原文=译文只显示一份；成功无 via/#trace，失败可带 #trace。
+- #45：回复 @BOT 仅处理被回复消息中恰好一个受支持 X 链接并复用现有解析+翻译；群/超级群必须显式 @BOT，私聊可省略；回复触发/被回复目标不支持（含非 X/空/多链接/媒体/caption/相册/转发/频道/服务/机器人消息）时统一固定错误，非回复 service update 忽略；不做解析/下载/上游/翻译/缓存/业务 trace；不扩展 `channel_post`。
+- #46/#47：`POST /admin/api/providers/{id}/models` 只使用已保存 Provider 配置，服务端代理 `/models`，复用认证/CSRF/限流/超时/SSRF/错误分类/脱敏/1 MiB 上限，不落库/不改 revision；Admin UI 采用 idle/loading/error/empty/success 状态机，未保存改动提示先保存。
+- #48：Admin/公网 UI 仅 clean-room 参考 Read Frog commit `7951ef0`（GPL-3.0，不复制代码/CSS/图标/品牌资产）；保留 XPost 蓝，只引入暗色语义 token/层级/elevation/状态色；公网 only-dark，保留 QR/媒体/PC 手机布局/导出；web-review E2E 迁移或并跑 Go-backed `xpostd`。
+- 依赖与顺序：#43 设计文档为全部实现前置；#44/#45 同改 `telegram.go`，仅按同文件修改顺序合并；#46 → #47；#48 可与其余并行。验收/共享文件详见各设计文档与 `docs/testing.md`。
