@@ -54,10 +54,10 @@
 
 Admin 管理页：
 
-- 页面：`<PUBLIC_BASE>/admin/providers`，不挂首页/解析页导航，暗色 PC 双栏（分组树/生效顺序 + 编辑/测试区）、手机单列底部固定保存栏；HTML 带 `Cache-Control: no-cache`、`noindex,nofollow`、`X-Frame-Options: DENY`、`nosniff`、`Referrer-Policy: no-referrer` 与专用 CSP，静态资源同样带 `noindex,nofollow`。
-- 功能：登录/退出（会话 12h、登录限流 5/IP 与 20 全局每 5 分钟）、Provider 新增/编辑/复制/删除/启停、分组 CRUD、组内与分组上下排序、当前生效顺序草稿预览、只写 API Key（留空保留、新值替换、明确按钮清除，不写入 DOM/页面/URL/日志）、单 Provider 测试、整链测试、ETag/`If-Match`/`expectedRevision` 保存与 412 冲突重载；401 自动回登录；退出清空页面草稿。
+- 页面：`<PUBLIC_BASE>/admin/providers`，不挂首页/解析页导航，only-dark 语义 token（保留 XPost 蓝、分层表面/10%·16% 边框/状态色/elevation/focus-visible 焦点环）PC 双栏（分组树/生效顺序 + 编辑/测试区）、手机单列底部固定保存栏与 ≥44px 触控；编辑区按基本信息/连接/模型/高级/测试分区；HTML 带 `Cache-Control: no-cache`、`noindex,nofollow`、`X-Frame-Options: DENY`、`nosniff`、`Referrer-Policy: no-referrer` 与专用 CSP，静态资源同样带 `noindex,nofollow`。
+- 功能：登录/退出（会话 12h、登录限流 5/IP 与 20 全局每 5 分钟）、Provider 新增/编辑/复制/删除/启停、分组 CRUD、组内与分组上下排序、当前生效顺序草稿预览、只写 API Key（留空保留、新值替换、明确按钮清除，不写入 DOM/页面/URL/日志）、单 Provider 测试（连接区行内反馈，连接字段变更清旧结果）、整链测试、模型拉取 UI（模型字段旁“拉取模型”，未保存改动禁用并提示“先保存再拉取”，状态 idle/loading/error+重试/empty/success 可搜索列表选择与手动输入，切换 Provider/重载/保存/退出丢弃旧响应，本地 429 按 `Retry-After` 提示，不展示密钥或上游正文）、ETag/`If-Match`/`expectedRevision` 保存与 412 冲突重载；401 自动回登录；退出清空页面草稿与模型列表。
 - 整链测试：`POST /admin/api/chain/test` 由自动注入的 `translate.TestChain` 使用当前 Provider 快照执行真实回退链（隔离临时引擎，不写生产翻译缓存/冷却），返回 `ok/groupId/providerId/output/latencyMs/category/errorClass/code/attempts[]`；逐 attempt 含 `groupId/providerId/ok/latencyMs/category/errorClass`。全链失败在 200 结果中返回 `ok:false`、`code:CHAIN_TEST_FAILED`、`errorClass:all_providers_failed`；仅存储不可用/未注入 ChainTester 时返回 503（对应持久化错误或 `CHAIN_TESTER_UNAVAILABLE`）。
-- 模型列表：`POST /admin/api/providers/{id}/models` 使用已保存 Provider 快照的 BaseURL/APIKey 服务端请求 `<base_url>/models`，超时 `min(provider.timeout_ms, 8s)`、响应上限 1 MiB、无重试；成功返回 `providerId/models/count/latencyMs`（模型 ID TrimSpace、控制字符/超 200 rune 过滤、去重保序，空列表 200）；失败返回 `MODELS_FETCH_FAILED` + 脱敏 category/状态（timeout 504，其余上游/解析错误 502），不返回上游正文/URL/key；不修改 ProviderStore schema/revision、不落库/不写翻译缓存；与 Admin 测试共享 10/IP/分钟、30 全局/分钟限流。
+- 模型列表：`POST /admin/api/providers/{id}/models` 使用已保存 Provider 快照的 BaseURL/APIKey 服务端请求 `<base_url>/models`，超时 `min(provider.timeout_ms, 8s)`、响应上限 1 MiB、无重试；成功返回 `providerId/models/count/latencyMs`（模型 ID TrimSpace、控制字符/超 200 rune 过滤、去重保序，空列表 200）；失败返回 `MODELS_FETCH_FAILED` + 脱敏 category/状态（timeout 504，其余上游/解析错误 502），不返回上游正文/URL/key；不修改 ProviderStore schema/revision、不落库/不写翻译缓存；与 Admin 测试共享 10/IP/分钟、30 全局/分钟限流（本地超限 `429 RATE_LIMITED`/`rate_limit` + `Retry-After`）。UI 消费该接口并保持上述状态机与安全约束。
 - 部署日志：应用部署完成消息包含公网地址、完整的 `<PUBLIC_BASE>/admin/providers` 管理页地址与 build；未配置管理员环境变量时在该行注明返回 404。`/api/health.deployLog` 只返回发送状态。
 
 公网页面（首页、解析页、OG 直出页、播放器页）：
@@ -142,7 +142,7 @@ Tweet 数据要求：
 
 - 统一门禁：`npm run verify`（gofmt → Go 单测 → 指定 race 包 → Linux 构建 → Node 单测 → 浏览器 E2E）；快速：`npm run verify -- --quick`；细节见 [docs/testing.md](docs/testing.md)。
 - Go 单测不访问外网；上游/翻译/Telegram/媒体用本地 `httptest` 或注入替身；E2E 使用 `test/mock-upstream.mjs`，管理页 E2E 为 `test/admin-providers.e2e.mjs`。
-- 必须覆盖的关键回归：quick/full 与后台补齐、卡片单飞/超时/取消/缓存上限/上传校验、媒体代理重试与 page 切片、webhook 队列满 503、health 降级原因、trace attempts 确定性、Admin 认证/CSRF/Origin/限流/key 脱敏、管理页登录/CRUD/排序/只写密钥/冲突重载/退出失效/PC 与手机布局/无公开入口、部署日志管理页 URL、Provider store 版本冲突与迁移、Provider 分组回退/冷却/重试/errorClass/revision 隔离/整链测试与脱敏、公网 only-dark 语义 token/焦点环/二维码/媒体/标签/PC 与手机布局。
+- 必须覆盖的关键回归：quick/full 与后台补齐、卡片单飞/超时/取消/缓存上限/上传校验、媒体代理重试与 page 切片、webhook 队列满 503、health 降级原因、trace attempts 确定性、Admin 认证/CSRF/Origin/限流/key 脱敏、管理页登录/CRUD/排序/只写密钥/冲突重载/退出失效/模型拉取状态机/PC 与手机布局/无公开入口、部署日志管理页 URL、Provider store 版本冲突与迁移、Provider 分组回退/冷却/重试/errorClass/revision 隔离/整链测试与脱敏、公网 only-dark 语义 token/焦点环/二维码/媒体/标签/PC 与手机布局。
 
 ## 10. 禁止项与已知边界
 
@@ -153,8 +153,8 @@ Tweet 数据要求：
 - 不把旧 Node 的环境变量、磁盘卡片缓存或全局关闭限流等行为写回 Go 生产。
 - 翻译链始终以 Provider 快照隔离请求，禁止让旧 revision 缓存或挂起结果串到新配置；Provider 存储不可用/未注入 ChainTester 时按真实错误返回 503，不伪装为已执行。
 
-## 11. 下一版设计契约（#47，未实现）
+## 11. Admin UI 设计契约（#47，已实现）
 
-- 未实现需求的设计/接口/验收以 `docs/design/ui-read-frog-alignment.md`（#47）为准；#44 `telegram-inline-fy.md`、#45 `telegram-reply-trigger.md`、#46 `provider-model-list.md` 与 #48 公网暗色 UI 已实现（当前行为见第 3 节及各实现说明）。设计未实现前，不把其中接口/行为描述为当前生产能力。
-- #47 Admin UI：Admin 管理页采用 only-dark 语义 token/层级，并接入已实现的 `POST /admin/api/providers/{id}/models`，提供 idle/loading/error/empty/success 状态机、模型搜索选择与未保存改动提示；不改变现有 API/存储/业务契约。
+- #44 `telegram-inline-fy.md`、#45 `telegram-reply-trigger.md`、#46 `provider-model-list.md`、#47 `ui-read-frog-alignment.md` 与 #48 公网暗色 UI 均已实现；当前行为以本文第 3 节、[docs/http-api.md](docs/http-api.md) 与对应设计/实现说明为准。
+- #47 Admin UI：Admin 管理页采用 only-dark 语义 token/层级，并接入 `POST /admin/api/providers/{id}/models`，提供 idle/loading/error/empty/success 状态机、可搜索模型选择、未保存改动禁用提示与旧响应丢弃；不改变现有 API/存储/业务契约。
 - 验收/共享文件详见设计文档与 `docs/testing.md`。

@@ -1,6 +1,6 @@
 # Read Frog 风格 UI/UX 对齐设计（Admin + 公网解析页）
 
-> 状态：#48 公网解析页暗色 UI 与 #46 模型拉取 API 已实现；#47 Admin UI 设计定稿、待实现（依赖已实现的 #46 API）。Owner 决策 2026-12-21。本文记录视觉/交互契约与验收。
+> 状态：#48 公网解析页暗色 UI、#46 模型拉取 API 与 #47 Admin 管理页均已实现（Owner 决策 2026-12-21）。本文记录视觉/交互契约、当前实现与验收。
 > 范围：Admin `/admin/providers` 的 Read Frog 风格 UX 与模型拉取入口（#47）；公网解析页 `public/` 的暗色 token/视觉层级改造（#48）；不改变现有功能契约。
 > 依赖：设计文档 #43；#47 依赖 #46 API 契约；#48 与 #44/#45/#46 无代码依赖，可并行。
 
@@ -21,11 +21,11 @@
 - 官方/文档 UX 说明：https://www.readfrog.app/zh/docs/providers/overview（选择/获取模型、测试连接、启用分配）。
 
 ### 1.2 当前实现证据
-- Admin token/布局：`public/admin/providers.css:2-20`（纯黑 `#000`、panel `#16181C`、边框 `#2F3336`、蓝 `#1D9BF0`）、`:217-240`（PC 双栏）、`:495-575`（底部保存条与 ≤860px 手机单列/44px 触控）。
-- Admin 行为：`public/admin/providers.js:994-1114`（编辑器；模型普通输入 `:1027-1034`）、`:919-992`（测试卡）、`:1287-1314`（保存条）、`:1520-1588`（保存/ETag/冲突）、`:1591-1640`（单测请求与旧响应保护）。
-- 公网 token/布局：`public/style.css:2-14`（纯黑/panel/边框/蓝）、`:157-174`（PC 内容 1fr + 300px sticky 侧栏/QR 卡）、`:369-410`（≤960px 单列、QR 前置、底部固定操作栏、44px 触控）；`public/tweet.html:2`、`public/index.html:2`（固定 `data-theme="dark"` / `color-scheme: only dark`）。
+- Admin token/布局：`public/admin/providers.css`（only-dark 语义 token：`--bg/--surface-1..3/--border/--input-border/--focus-ring/--radius-*/--shadow-*`，保留 XPost 蓝；PC 双栏、`@media (max-width: 860px)` 手机单列/底部固定保存条/44px 触控）。
+- Admin 行为：`public/admin/providers.js`（`renderProviderEditor` 基本信息/连接/模型/高级分区、`renderModelField`/`fetchProviderModels` 模型拉取状态机、`renderProviderTestCard` 连接测试与内联连接反馈、保存/ETag/冲突与旧响应保护）。
+- 公网 token/布局：`public/style.css`（only-dark 语义 token：`#0A0A0B` 背景/分层表面/10%·16% 边框/XPost 蓝/状态色/elevation/focus-visible；PC 双栏 + sticky 侧栏/QR 卡、≤960px 单列、QR 前置、底部固定操作栏、44px 触控）；`public/tweet.html`、`public/index.html`（固定 `data-theme="dark"` / `color-scheme: only dark`）。
 - 公网功能/渲染入口：`public/tweet.js:79-126`（QR canvas/card）、`:2208`（`renderTweet`）、`:2357`（`boot`）、`:1923-1941`（quick/full 加载）；导出/媒体/查看器在 `tweet.js` 与 `style.css` 内。
-- 现有 E2E 契约：`test/admin-providers.e2e.mjs:1-7,67-120,494-574`（mock、PC/手机布局、截图）；`test/web-review.e2e.mjs:27-42`（当前启动旧 Node `server.js`）、`:44-52`（等待服务）、`:478-520`（QR 暗底比例、标签顺序/颜色 `rgb(227,179,65)` / `rgb(29,155,240)`）、`:565-623`（手机布局/触控/导出）；`test/export.e2e.mjs` 为 Go 导出 E2E。
+- 现有 E2E 契约：`test/admin-providers.e2e.mjs`（mock `/v1/chat/completions` 与 `/v1/models` 各场景、CRUD/ETag/冲突/整链/密钥只写/PC 手机布局/截图）；`test/web-review.e2e.mjs`（Go-backed `xpostd`，only-dark token、QR 暗底/标签颜色、PC/手机布局与触控）；`test/export.e2e.mjs` 为 Go 导出 E2E。
 
 ## 2. Owner 已定方向与设计原则
 
@@ -67,18 +67,18 @@
 - API Key 字段保留只写语义（已配置/留空保留/清除按钮）；不把已保存 key 写入 DOM。
 
 ### 4.2 模型拉取 UX（依赖 #46）
-- 模型字段旁增加 `拉取模型` 按钮：
+- 模型字段旁增加 `拉取模型` 按钮（已实现）：
   - idle → loading（禁用 + `拉取中…`）→ error（红色内联提示 + `重试`）→ empty（`未返回模型` + 重试）→ success（可搜索 Combobox/可访问列表，选中写回 `provider.model` 并标记 dirty）。
-  - 当前 Provider 有未保存改动时禁用拉取并提示“修改后请先保存”（或按 #46 约定）；请求使用已保存配置，key 不出服务端。
-  - 切换 Provider、丢弃/重载、退出登录时清空模型列表；请求 token/选中项校验防止旧响应覆盖新 Provider（参考现有 `runProviderTest`，`providers.js:1591-1640`）。
-  - 保留手动输入/自定义模型模式；不因拉取失败阻止保存已有模型。
-- 单 Provider 测试可参考 Read Frog 的连接测试反馈（pending/成功/失败/慢提示、输入变更清旧结果），但保持现有 `/providers/{id}/test` 语义与旧 E2E 兼容；错误只展示分类/错误码，不展示上游 body/key。
+  - 当前 Provider（含新 Provider、密钥草稿/清除）有未保存改动时禁用拉取并提示“先保存再拉取：模型拉取使用已保存的 Provider 配置。”；请求使用已保存配置，key 不出服务端。
+  - 切换 Provider、丢弃/重载、保存、退出登录时清空模型列表并递增请求 token；响应按 token/Provider/会话 CSRF 校验，旧响应不得覆盖新 Provider。
+  - 保留手动输入/自定义模型模式；不因拉取失败阻止保存已有模型；本地 Admin `429 RATE_LIMITED` 按 `Retry-After` 显示等待秒数，上游 429 展示“上游限流”，不展示上游 body/key。
+- 单 Provider 测试展示连接测试的 pending/成功/失败内联状态，连接字段变更会清除旧结果；保持现有 `/providers/{id}/test` 语义与旧 E2E 兼容；错误只展示分类/错误码，不展示上游 body/key。
 
-### 4.3 验收（#47）
+### 4.3 验收（#47，已实现）
 - `go test` 回归（Admin/Provider/App）；`node --check scripts/deploy.mjs scripts/deploy-lib.mjs scripts/verify.mjs`。
-- `test/admin-providers.e2e.mjs` 扩展 mock `GET /v1/models`：成功/空/401/429/畸形/超时、loading/重试/搜索选择/手动输入/未保存禁用/旧响应丢弃/无 key 泄漏；现有 CRUD/ETag/冲突/链测/布局/手机触控全部保持。
-- 截图更新：`test-results/admin-providers/desktop-1440.png`、`mobile-390.png`；检查 PC 1440 双栏无横向溢出、手机 390 单列/44px 触控/底部固定保存条。
-- 文档同步：`docs/http-api.md`（#46 接口）、`docs/testing.md`、`README.md`、`SPEC.md`。
+- `test/admin-providers.e2e.mjs` 已扩展 mock `GET /v1/models`：成功/空/401/429/5xx/畸形/超时、loading/重试/搜索选择/手动输入/未保存禁用/本地 429 Retry-After/旧响应丢弃/无 key 或上游正文泄漏；现有 CRUD/ETag/冲突/链测/布局/手机触控全部保持。
+- 截图更新：`test-results/admin-providers/desktop-1440.png`、`mobile-390.png`（PC 含展开的模型选择器）；检查 PC 1440 双栏无横向溢出、手机 390 单列/44px 触控/底部固定保存条。
+- 文档同步：`docs/http-api.md`、`docs/configuration.md`、`docs/testing.md`、`docs/architecture.md`、`README.md`、`SPEC.md`。
 
 ## 5. 公网解析页（issue #48）改造
 
@@ -91,7 +91,7 @@
 
 ### 5.2 兼容与测试风险
 - 现有 E2E 精确断言：`test/web-review.e2e.mjs:478-520`（QR 暗底比例/无浅色底板、译文/原文标签顺序与颜色 `rgb(227,179,65)`/`rgb(29,155,240)`）、`:565-623`（手机 QR 位置/操作栏 fixed/触控 ≥44/导出 overlay）；改色/改布局必须**有意更新断言并保存新截图**，不能无说明放宽。
-- **web-review E2E 当前启动旧 Node `server.js`**（`test/web-review.e2e.mjs:27-52`）：#48 必须迁移为启动 Go `xpostd`（使用 `test/mock-upstream.mjs` 或等价本地 mock）或新增 Go-backed web review E2E 并与现有检查并跑；否则验收不代表生产。
+- `test/web-review.e2e.mjs` 已迁移为构建并启动 Go `xpostd`（配合 `test/mock-upstream.mjs` 假上游）并校验 `/api/version` 构建号，验收对应当前生产实现。
 - 导出功能继续由 `test/export.e2e.mjs`（Go）覆盖；不改变导出卡逻辑（服务端卡/浏览器 Canvas 导出不在本 UI 改版范围）。
 - 截图更新：`test-results/web-review/desktop-300-qr-labels-actions.png`、`mobile-300-qr-labels-actions.png`、`desktop-media-9.png`、`mobile-media-9.png`（以及新增的首页/暗色 token 截图，若 E2E 生成）。
 
@@ -112,11 +112,11 @@
 | #47 | Admin Read Frog 风格 UX + 模型拉取 UI/E2E | #43、#46 | `public/admin/{providers.html,providers.css,providers.js}`、`test/admin-providers.e2e.mjs`、`docs/testing.md` |
 | #48 | 公网解析页 Read Frog 风格暗色 UI + Go-backed E2E | #43 | `public/{style.css,tweet.html,tweet.js,index.html,player.html}`、`test/web-review.e2e.mjs`、`docs/testing.md` |
 
-- #44/#45 与 #46–#48 无代码依赖；#47 需等 #46 API 契约/实现；#48 可与其余并行，但文档 PR 由 #43 先约定章节避免冲突。
+- #44/#45 与 #46–#48 无代码依赖；#47 已消费 #46 API 契约/实现；#48 已与其余并行完成。
 - 所有 issue 合并前必须同步更新各自文档章节与测试/截图；不改变 #43 约定的安全/无公开入口/密钥只写/only-dark 边界。
 
-## 7. 待 Owner 确认的视觉细节（不改变已定方向）
-- 中性背景具体色值/对比度（保持 XPost 蓝；建议 `#0A0A0B`/`#111214`/`#1A1B1E` 起步，以截图微调）。
-- 状态色精确色值与圆角/阴影强度（需满足 WCAG/视觉验收；不得影响现有 E2E 断言的可读性）。
-- 是否将公网“译文/原文”标签颜色也迁移到新状态色（建议保持语义色/高对比；若改动需同步更新 `web-review.e2e.mjs` 断言）。
-- Admin 是否将单 Provider 测试卡移入字段旁（建议保留现有卡兼容 E2E，可渐进增强）。
+## 7. 已落实的视觉细节
+- 中性背景使用 `#0A0A0B`、表面 `#111214`/`#1A1B1E`/`#222327`、10%/16% 白色边框与输入边框；保留 XPost 蓝 `#1D9BF0` 作为主按钮/链接/焦点/选中色。
+- 状态色继续使用 warn `#E3B341`、success `#00BA7C`、danger `#F4212E` 配 12% 背景 tint；统一 8/12/16/18 圆角与 sm/md/lg 阴影/focus-visible 焦点环。
+- 公网“译文/原文”标签保持现有语义色与顺序（现有 `web-review.e2e.mjs` 断言不变）。
+- Admin 保留独立测试卡（兼容旧 E2E）并在连接分区增加内联连接状态；模型分区包含手动输入、拉取按钮、内联状态与可搜索模型列表。

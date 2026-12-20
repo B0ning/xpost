@@ -95,7 +95,7 @@ test('健康检查、版本标记与入口页', async () => {
   const html = await home.text();
   assert.match(html, /color-scheme: only dark/);
   assert.match(html, /<meta name="color-scheme" content="dark">/);
-  assert.match(html, /background: #000000/);
+  assert.match(html, /background: #0A0A0B/);
 });
 
 test('quick 接口秒回基础数据', async () => {

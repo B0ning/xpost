@@ -1,8 +1,8 @@
 # Provider 模型列表拉取（Admin API）设计
 
-> 状态：已实现（issue #46；Admin UI 由 #47 实现）；Owner 决策 2026-12-21。本文记录后端接口契约、当前行为与验收。
+> 状态：已实现（issue #46 API；Admin UI 已由 #47 接入）；Owner 决策 2026-12-21。本文记录后端接口契约、当前行为与验收。
 > 范围：`POST /admin/api/providers/{id}/models` 服务端代理、错误/限流/超时/SSRF/响应契约与测试；不修改 ProviderStore schema，不新增翻译协议。
-> 依赖：设计文档 #43；#47 依赖本文接口契约；与 #44/#45/#48 无代码依赖。
+> 依赖：设计文档 #43；#47 已消费本文接口契约；与 #44/#45/#48 无代码依赖。
 
 ## 1. 目标与非目标
 
@@ -34,8 +34,8 @@
 - Admin 路由/限流：`go/internal/admin/handler.go:62-82`（会话/限流器初始化）、`:110-174`（现有路由与 `/providers/{id}/test` 解析）；`config.go:24-45`（测试限流 10/IP/min + 30 全局/min、测试超时 8s、响应文本上限 4000 等）。
 - 单 Provider 测试实现：`go/internal/admin/providers.go:244-278`（认证/CSRF/Origin、已保存快照、限流）、`:280-346`（向 `<base>/chat/completions` 发 POST、1 MiB body、Provider timeout 与 8s 取小、无重试）、`:348-376`（状态/错误分类：auth/rate_limited/http_error/timeout/canceled/network）。
 - Admin 响应/错误契约：`go/internal/admin/handler.go:185-225`（`writeJSON`、`writeAPIError`、`writeRateLimited`）；`docs/http-api.md` 当前 Admin 接口章节（`:251-345`）。
-- UI 当前模型字段：`public/admin/providers.js:1027-1034`（普通文本输入，无拉取按钮）；Admin 页面响应 CSP `connect-src 'self'`（`docs/http-api.md:221`）禁止浏览器直连 Provider。
-- E2E mock：`test/admin-providers.e2e.mjs:67-120` 当前仅处理 `POST /v1/chat/completions`，`GET /v1/models` 会 404；#47 需扩展 mock。
+- UI 模型字段：`public/admin/providers.js` 的 `renderModelField`/`fetchProviderModels`（拉取按钮、loading/error+重试/empty/success 可搜索列表、手动输入、未保存禁用“先保存再拉取”提示、旧响应丢弃）；Admin 页面响应 CSP `connect-src 'self'`（`docs/http-api.md`）禁止浏览器直连 Provider。
+- E2E mock：`test/admin-providers.e2e.mjs` 已扩展 `GET /v1/models`（成功/空/401/429/5xx/畸形/超时）并覆盖模型拉取 UI 状态与无泄漏断言。
 
 ## 3. 接口契约
 
@@ -47,7 +47,7 @@
 - CSRF/Origin：必须 `Content-Type: application/json`（允许 charset）、`X-CSRF-Token` 有效、Origin/Referer 属于允许集；否则 403。
 - 请求体：可空或 `{}`；未知字段拒绝；上限沿用 Admin 64 KiB（`admin.MaxRequestBodyBytes`）。
 - Provider 必须已保存：按当前 `ProviderStore` 快照查找 `id`；不存在 404 `PROVIDER_NOT_FOUND`；ProviderStore 不可用/损坏返回现有持久化 503 错误（`STORE_*`）。
-- 限流：建议复用 `testLimiter`（10/IP/分钟 + 30 全局/分钟）或独立同参数 limiter；超限返回 `429 RATE_LIMITED` + `Retry-After`（复用 `writeRateLimited`）。若复用，需在文档说明与单 Provider 测试共享配额。
+- 限流：复用 `testLimiter`（10/IP/分钟 + 30 全局/分钟）；超限返回 `429 RATE_LIMITED`（`category:"rate_limit"`）+ `Retry-After`（复用 `writeRateLimited`），并与单 Provider 测试共享配额。
 
 ### 3.2 上游请求
 - 目标：`strings.TrimRight(provider.BaseURL, "/") + "/models"`（Provider 仅支持 OpenAI-compatible；不支持 Read Frog Open Responses 的 replace-last-path 规则）。
@@ -86,9 +86,9 @@
 | 超时/取消 | 504/502 | `MODELS_FETCH_FAILED` | timeout/canceled |
 | 网络错误 | 502 | `MODELS_FETCH_FAILED` | network |
 | 非 JSON/结构不符/超 1 MiB | 502 | `MODELS_FETCH_FAILED` | invalid_response |
-| 请求过频 | 429 | `RATE_LIMITED` | request + Retry-After |
+| 请求过频 | 429 | `RATE_LIMITED` | rate_limit + Retry-After |
 
-- 上游 429 固定映射为本地 `502 MODELS_FETCH_FAILED` + category `rate_limited`（与本地 Admin 限流 429 区分）；UI 显示上游限流，不展示上游响应体。
+- 上游 429 固定映射为本地 `502 MODELS_FETCH_FAILED` + category `rate_limited`（与本地 Admin 限流 429 `RATE_LIMITED`/`rate_limit` 区分）；UI 显示上游限流，不展示上游响应体。
 - 错误响应不得包含上游响应体、URL 查询串、API key、Provider 名称以外的敏感信息；Provider 名/问题摘要可用 `snapshot.Sanitize` 处理；日志只记录 providerId/category/duration/status，不记录 key/原始 body。
 
 ## 4. UI 状态机（#47 消费本契约）
@@ -105,8 +105,8 @@ stateDiagram-v2
   empty --> loading: 点击重试
 ```
 
-- 按钮使用已保存配置；当前 Provider 有未保存改动（`isDirty()`）时禁用并显示“修改后请先保存”，或拉取后明确提示使用已保存配置（推荐禁用+提示，避免误解）。
-- 请求期间切换 Provider/丢弃/重载/退出：沿用 `runProviderTest` 的 token + 选中项校验（`public/admin/providers.js:1591-1640`），旧响应不得覆盖新 Provider。
+- 按钮使用已保存配置；当前 Provider（含新 Provider、密钥草稿/清除）有未保存改动时禁用并显示“先保存再拉取：模型拉取使用已保存的 Provider 配置。”。
+- 请求期间切换 Provider/丢弃/重载/保存/退出：沿用 `runProviderTest` 的 token + 选中项校验，旧响应不得覆盖新 Provider；本地 Admin `429 RATE_LIMITED` 展示按 `Retry-After` 计算的等待时间。
 - 状态：
   - idle：`拉取模型` 按钮（可带列表/搜索图标，不使用 Read Frog 品牌图标）；
   - loading：按钮禁用 + `拉取中…`/loading dots；
@@ -116,7 +116,7 @@ stateDiagram-v2
 - 模型列表仅存在页面内存；切换 Provider、`loadProviders()`、退出登录时清空；不写 localStorage/不提交到 ProviderStore。
 - 现有显式保存条、ETag/If-Match、冲突 reload、只写 API key、安全头/无公开入口保持不变。
 
-## 5. 测试与验收（issue #46；#47 负责 UI E2E）
+## 5. 测试与验收（issue #46 API；#47 UI E2E）
 
 ### 5.1 Go 单测（`go/internal/admin`、`go/internal/provider`、`go/internal/app`）
 - 路由/方法/认证/CSRF/Origin/Content-Type/空 body/未知字段/限流/405/404/存储不可用。
@@ -137,18 +137,18 @@ stateDiagram-v2
 - `cd go && go test -count=1 ./internal/admin ./internal/provider ./internal/app`
 - `go test -race -count=1 ./internal/admin ./internal/provider`
 - `node --check scripts/deploy.mjs scripts/deploy-lib.mjs scripts/verify.mjs`
-- 全量门禁 `npm run verify`；UI E2E 由 #47 在 `test/admin-providers.e2e.mjs` 扩展 `GET /v1/models` mock，覆盖 loading/error/retry/empty/success/搜索选择/未保存禁用/旧响应丢弃/无 key 泄漏，并更新 `test-results/admin-providers/desktop-1440.png`、`mobile-390.png`。
+- 全量门禁 `npm run verify`；UI E2E 位于 `test/admin-providers.e2e.mjs`，已覆盖 `GET /v1/models` mock 的 success/empty/401/429/5xx/malformed/timeout、loading/error+retry/搜索选择/手动输入/未保存禁用/本地 429 Retry-After/旧响应丢弃/无 key 或上游正文泄漏，并更新 `test-results/admin-providers/desktop-1440.png`、`mobile-390.png`。
 
 ## 6. 依赖、共享文件与后续 issue
 
-- 依赖 #43 设计文档；无实现依赖。是 #47 的前置契约。
+- 依赖 #43 设计文档；无实现依赖。已作为 #47 的接口契约落地。
 - 共享文件：
   - `go/internal/admin/handler.go`（路由/方法解析/limiter）、`providers.go`（`runProviderModels`/分类）、`config.go`（timeout/常量/响应类型）、`admin/*_test.go`。
   - `go/internal/provider/validate.go`（如抽 `ModelsURL` helper；不改已有校验语义）、`provider/*_test.go`。
   - `go/internal/app/app.go`（仅如注入 limiter/timeout 需要）、`docs/http-api.md`、`docs/configuration.md`、`docs/architecture.md`、`docs/testing.md`、`SPEC.md`、`README.md`。
-- #47（Admin UI）依赖本接口；#48（公网 UI）与 #44/#45 均无代码依赖，可并行；文档由 #43 先约定章节。
+- #47（Admin UI）已消费本接口；#48（公网 UI）与 #44/#45 均无代码依赖；文档由 #43 先约定章节。
 
 ## 7. 实现参数（已按 Owner 方案落实）
-- 复用 `testLimiter`：模型拉取与单 Provider 测试/整链测试共享 10/IP/min + 30 global/min；超限返回 `429 RATE_LIMITED` + `Retry-After`。
+- 复用 `testLimiter`：模型拉取与单 Provider 测试/整链测试共享 10/IP/min + 30 global/min；超限返回 `429 RATE_LIMITED`（`category:"rate_limit"`）+ `Retry-After`。
 - 模型列表不额外设置数量硬上限：仅受 1 MiB 响应上限与模型 ID 200 rune 过滤约束，不任意截断。
-- 模型列表仅存在响应中，不做服务端缓存、不写 ProviderStore/revision。#47 UI 在 Provider 有未保存改动时禁用拉取并提示先保存。
+- 模型列表仅存在响应中，不做服务端缓存、不写 ProviderStore/revision。#47 UI 在 Provider 有未保存改动时禁用拉取并提示“先保存再拉取”，切换 Provider/重载/退出时清空列表，成功后可搜索选择并保留手动输入。
