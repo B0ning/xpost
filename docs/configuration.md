@@ -57,8 +57,13 @@
 - 地址：`<PUBLIC_BASE>/admin/providers`（独立页面，不挂解析页/首页导航，`<meta name="robots" content="noindex,nofollow">`）。页面本身可公开加载登录壳，但不含任何 Provider 数据；所有 `/admin/api/*` 读取、写入、测试与退出操作都需要管理员会话与 CSRF token。
 - 登录：`POST /admin/api/login`（JSON 口令，会话 12 小时，Cookie `Path=/admin; HttpOnly; SameSite=Strict`）；单 IP 5 次/5 分钟、全局 20 次/5 分钟的登录限流，超限返回 429 与 `Retry-After`。未配置 `ADMIN_PASSWORD` 时页面显示未启用提示，API 返回 404。
 - Provider/分组：按整份配置 GET/PUT `/admin/api/providers`（ETag / `If-Match` / `expectedRevision` 冲突检测），页面支持 Provider 新增/编辑/复制/删除/启停、分组 CRUD、组内与分组排序（PC 与手机均提供上下按钮）；密钥只写不读，已配置显示“已配置”，留空保留，替换写入新值，清除需明确点击清除按钮。
-- 测试：`POST /admin/api/providers/{id}/test` 使用已保存 Provider 配置；`POST /admin/api/chain/test` 在整链引擎接线前返回 `CHAIN_TESTER_UNAVAILABLE`，页面会给出友好提示。错误摘要不包含密钥或上游原始响应。
+- 测试：`POST /admin/api/providers/{id}/test` 使用已保存 Provider 配置；`POST /admin/api/chain/test` 使用当前 Provider 快照按整链回退引擎执行测试并返回逐 attempt 脱敏摘要（见下节）；Provider 存储不可用或未启用时返回 `CHAIN_TESTER_UNAVAILABLE`，页面会给出友好提示。错误摘要不包含密钥或上游原始响应。
 - 部署完成消息（`DEPLOY_NOTES` 发送的更新日志）会附带完整的 `<PUBLIC_BASE>/admin/providers` 地址；即使未配置 `ADMIN_PASSWORD` 也会保留该地址并注明返回 404。
+
+### 管理 API 与链路测试
+
+- 启用管理后台（管理员密码已配置）且 Provider 存储可用时，`POST /admin/api/chain/test` 使用当前存储快照，按 `groups[]` → 组内 `provider_ids[]` 顺序执行一次翻译链路测试，返回逐 attempt 的 provider、成功状态、延迟、脱敏 `category` 与 `errorClass`；该测试使用独立临时引擎，不写入翻译缓存或生产 provider 冷却状态。
+- Provider 存储不可用或未启用时，链路测试不可用（持久化错误或 `CHAIN_TESTER_UNAVAILABLE`），公共路由保持可用；结果不包含 API key、URL query、上游响应正文或未脱敏数据。
 
 ### 部署脚本（Cloady）
 

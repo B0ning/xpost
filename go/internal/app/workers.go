@@ -10,6 +10,7 @@ import (
 
 	"xpost/internal/logging"
 	"xpost/internal/metrics"
+	"xpost/internal/translate"
 )
 
 const (
@@ -141,6 +142,18 @@ func (s *server) metricsHandler(w http.ResponseWriter, _ *http.Request) {
 	write("xpost_cards_active", "Card renders using a slot.", "gauge", m.cardsActive.Load())
 	write("xpost_cards_done_total", "Card renders completed.", "counter", m.cardsDone.Load())
 	write("xpost_cards_failed_total", "Card renders failed.", "counter", m.cardsFailed.Load())
+	if s.translator != nil {
+		tm := s.translator.Metrics()
+		write("xpost_translate_attempts_total", "Translation provider attempts.", "counter", int64(tm.Attempts))
+		write("xpost_translate_success_total", "Successful translation provider attempts.", "counter", int64(tm.Successes))
+		write("xpost_translate_provider_failures_total", "Failed translation provider attempts.", "counter", int64(tm.Failures))
+		write("xpost_translate_fallbacks_total", "Translation attempts that fell back to another provider.", "counter", int64(tm.Fallbacks))
+		write("xpost_translate_cooldown_skips_total", "Translation providers skipped while cooling down.", "counter", int64(tm.CooldownSkips))
+		fmt.Fprintf(w, "# HELP xpost_translate_provider_failures_by_class_total Failed translation provider attempts by bounded error class.\n# TYPE xpost_translate_provider_failures_by_class_total counter\n")
+		for _, class := range translate.SortedFailureClasses(tm) {
+			fmt.Fprintf(w, "xpost_translate_provider_failures_by_class_total{error_class=%q} %d\n", class, tm.FailureClasses[class])
+		}
+	}
 	metrics.WritePrometheus(w)
 }
 

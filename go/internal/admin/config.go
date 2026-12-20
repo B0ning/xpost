@@ -69,7 +69,7 @@ type Config struct {
 	// the public service.
 	Store    provider.ProviderStore
 	StoreErr error
-	// ChainTester is injected by the fallback engine (#25). Until then
+	// ChainTester is injected by the fallback engine (#25). When nil,
 	// /admin/api/chain/test returns CHAIN_TESTER_UNAVAILABLE.
 	ChainTester ChainTester
 	// Now is injectable for tests; defaults to time.Now.
@@ -134,6 +134,7 @@ type ChainAttempt struct {
 	OK         bool   `json:"ok"`
 	LatencyMS  int64  `json:"latencyMs"`
 	Category   string `json:"category"`
+	ErrorClass string `json:"errorClass,omitempty"`
 }
 
 // ChainTestResult is returned by an injected ChainTester.
@@ -144,6 +145,7 @@ type ChainTestResult struct {
 	Output     string         `json:"output,omitempty"`
 	LatencyMS  int64          `json:"latencyMs"`
 	Category   string         `json:"category"`
+	ErrorClass string         `json:"errorClass,omitempty"`
 	Code       string         `json:"code,omitempty"`
 	Attempts   []ChainAttempt `json:"attempts,omitempty"`
 }

@@ -91,6 +91,8 @@ type Config struct {
 	VideoClient   *http.Client
 	StartedAt     time.Time
 	Tweets        *service.Service
+	Translator    *translate.Translator
+	Providers     provider.ProviderStore
 	Cards         *card.Renderer
 	CardTimeout   time.Duration
 	PublicBase    string
@@ -124,6 +126,11 @@ func ConfigFromEnv() Config {
 			providerStore = store
 		}
 	}
+	translatorConfig := translate.ConfigFromEnv()
+	if providerStore != nil {
+		translatorConfig.Providers = providerStore
+	}
+	translator := translate.New(translatorConfig)
 	return Config{
 		Port:           port,
 		Build:          env("BUILD", "dev"),
@@ -133,9 +140,11 @@ func ConfigFromEnv() Config {
 		UpstreamClient: newUpstreamClient(hosts, 15*time.Second),
 		VideoClient:    newUpstreamClient(hosts, 0),
 		StartedAt:      time.Now(),
+		Translator:     translator,
+		Providers:      providerStore,
 		Tweets: service.New(service.Config{
 			Upstream:   upstream.New(upstream.ConfigFromEnv()),
-			Translator: translate.New(translate.ConfigFromEnv()),
+			Translator: translator,
 		}),
 		Cards: card.New(card.Config{
 			FontFile:         env("FONT_FILE", filepath.Join("..", "assets", "fonts", "PingFangSC-Medium.ttf")),
@@ -164,8 +173,24 @@ func New(cfg Config) http.Handler {
 	if cfg.CardTimeout <= 0 {
 		cfg.CardTimeout = defaultCardTimeout
 	}
+	providerStore := cfg.ProviderStore
+	if providerStore == nil {
+		providerStore = cfg.Providers
+	}
+	cfg.ProviderStore = providerStore
+	cfg.Providers = providerStore
+	if cfg.Tweets != nil && cfg.Translator == nil {
+		cfg.Translator = cfg.Tweets.Translator()
+	}
+	if cfg.Translator == nil && cfg.Providers != nil {
+		cfg.Translator = translate.New(translate.Config{Providers: cfg.Providers})
+	}
 	if cfg.Tweets == nil {
-		cfg.Tweets = service.New(service.Config{Upstream: upstream.New(upstream.ConfigFromEnv())})
+		cfg.Tweets = service.New(service.Config{
+			Upstream:   upstream.New(upstream.ConfigFromEnv()),
+			Translator: cfg.Translator,
+			Providers:  cfg.Providers,
+		})
 	}
 	if cfg.Cards == nil {
 		cfg.Cards = card.New(card.Config{AllowedHosts: cfg.AllowedHosts})
@@ -189,7 +214,7 @@ func New(cfg Config) http.Handler {
 		Traces: cfg.Traces,
 	}, cfg.Tweets)
 	s := &server{
-		cfg: cfg, cards: map[string]*cardEntry{}, flights: map[string]*cardCall{},
+		cfg: cfg, translator: cfg.Translator, cards: map[string]*cardEntry{}, flights: map[string]*cardCall{},
 		linkPanels: map[string]*cardEntry{}, covers: map[string]coverEntry{}, uploads: map[string]*uploadBucket{},
 		readLimit: newReadLimiter(60, 120),
 		fails:     map[string]failureEntry{}, telegram: tg, metrics: &serverMetrics{},
@@ -229,12 +254,16 @@ func New(cfg Config) http.Handler {
 	mux.HandleFunc("GET /{user}/status/{id}", s.tweetPage)
 	mux.HandleFunc("GET /i/article/{id}", s.articlePage)
 	mux.HandleFunc("GET /favicon.ico", s.favicon)
+	chainTester := cfg.ChainTester
+	if chainTester == nil {
+		chainTester = translateChainTester(cfg.ProviderStore)
+	}
 	adminHandler := admin.New(admin.Config{
 		Password:    cfg.AdminPassword,
 		PublicBase:  cfg.PublicBase,
 		Store:       cfg.ProviderStore,
 		StoreErr:    cfg.ProviderStoreErr,
-		ChainTester: cfg.ChainTester,
+		ChainTester: chainTester,
 		Now:         cfg.AdminNow,
 	})
 	mux.HandleFunc("/", s.static)
@@ -257,8 +286,33 @@ func New(cfg Config) http.Handler {
 	return s.log(root)
 }
 
+func translateChainTester(store provider.ProviderStore) admin.ChainTester {
+	if store == nil {
+		return nil
+	}
+	return admin.ChainTesterFunc(func(ctx context.Context, snapshot *provider.Snapshot, text string) (admin.ChainTestResult, error) {
+		result, err := translate.TestChain(ctx, snapshot, text)
+		if err != nil {
+			return admin.ChainTestResult{}, err
+		}
+		attempts := make([]admin.ChainAttempt, len(result.Attempts))
+		for index, attempt := range result.Attempts {
+			attempts[index] = admin.ChainAttempt{
+				GroupID: attempt.GroupID, ProviderID: attempt.ProviderID, OK: attempt.OK,
+				LatencyMS: attempt.LatencyMS, Category: attempt.Category, ErrorClass: attempt.ErrorClass,
+			}
+		}
+		return admin.ChainTestResult{
+			OK: result.OK, ProviderID: result.ProviderID, GroupID: result.GroupID,
+			Output: result.Output, LatencyMS: result.LatencyMS,
+			Category: result.Category, ErrorClass: result.ErrorClass, Code: result.Code, Attempts: attempts,
+		}, nil
+	})
+}
+
 type server struct {
 	cfg         Config
+	translator  *translate.Translator
 	cardMu      sync.Mutex
 	cards       map[string]*cardEntry
 	linkPanels  map[string]*cardEntry

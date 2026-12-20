@@ -16,6 +16,7 @@ import (
 	"xpost/internal/logging"
 	"xpost/internal/metrics"
 	"xpost/internal/trace"
+	"xpost/internal/translate"
 )
 
 type privateUpdateHandler struct{ crash bool }
@@ -156,6 +157,48 @@ func TestMetricsExposesFailureCounters(t *testing.T) {
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics missing %q:\n%s", want, body)
+		}
+	}
+}
+
+func TestMetricsExposesTranslationFallbackCounters(t *testing.T) {
+	providerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer providerServer.Close()
+	const apiKey = "metrics-secret-key"
+	translator := translate.New(translate.Config{
+		Base: providerServer.URL + "/v1", Key: apiKey, Model: "m",
+		Timeout: time.Second, Client: providerServer.Client(),
+	})
+	if _, err := translator.Translate(context.Background(), "Metrics failure source."); err == nil {
+		t.Fatal("expected translation failure")
+	}
+	fallbackMetrics := &serverMetrics{}
+	s := &server{
+		metrics: fallbackMetrics, translator: translator,
+		updates:     &updateQueue{ch: make(chan map[string]any, 1), metrics: fallbackMetrics},
+		fastUpdates: &updateQueue{ch: make(chan map[string]any, 1), metrics: fallbackMetrics},
+		chosen:      &updateQueue{ch: make(chan map[string]any, 1), metrics: fallbackMetrics},
+	}
+	rec := &responseRecorder{}
+	s.metricsHandler(rec, nil)
+	body := rec.body.String()
+	for _, want := range []string{
+		"xpost_translate_attempts_total 1",
+		"xpost_translate_success_total 0",
+		"xpost_translate_provider_failures_total 1",
+		"xpost_translate_fallbacks_total 0",
+		"xpost_translate_cooldown_skips_total 0",
+		`xpost_translate_provider_failures_by_class_total{error_class="auth"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q:\n%s", want, body)
+		}
+	}
+	for _, forbidden := range []string{apiKey, providerServer.URL} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("metrics leaked %q:\n%s", forbidden, body)
 		}
 	}
 }
