@@ -25,7 +25,7 @@
 - `go/internal/translate`：翻译客户端、Provider 分组回退链（冷却/重试/errorClass/revision 隔离）、ChainTest 临时引擎、缓存/单飞、校验重试与回显/非中文检测。
 - `go/internal/card`：Go Canvas 导出卡（`fogleman/gg`、`skip2/go-qrcode`、`golang.org/x/image`）。
 - `go/internal/rich`：Telegram Rich Message HTML、长文章 teaser、媒体/转义。
-- `go/internal/telegram`：inline/chosen/callback/私聊、inline `fy` 文本翻译、进度条、交付降级链、评论与去重。
+- `go/internal/telegram`：inline/chosen/callback/私聊、inline `fy` 文本翻译、回复 @BOT 触发与严格消息分类、进度条、交付降级链、去重。
 - `go/internal/textutil`、`internal/logging`、`internal/trace`、`internal/metrics`、`internal/model`：共用排版、结构化日志脱敏、追踪与 Prometheus 指标。
 - 根 `Dockerfile`：Go 多阶段构建 → distroless，复制 `public/` 与所需字体；`docker-compose.yml` 声明 `/data` 持久卷。
 - `public/`：浏览器解析页、样式、浏览器导出与二维码编码器；`public/admin/`：AI Provider 独立管理页（`providers.html/.css/.js`）。
@@ -103,8 +103,9 @@ Tweet 数据要求：
 - `chosen_inline_result` 进入独立队列（2 worker/32 队列），首次内容编辑携带空 `reply_markup` 一并清除临时按钮，不单独发送清键盘请求；慢解析更新进度，停止进度后才写最终 Rich Message；快速解析直接写结果。
 - `inline_query`/`callback_query` 走快速队列（4/64），`message` 等走普通队列（4/64），`chosen_inline_result` 走 2/32；显式 `fy` 的 `chosen_inline_result` 走独立 `fyTranslate` 队列（默认 2/32，环境变量可调），队列满 503；单条 240s 截止并捕获 panic；同 `update_id` 与同用户消息去重。
 - Inline 文本翻译：`@bot fy <待翻译文本>` 大小写不敏感，立即返回固定占位候选 + noop 键盘，不调用 Provider；chosen 后重新校验 query 边界/hash/长度，在 `fyTranslate` 队列异步调用现有 Translator；成功为译文可见 + `<details><summary>点击查看原文</summary>` 原文折叠（原文=译文只显示一份；无导出卡、无 via、成功无 #trace），Rich 被拒降级纯文本，失败/限流为固定错误 + `#trace` 且不泄露原文/key；按 Telegram 用户限流，默认 6 次/分钟（`TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN`）。
-- 直接私聊：`/start`、`/help` 返回说明；链接/纯 ID 先发 12% 占位再更新为 Rich Message；支持 `-f`、`-s`、`-t`/`-T` 等参数。
-- 长评论：inline 上限 256 字符（超出返回改用私聊回复提示）；私聊回复机器人富文本消息可附加最多 3000 字评论并删除用户回复。
+- 直接消息：`/start`、`/help`（含 `/start@bot`、`/help@bot`）返回说明；非回复的链接/纯 ID 先发 12% 占位再更新为 Rich Message；支持 `-f`、`-s`、`-t`/`-T` 等参数；链接后的文字仍作为评论。
+- 回复 @BOT：群/超级群必须显式 @BOT（`mention`/`text_mention`/`bot_command` 实体按 UTF-16 offset/length 识别；bot username 由 `getMe` 缓存或 `TELEGRAM_BOT_USERNAME` 覆盖），私聊可省略 @；仅当被回复消息为同聊天纯文字且恰好一个受支持 X 链接（`x.com`/`twitter.com` 及 `www.`/`mobile.`，受支持 status/article 路径，剥离 tracking query）时复用现有解析+翻译+卡片流程。非 X/空文本/多链接/不支持域或路径/媒体或 caption/相册/转发/频道/匿名/服务消息/`external_reply`/机器人或机器人富文本目标统一发送固定错误 `暂不支持该消息。请回复一条包含单个 X 链接的纯文字消息，并 @我。`（禁用 link preview，无原文/链接/via/#trace）；拒绝路径不调用 Service/Upstream/Translator/Card/Cache、不写业务 trace，仅允许最小去重与传输日志；非回复 service update 忽略；群无 @BOT 回复忽略（触发消息自身含直接 X 链接/纯 ID 时保留既有直接解析）；不扩展 `channel_post`，机器人富文本消息不再进入评论重渲染/删除流程。
+- 长评论：inline 上限 256 字符（超出返回「评论过长」提示并提示缩短后重发）；不再支持通过回复机器人富文本消息追加评论；直接消息链接后的文字仍作为评论。
 - 进度阶段约 12% → 35% → 68%，最终写入结果（不再补写 90%）；进度与结果 footer 样式一致。
 
 ### Rich Message
@@ -151,9 +152,8 @@ Tweet 数据要求：
 - 不把旧 Node 的环境变量、磁盘卡片缓存或全局关闭限流等行为写回 Go 生产。
 - 翻译链始终以 Provider 快照隔离请求，禁止让旧 revision 缓存或挂起结果串到新配置；Provider 存储不可用/未注入 ChainTester 时按真实错误返回 503，不伪装为已执行。
 
-## 11. 下一版设计契约（#45–#47，未实现）
+## 11. 下一版设计契约（#46–#47，未实现）
 
-- 未实现需求的设计/接口/验收以 `docs/design/` 三份文档为准：`telegram-reply-trigger.md`（#45）、`provider-model-list.md`（#46）、`ui-read-frog-alignment.md`（#47；其中 #48 公网 UI 已实现，见第 3 节）；#44 `telegram-inline-fy.md` 已实现。设计未实现前，不把其中接口/行为描述为当前生产能力。
-- #45：回复 @BOT 仅处理被回复消息中恰好一个受支持 X 链接并复用现有解析+翻译；群/超级群必须显式 @BOT，私聊可省略；回复触发/被回复目标不支持（含非 X/空/多链接/媒体/caption/相册/转发/频道/服务/机器人消息）时统一固定错误，非回复 service update 忽略；不做解析/下载/上游/翻译/缓存/业务 trace；不扩展 `channel_post`。
+- 未实现需求的设计/接口/验收以 `docs/design/` 两份文档为准：`provider-model-list.md`（#46）、`ui-read-frog-alignment.md`（#47）；#44 `telegram-inline-fy.md`、#45 `telegram-reply-trigger.md` 与 #48 公网暗色 UI 已实现（#48 当前行为见第 3 节，设计文档见 `ui-read-frog-alignment.md`）。设计未实现前，不把其中接口/行为描述为当前生产能力。
 - #46/#47：`POST /admin/api/providers/{id}/models` 只使用已保存 Provider 配置，服务端代理 `/models`，复用认证/CSRF/限流/超时/SSRF/错误分类/脱敏/1 MiB 上限，不落库/不改 revision；Admin UI 采用 idle/loading/error/empty/success 状态机，未保存改动提示先保存。
 - 依赖与顺序：#46 → #47。验收/共享文件详见各设计文档与 `docs/testing.md`。

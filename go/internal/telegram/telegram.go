@@ -36,6 +36,7 @@ var (
 	articleLinkPattern   = regexp.MustCompile(`(?i)/(?:[A-Za-z0-9_]{1,20}/)?(?:i/)?article/(\d{5,20})`)
 	bareDigitsPattern    = regexp.MustCompile(`^\d{5,20}$`)
 	linkToken            = regexp.MustCompile(`(?i)\S*(?:/status/|/article/)\S*`)
+	helpCommandPattern   = regexp.MustCompile(`(?i)^/(?:start|help)(?:@[a-z0-9_]+)?(?:\s|$)`)
 )
 
 const maxRichBytes = 32 * 1024
@@ -64,12 +65,9 @@ const recoveryHTML = `<p><i>已恢复</i></p>`
 
 // maxInlineQuery is Telegram's hard cap on inline_query text. Clients cut the
 // query at this length before sending, so anything beyond it never reaches the
-// bot and cannot be recovered; long comments must arrive by private-chat reply.
+// bot and cannot be recovered; longer comments must be shortened or sent with a
+// direct link message instead.
 const maxInlineQuery = 256
-
-// maxCommentRunes caps a reply used as the post comment. Telegram accepts 4096
-// per message; the rest of the rich message needs room too, so leave headroom.
-const maxCommentRunes = 3000
 
 type Config struct {
 	Token      string
@@ -86,6 +84,9 @@ type Config struct {
 	// TextTranslatePerMin bounds inline `fy` translations per Telegram user.
 	// Zero uses defaultTextTranslatePerMin.
 	TextTranslatePerMin int
+	// BotUsername optionally overrides getMe discovery for mention/command
+	// matching (TELEGRAM_BOT_USERNAME).
+	BotUsername string
 }
 
 type Handler struct {
@@ -101,19 +102,17 @@ type Handler struct {
 	commentMu sync.Mutex
 	comments  map[string]commentEntry
 
-	// deliveries remembers which tweet each rich message we sent belongs to, so
-	// a reply to that message can attach a long comment. Telegram caps inline
-	// queries at 256 characters, which silently truncates anything longer; a
-	// private-chat reply carries up to 4096, so this is the lossless path.
-	deliveryMu sync.Mutex
-	deliveries map[string]deliveryRef
-
 	traceMu       sync.Mutex
 	traceBindings map[string]traceBinding
 	recoveryMu    sync.Mutex
 	recoveries    map[string]time.Time
 
 	fyLimiter *textTranslateLimiter
+
+	botMu       sync.Mutex
+	botUsername string
+	botID       string
+	botFetched  bool
 }
 
 type traceBinding struct {
@@ -123,18 +122,6 @@ type traceBinding struct {
 	comment   string
 	messageID string
 	at        time.Time
-}
-
-type deliveryRef struct {
-	messageID       string
-	kind            string
-	id              string
-	noFather        bool
-	noSon           bool
-	translationOnly bool
-	photo           bool
-	refresh         bool
-	at              time.Time
 }
 
 type apiError struct {
@@ -163,7 +150,6 @@ func New(cfg Config, svc *service.Service) *Handler {
 		edited: map[string]time.Time{}, active: map[string]bool{},
 		gates:         map[string]*editGate{},
 		comments:      map[string]commentEntry{},
-		deliveries:    map[string]deliveryRef{},
 		traceBindings: map[string]traceBinding{},
 		recoveries:    map[string]time.Time{},
 		fyLimiter:     newTextTranslateLimiter(cfg.TextTranslatePerMin),
@@ -292,7 +278,6 @@ func (h *Handler) beginRecovery(key string) bool {
 }
 
 func (h *Handler) Handle(ctx context.Context, raw map[string]any) error {
-	ctx, _ = h.ensureTrace(ctx)
 	// Telegram retries a webhook when its 200 response is lost. The retry has the
 	// same update_id; running it again would send a second placeholder (12%) on
 	// top of a message that may already show the result.
@@ -305,6 +290,19 @@ func (h *Handler) Handle(ctx context.Context, raw map[string]any) error {
 		}
 		defer h.end(key, true)
 	}
+	if message, _ := raw["message"].(map[string]any); message != nil {
+		plan := h.classifyMessage(ctx, message)
+		switch plan.action {
+		case messageIgnore:
+			return nil
+		case messageReplyReject:
+			return h.rejectUnsupportedReply(ctx, message, plan)
+		}
+		ctx, _ = h.ensureTrace(ctx)
+		logUpdateDetail(ctx, raw)
+		return h.handleMessage(ctx, message, plan)
+	}
+	ctx, _ = h.ensureTrace(ctx)
 	logUpdateDetail(ctx, raw)
 	if callback, _ := raw["callback_query"].(map[string]any); callback != nil {
 		return h.handleCallback(ctx, callback)
@@ -314,9 +312,6 @@ func (h *Handler) Handle(ctx context.Context, raw map[string]any) error {
 	}
 	if inline, _ := raw["inline_query"].(map[string]any); inline != nil {
 		return h.handleInline(ctx, inline)
-	}
-	if message, _ := raw["message"].(map[string]any); message != nil {
-		return h.handleMessage(ctx, message)
 	}
 	trace.Log(ctx, "update", "unhandled update kind")
 	return nil
@@ -420,17 +415,16 @@ func (h *Handler) handleInline(ctx context.Context, inline map[string]any) error
 	return err
 }
 
-// inlineHintResult explains the 256-character cap and points at the lossless
-// path. It keeps the same result id so the user can still send the post.
+// inlineHintResult explains the 256-character cap. It keeps the same result id
+// so the user can still send the post with a shorter comment.
 func inlineHintResult(target inlineTarget) map[string]any {
 	return map[string]any{
 		"type":        "article",
 		"id":          target.resultID(),
-		"title":       "XPost · 评论过长，改用私聊回复",
+		"title":       "XPost · 评论过长",
 		"description": "Telegram inline 输入框最多 256 字符，超出部分收不到。",
 		"input_message_content": map[string]any{
-			"message_text": "评论超过 Telegram 的 256 字符上限，已截断。\n\n" +
-				"完整评论请这样发：先发送帖子，再\"回复\"这条消息写下评论，机器人会把整段评论并入富文本（上限 3000 字）。",
+			"message_text":         "评论超过 Telegram 的 256 字符上限，已截断。\n\n请缩短评论后重新发送。",
 			"link_preview_options": map[string]any{"is_disabled": true},
 		},
 	}
@@ -751,50 +745,39 @@ func (h *Handler) handleChosen(ctx context.Context, chosen map[string]any) error
 	})
 }
 
-func (h *Handler) handleMessage(ctx context.Context, message map[string]any) error {
-	if sender, _ := message["from"].(map[string]any); sender != nil {
-		if bot, _ := sender["is_bot"].(bool); bot {
-			trace.Log(ctx, "message", "ignored bot sender")
-			return nil
-		}
-	}
-	chat, _ := message["chat"].(map[string]any)
-	chatID := text(chat["id"])
-	if chatID == "" {
-		trace.Log(ctx, "message", "ignored without chat")
-		return nil
-	}
-	messageID := text(message["message_id"])
-	raw := text(message["text"])
-	if raw == "" {
-		raw = text(message["caption"])
-	}
+func (h *Handler) handleMessage(ctx context.Context, message map[string]any, plan messagePlan) error {
 	// The same user message can arrive twice (webhook retry, update replay).
 	// Without this guard the retry sends a second 12% placeholder even though
-	// the first delivery already edited its message to the final rich text.
-	messageKey := "message:" + chatID + ":" + messageID
+	// the first delivery already edited the message to the final rich text.
+	messageKey := "message:" + plan.chatID + ":" + plan.messageID
 	if !h.begin(messageKey) {
 		trace.Log(ctx, "dedup", "duplicate message suppressed")
 		return nil
 	}
 	defer h.end(messageKey, true)
-	// /start and /help send the usage card.
-	if isHelpCommand(raw) {
-		_, _ = h.sendMessage(ctx, chatID, messageID, helpText())
+	switch plan.action {
+	case messageHelp:
+		_, _ = h.sendMessage(ctx, plan.chatID, plan.messageID, helpText())
 		return nil
-	}
-	// A reply to one of our rich messages is a comment, not a new lookup. This is
-	// the only path where a long comment survives: inline queries stop at 256
-	// characters, a chat message allows 4096.
-	if quoted := repliedRichMessage(message); quoted != nil {
-		if ref, ok := h.lookupDelivery(chatID, text(quoted["message_id"])); ok {
-			return h.commentOnDelivery(ctx, chatID, messageID, ref, strings.TrimSpace(raw))
+	case messageDirect:
+		raw := directMessageText(message)
+		query, comment, flags := splitQueryFlags(strings.TrimSpace(raw))
+		if query == "" {
+			return nil
 		}
-	}
-	query, comment, flags := splitQueryFlags(strings.TrimSpace(raw))
-	if query == "" {
+		return h.deliverMessageQuery(ctx, plan.chatID, plan.messageID, query, comment, flags)
+	case messageReplyParse:
+		// Reply triggers always use the default view and ignore flags in the
+		// trigger message.
+		return h.deliverMessageQuery(ctx, plan.chatID, plan.messageID, plan.link.link, "", queryFlags{})
+	default:
 		return nil
 	}
+}
+
+// deliverMessageQuery reuses the existing Resolve/placeholder/deliver flow for
+// direct messages and supported reply-trigger targets.
+func (h *Handler) deliverMessageQuery(ctx context.Context, chatID, replyTo, query, comment string, flags queryFlags) error {
 	kind := linkKind(query)
 	id, err := h.svc.Resolve(ctx, query)
 	if err != nil {
@@ -805,10 +788,10 @@ func (h *Handler) handleMessage(ctx context.Context, message map[string]any) err
 			}
 			// deliver was never reached, so this failure needs a trace of its
 			// own; every failure message must carry a #id the user can report.
-			if h.cfg.Traces != nil {
+			if h.cfg.Traces != nil && trace.ID(ctx) == "" {
 				ctx = h.cfg.Traces.ToContext(ctx, h.cfg.Traces.Start())
 			}
-			_, _ = h.sendRich(ctx, chatID, messageID,
+			_, _ = h.sendRich(ctx, chatID, replyTo,
 				failureText(ctx, deliveryTarget{kind: kind, link: query}, reason))
 		}
 		return nil
@@ -827,14 +810,14 @@ func (h *Handler) handleMessage(ctx context.Context, message map[string]any) err
 	if h.cfg.Traces != nil && trace.ID(ctx) == "" {
 		ctx = h.cfg.Traces.ToContext(ctx, h.cfg.Traces.Start())
 	}
-	placeholder, err := h.sendRich(ctx, chatID, messageID,
+	placeholder, err := h.sendRich(ctx, chatID, replyTo,
 		progressHTML(styleFor(id), 0.12, linkOnly(query), trace.ID(ctx)))
 	if err != nil {
-		return h.sendDirectRich(ctx, chatID, messageID, kind, id, comment, queryFlagsView(flags))
+		return h.sendDirectRich(ctx, chatID, replyTo, kind, id, comment, queryFlagsView(flags))
 	}
 	placeholderID := text(placeholder["message_id"])
 	if placeholderID == "" {
-		return h.sendDirectRich(ctx, chatID, messageID, kind, id, comment, queryFlagsView(flags))
+		return h.sendDirectRich(ctx, chatID, replyTo, kind, id, comment, queryFlagsView(flags))
 	}
 	target := deliveryTarget{
 		chatID: chatID, messageID: placeholderID, kind: kind, id: targetID,
@@ -842,101 +825,7 @@ func (h *Handler) handleMessage(ctx context.Context, message map[string]any) err
 		translationOnly: flags.translationOnly, photo: flags.photo,
 		refresh: flags.refresh, link: query,
 	}
-	if err := h.deliver(ctx, target); err != nil {
-		return err
-	}
-	return nil
-}
-
-// repliedRichMessage returns the message this update replies to, if any.
-func repliedRichMessage(message map[string]any) map[string]any {
-	reply, _ := message["reply_to_message"].(map[string]any)
-	if reply == nil {
-		return nil
-	}
-	if text(reply["message_id"]) == "" {
-		return nil
-	}
-	return reply
-}
-
-func deliveryKey(chatID, messageID string) string {
-	return chatID + ":" + messageID
-}
-
-func (h *Handler) rememberDelivery(target deliveryTarget, tweetID string, view model.View) {
-	chatID, messageID := target.chatID, target.messageID
-	if target.inlineMessageID != "" {
-		// Inline messages live in the user's chats; we cannot see replies to them,
-		// and the chosen_inline_result id is not a chat message id.
-		return
-	}
-	if chatID == "" || messageID == "" {
-		return
-	}
-	// A comment arrives as a reply to this message and its target is rebuilt from
-	// the stored id. For an article that id must stay the article id: deliver
-	// resolves it to the post again, while a stored post id would be resolved as
-	// an article id and fail.
-	storedID := tweetID
-	if target.kind == "article" && target.id != "" {
-		storedID = target.id
-	}
-	h.deliveryMu.Lock()
-	defer h.deliveryMu.Unlock()
-	if len(h.deliveries) >= 1000 {
-		for key := range h.deliveries {
-			delete(h.deliveries, key)
-			break
-		}
-	}
-	h.deliveries[deliveryKey(chatID, messageID)] = deliveryRef{
-		messageID: messageID, kind: target.kind, id: storedID,
-		noFather: view.NoFather, noSon: view.NoSon, translationOnly: view.TranslationOnly,
-		photo: target.photo, refresh: target.refresh, at: time.Now(),
-	}
-}
-
-func (h *Handler) lookupDelivery(chatID, messageID string) (deliveryRef, bool) {
-	h.deliveryMu.Lock()
-	defer h.deliveryMu.Unlock()
-	ref, ok := h.deliveries[deliveryKey(chatID, messageID)]
-	if !ok {
-		return deliveryRef{}, false
-	}
-	if time.Since(ref.at) > 6*time.Hour {
-		delete(h.deliveries, deliveryKey(chatID, messageID))
-		return deliveryRef{}, false
-	}
-	return ref, true
-}
-
-// commentOnDelivery re-renders a previously delivered post with the reply text
-// appended as the user's comment, then deletes the reply to keep the chat clean.
-func (h *Handler) commentOnDelivery(ctx context.Context, chatID, replyMessageID string, ref deliveryRef, comment string) error {
-	if strings.TrimSpace(comment) == "" {
-		return nil
-	}
-	comment = clampRunes(comment, maxCommentRunes)
-	target := deliveryTarget{
-		chatID: chatID, messageID: ref.messageID, kind: ref.kind, id: ref.id,
-		comment: comment, noFather: ref.noFather, noSon: ref.noSon,
-		translationOnly: ref.translationOnly, quiet: true,
-	}
-	if err := h.deliver(ctx, target); err != nil {
-		return err
-	}
-	h.deleteMessage(ctx, chatID, replyMessageID)
-	return nil
-}
-
-// clampRunes trims a string to at most limit runes, appending an ellipsis.
-func clampRunes(value string, limit int) string {
-	runes := []rune(strings.TrimSpace(value))
-	if len(runes) <= limit {
-		return string(runes)
-	}
-	return string(runes[:limit]) + "…"
+	return h.deliver(ctx, target)
 }
 
 type deliveryTarget struct {
@@ -983,15 +872,10 @@ func deliveryMode(target deliveryTarget) string {
 	return "chat"
 }
 
-// isHelpCommand matches the bot commands Telegram clients send on first contact.
+// isHelpCommand matches the bot commands Telegram clients send on first contact,
+// including /start@bot and /help@bot.
 func isHelpCommand(raw string) bool {
-	lower := strings.ToLower(strings.TrimSpace(raw))
-	for _, command := range []string{"/start", "/help", "/start@", "/help@"} {
-		if lower == command || strings.HasPrefix(lower, command+" ") {
-			return true
-		}
-	}
-	return false
+	return helpCommandPattern.MatchString(strings.TrimSpace(raw))
 }
 
 // helpText documents every flag. It is deliberately short: Telegram shows it in
@@ -1013,7 +897,12 @@ func helpText() string {
 		"",
 		"长文章会显示折叠摘要和全文链接。",
 		"链接后面的文字会成为评论，显示在消息末尾。",
-		"inline 输入框最多 256 字符；评论更长时，先发送帖子，再回复那条消息写下评论。",
+		"",
+		"回复一条含单个 X 链接的纯文字消息并 @我（私聊可省略 @），即可解析被回复的消息；",
+		"群/超级群必须显式 @我，且被回复消息须为纯文字。",
+		"暂不支持的消息（非 X/多链接/媒体/转发/机器人等）会返回统一提示。",
+		"inline 输入 @我 fy <文本> 可翻译为简体中文。",
+		"inline 输入框最多 256 字符，超长评论会被截断，请缩短后再发。",
 	}, "\n")
 }
 
@@ -1416,7 +1305,6 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		success = true
 		variant, size = 0, len(html)
 		logging.Debug(ctx, "article only sent", "runes", len([]rune(html)))
-		h.rememberDelivery(target, tweet.ID, view)
 		return nil
 	}
 	photoCardURL := h.cardURL(tweet.ID, view)
@@ -1439,7 +1327,6 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 			success = true
 			variant, size = 0, len(photoURL)
 			trace.Log(ctx, "photo", "card sent")
-			h.rememberDelivery(target, tweet.ID, view)
 			return nil
 		} else {
 			// A cold card endpoint can miss Telegram's fetch deadline. Keep the
@@ -1615,7 +1502,6 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		return editErr
 	}
 	success = true
-	h.rememberDelivery(target, tweet.ID, view)
 	return nil
 }
 
@@ -1762,17 +1648,6 @@ func (h *Handler) sendRich(ctx context.Context, chatID, replyTo, html string) (m
 		payload["reply_parameters"] = map[string]any{"message_id": replyTo}
 	}
 	return h.requestResult(ctx, "sendRichMessage", payload)
-}
-
-// deleteMessage removes the user's reply after its text has been folded into the
-// comment block. Best effort: a failure must not undo the edit.
-func (h *Handler) deleteMessage(ctx context.Context, chatID, messageID string) {
-	if chatID == "" || messageID == "" {
-		return
-	}
-	_ = h.request(ctx, "deleteMessage", map[string]any{
-		"chat_id": chatID, "message_id": messageID,
-	})
 }
 
 func (h *Handler) editChatText(ctx context.Context, chatID, messageID, message string) error {

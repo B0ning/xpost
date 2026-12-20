@@ -43,7 +43,7 @@ flowchart LR
 
 - **浏览器解析页**：`GET /:user/status/:id`、`/status/:id` 返回 `public/tweet.html` 壳；客户端先 `/api/tweet?quick=1` 再请求完整数据；后台也可能用同一条 trace 独立补全 Full（2 分钟预算）。导出卡由浏览器 Canvas 生成并通过 `POST /api/card/:id` 缓存到内存；也可直接请求 `/api/card/:id` 使用服务端兜底渲染。
 - **机器人 OG 预览**：机器人 UA 访问推文/文章页时最多等 8s 完整数据（失败回退 Base），把 OG/Twitter Card meta 注入页面壳；`og:image` 固定指向 `PUBLIC_ASSET_BASE/api/card/{id}`。完全无数据且非 404 时仍返回无 OG 的页面壳（200），不再返回 202 刷新页。
-- **Telegram**：`POST /tg/webhook` 校验 secret、读取最多 1 MiB、按类型投递到有界队列并立即回 200；队列满返回 503 让 Telegram 重试。`inline_query`/`callback_query` 走 4 worker/64 队列，`chosen_inline_result` 走 2 worker/32 队列，显式 `fy` 的 `chosen_inline_result` 走独立 `fyTranslate` 队列（默认 2 worker/32 容量，可用 `TELEGRAM_TEXT_TRANSLATE_WORKERS`/`TELEGRAM_TEXT_TRANSLATE_QUEUE_LEN` 调整），`message`/其它走 4 worker/64 队列；单条更新 240s 兜底并捕获 panic。inline 立即返回 12% 进度候选；选中后自动解析，首次内容编辑以空 `reply_markup` 一并清除临时按钮，不单独发清键盘请求；慢解析更新进度、停止进度后才写最终 Rich Message。`@bot fy <text>` 立即返回固定文案占位与 noop 键盘，不调用翻译 Provider；chosen 时重新校验查询边界与 hash，在 `fyTranslate` 队列内复用 `Translator` 异步翻译并编辑为「译文可见 + 原文折叠」Rich Message（无导出卡、无 via、成功无 #trace；失败/限流为固定错误 + #trace；Rich 被拒时降级纯文本）；per-user 限流默认 6 次/分钟。私聊发链接/纯 ID 先发 12% 占位再更新；回复机器人富文本可把长评论（最多 3000 字）并入重渲染并删除用户回复。
+- **Telegram**：`POST /tg/webhook` 校验 secret、读取最多 1 MiB、按类型投递到有界队列并立即回 200；队列满返回 503 让 Telegram 重试。`inline_query`/`callback_query` 走 4 worker/64 队列，`chosen_inline_result` 走 2 worker/32 队列，显式 `fy` 的 `chosen_inline_result` 走独立 `fyTranslate` 队列（默认 2 worker/32 容量，可用 `TELEGRAM_TEXT_TRANSLATE_WORKERS`/`TELEGRAM_TEXT_TRANSLATE_QUEUE_LEN` 调整），`message`/其它走 4 worker/64 队列；单条更新 240s 兜底并捕获 panic。inline 立即返回 12% 进度候选；选中后自动解析，首次内容编辑以空 `reply_markup` 一并清除临时按钮，不单独发清键盘请求；慢解析更新进度、停止进度后才写最终 Rich Message。`@bot fy <text>` 立即返回固定文案占位与 noop 键盘，不调用翻译 Provider；chosen 时重新校验查询边界与 hash，在 `fyTranslate` 队列内复用 `Translator` 异步翻译并编辑为「译文可见 + 原文折叠」Rich Message（无导出卡、无 via、成功无 #trace；失败/限流为固定错误 + #trace；Rich 被拒时降级纯文本）；per-user 限流默认 6 次/分钟。`message` 更新在 `ensureTrace` 前完成无 trace 预检：群/超级群必须显式 @BOT（`mention`/`text_mention`/`bot_command` 实体按 UTF-16 offset/length 识别；bot username 由 `getMe` 缓存或 `TELEGRAM_BOT_USERNAME` 覆盖），私聊可省略 @；仅当被回复消息是同聊天纯文字且恰好一个受支持 X 链接（x.com/twitter.com 及 www/mobile 的受支持 status/article 路径）时复用 `Resolve`/翻译/卡片/deliver 流程。其余回复触发/被回复目标（非 X/空/多链接/媒体/caption/相册/转发/频道/匿名/服务消息/机器人/富文本）统一发固定错误 `暂不支持该消息。请回复一条包含单个 X 链接的纯文字消息，并 @我。`（禁预览，无原文/链接/via/#trace），不调用 Service/Upstream/Translator/Card、不写缓存与业务 trace；媒体组按 `chat_id:media_group_id` 去重只回一次；非回复 service update 忽略，群无 @BOT 回复忽略（触发消息自身含直接 X 链接/纯 ID 时保留既有直接解析）。机器人富文本消息不再进入评论重渲染/删除流程。
 - **长文章**：`/i/article/:id` 先反查承载帖；短文章可直接组成富文本，长文章在 Rich Message 中折叠展示标题、via、按原始块顺序约 400 字 teaser 和完整 `x.com/i/article/...` 链接；不再发布或依赖 Telegraph 服务。
 - **Admin 与 Provider 回退**：app 层在静态路由前处理 `/admin/providers`（含尾斜杠）与 `/admin/providers.js`/`.css` 静态资源：返回 `public/admin/` 的独立管理页外壳（无首页/解析页导航、`noindex,nofollow`、公开可加载但无任何 Provider 数据；未配置管理员环境变量时只显示未启用登录壳）。其余 `/admin/api/*` 与 `/admin`、`/admin/`、未知 `/admin/*` 走 Admin handler；管理员密码为空时这些路径返回 404，也不打开 Provider store。配置密码后打开 ProviderStore，并将其注入 Translator/Service 与管理页；登录会话/CSRF/Origin 校验读写 Provider 配置、单测已保存 Provider、以真实回退引擎执行整链测试（使用隔离临时引擎，不写生产缓存/冷却）。页面支持 Provider/分组 CRUD、复制/删除/启停、上下按钮排序、只写密钥、单 Provider/整链测试、412 冲突重载与退出清空工作区。Provider 分组回退链按启用分组顺序展开 Provider（重复 Provider 只保留首次）；单 Provider 重试/超时按配置执行，失败进入 Provider 级冷却（默认 60s；429 按 Retry-After 限制 30–300s），成功清除冷却；revision 变化清空冷却并失效旧翻译/Full flight。无 ProviderStore（管理员未设置或 store 打开失败）时 Translator 退回 `TRANSLATE_*` 单 Provider 兼容路径。
 
@@ -61,7 +61,7 @@ flowchart LR
 | 导出卡 | 进程内存 | 30 分钟 TTL；普通/Telegram 卡 100 条/64 MiB，封面 100 条/16 MiB，链接面板 100 条/16 MiB；按最旧优先淘汰 |
 | 卡片失败冷却 | 进程内存 | 5 分钟，最多 500 条；`linkPanel` 不缓存失败 |
 | 图片/视频代理 | 无缓存 | 每次直接转发上游字节，不写磁盘/内存缓存 |
-| Telegram 去重/编辑状态 | 进程内存 | `update_id`、用户消息去重；编辑/占位有短时去重窗口；重启清空 |
+| Telegram 去重/编辑状态与 bot username | 进程内存 | `update_id`、用户消息与媒体组拒绝去重；编辑/占位短时去重；`getMe` username/id 缓存（可用 `TELEGRAM_BOT_USERNAME` 覆盖）；重启清空 |
 | Inline `fy` 限流桶 | 进程内存 | 按 `from.id` 的 1 分钟滑动窗口（默认 6 次）；inline 预览只检查、chosen 消费；用户表有界淘汰；重启清空 |
 | Admin 会话/限流 | 进程内存 | 最多 32 个会话、12 小时 TTL；限流计数 per-IP 表有界淘汰 |
 | Provider 配置 | `/data/providers.json` 持久卷 | AES-256-GCM 加密 + 原子写 + `.bak`；revision 递增；`--replace` 前备份并在新卷恢复；是唯一跨重启业务数据 |
@@ -105,17 +105,17 @@ flowchart LR
 - 上游 404→404 `TWEET_NOT_FOUND`，其他失败→502 `TWEET_FAILED`，超时→504 `TWEET_TIMEOUT`；参数错误→400；卡片超时→504 `CARD_TIMEOUT`、取消→503、失败→502、不存在→404；图片上游失败→502/504 且不缓存；webhook 校验失败→401、队列满→503；Telegram 发送失败写日志并按多档降级变体重试（媒体/卡片/纯文本逐级回退）。
 - 历史旧文档中的 202 刷新页、磁盘卡片缓存、图片占位图、独立清键盘请求、多组未实现的媒体/卡片限流均不属于当前 Go 实现。
 
-## 下一版设计边界（#45–#47，未实现）
+## 下一版设计边界（#46–#47，未实现）
 
 以下为已定稿设计、尚未实现的行为；当前数据流/边界以本文上文为准：
 
-- **#45 回复 @BOT**：在 `Handle` 前置无 trace 的纯文本/mention/回复目标分类；仅当被回复消息为纯文本且恰好一个受支持 X 链接时复用现有 `deliver`/`Service`/翻译/卡片。回复触发/被回复目标不支持时统一固定错误（非回复 service update 忽略），不进入解析/下载/上游/翻译/缓存/业务 trace（允许最小去重/传输日志）；群/超级群必须 @BOT，私聊可省略；不扩展 `channel_post`。详见 `docs/design/telegram-reply-trigger.md`。
 - **#46 Admin 模型拉取**：新增 `POST /admin/api/providers/{id}/models`，从已保存快照取 BaseURL/APIKey，服务端代理 OpenAI-compatible `GET <base_url>/models`，复用认证/CSRF/Origin/限流/8s 超时/SSRF/错误分类/脱敏/1 MiB 响应上限；不修改 ProviderStore schema/revision，不落库/不写翻译缓存。详见 `docs/design/provider-model-list.md`。
-- **#47 Admin UI**：Admin 与公网解析页采用 only-dark 语义 token/层级/elevation/状态色（保留 XPost 蓝），Read Frog 仅 clean-room 参考（commit `7951ef0`，GPL-3.0，不复制代码/CSS/图标/品牌资产）。#47 增加模型拉取/搜索选择状态机与字段反馈；详见 `docs/design/ui-read-frog-alignment.md`。
-- **公网静态 UI（#48 已实现）**：`public/style.css` 的 `:root` 直接定义 only-dark 语义 token（中性分层背景/表面/边框、XPost 蓝、状态色、elevation、focus-visible），HTML 固定 `data-theme="dark"`/`color-scheme: only dark`，无浅色分支/主题切换；保留首页居中输入、解析页 PC 双栏 sticky 二维码、手机 QR 前置/底部固定操作栏/≥44px 触控、媒体完整展示、查看器/导出预览、深底浅色二维码与 OG/播放器页；`test/web-review.e2e.mjs` 运行在 Go-backed `xpostd` 上并断言上述契约与 only-dark token。详见 `docs/design/ui-read-frog-alignment.md` 与 `docs/testing.md`。
+- **#47 Admin UI**：Admin 采用 only-dark 语义 token/层级/elevation/状态色（保留 XPost 蓝），Read Frog 仅 clean-room 参考（commit `7951ef0`，GPL-3.0，不复制代码/CSS/图标/品牌资产）。#47 增加模型拉取/搜索选择状态机与字段反馈；详见 `docs/design/ui-read-frog-alignment.md`。
 
 ## 当前边界
 
 - Inline `fy` 文本翻译已接入：独立 `fyTranslate` 队列、per-user 限流、译文+原文折叠样式与纯文本降级均按 [telegram-inline-fy.md](./design/telegram-inline-fy.md) 执行。
+- 回复 @BOT 触发 X 解析已接入：群/超级群显式 @BOT、私聊可省略；受支持目标复用现有解析/翻译/卡片；不支持目标统一固定错误且无业务 trace/缓存/上游/翻译/卡片调用，详见 [telegram-reply-trigger.md](./design/telegram-reply-trigger.md)。
+- **公网静态 UI（#48）**：`public/style.css` 的 `:root` 直接定义 only-dark 语义 token（中性分层背景/表面/边框、XPost 蓝、状态色、elevation、focus-visible），HTML 固定 `data-theme="dark"`/`color-scheme: only dark`，无浅色分支/主题切换；保留首页居中输入、解析页 PC 双栏 sticky 二维码、手机 QR 前置/底部固定操作栏/≥44px 触控、媒体完整展示、查看器/导出预览、深底浅色二维码与 OG/播放器页；`test/web-review.e2e.mjs` 运行在 Go-backed `xpostd` 上并断言上述契约与 only-dark token。详见 `docs/design/ui-read-frog-alignment.md` 与 `docs/testing.md`。
 - Provider 分组回退链/ChainTester、Admin API 与 AI Provider 独立管理页均已接入；Provider revision 变化时翻译缓存、冷却状态与挂起请求按版本隔离，旧结果不写回新版本。
 - 单实例运行：内存缓存、队列、trace 与 Admin 会话不跨实例共享；旧 Node 参考实现不参与生产。

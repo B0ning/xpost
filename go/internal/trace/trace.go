@@ -286,6 +286,16 @@ func ID(ctx context.Context) string {
 	return ""
 }
 
+// WithoutRecorder returns ctx with any trace recorder detached. Rejected and
+// ignored Telegram updates use it so transport calls cannot write business
+// trace events even if the caller supplied a trace context.
+func WithoutRecorder(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(recorderKey{}).(recorder); !ok {
+		return ctx
+	}
+	return context.WithValue(ctx, recorderKey{}, nil)
+}
+
 // Sink receives every recorded event so the process log can mirror it. detail
 // is empty for events recorded with LogPrivate.
 type Sink func(ctx context.Context, stage, detail string, private bool)

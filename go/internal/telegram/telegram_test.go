@@ -894,7 +894,7 @@ func TestSessionGenerationRejectsOldProgress(t *testing.T) {
 	}
 }
 
-// A quiet delivery (comment) skips begin but still owns a gate. Releasing it
+// A quiet in-place delivery skips begin but still owns a gate. Releasing it
 // must delete only its own gate; a stale progress pointer is then rejected.
 func TestSessionReleaseClosesOwnGate(t *testing.T) {
 	handler := &Handler{gates: map[string]*editGate{}}
@@ -948,7 +948,7 @@ func TestWaitFinalStopsOnBudgetDeadline(t *testing.T) {
 	}
 }
 
-// Two deliveries for the same key are possible (the quiet comment path skips
+// Two deliveries for the same key are possible (the quiet in-place path skips
 // begin), so the gate must install the newest generation, not whichever
 // goroutine reaches gate.mu last.
 func TestConcurrentSessionsKeepNewestGeneration(t *testing.T) {
@@ -2741,40 +2741,6 @@ func TestChosenArticleResultRendersArticleOnly(t *testing.T) {
 	html := richHTML(edit)
 	if !strings.Contains(html, "<summary>展开阅读文章全文</summary>") || strings.Contains(html, "<figure") {
 		t.Fatalf("inline article is not article-only: %s", html)
-	}
-}
-
-// A reply to an article-only message re-renders that message with the comment.
-// The stored id must stay the article id, not the post it resolved to.
-func TestArticleCommentRerendersArticleOnly(t *testing.T) {
-	handler, fake, _ := newArticleHandler(t,
-		`<a href="https://x.com/alice/status/2129747980282737127">the post</a>`)
-	message := func(id, text string) map[string]any {
-		return map[string]any{
-			"message_id": json.Number(id), "text": text,
-			"chat": map[string]any{"id": json.Number("42")}, "from": map[string]any{"is_bot": false},
-		}
-	}
-	if err := handler.Handle(context.Background(), map[string]any{
-		"message": message("5", "https://x.com/i/article/"+testArticleID),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	reply := message("6", "这段写得真好")
-	reply["reply_to_message"] = map[string]any{"message_id": json.Number("77")}
-	if err := handler.Handle(context.Background(), map[string]any{"message": reply}); err != nil {
-		t.Fatal(err)
-	}
-	edits := fake.find("editMessageText")
-	if len(edits) < 2 {
-		t.Fatalf("comment did not re-render the article: %d edits", len(edits))
-	}
-	html := richHTML(edits[len(edits)-1].payload)
-	if !strings.Contains(html, "<summary>展开阅读文章全文</summary>") || !strings.Contains(html, "<p>这段写得真好</p>") {
-		t.Fatalf("comment did not land on the article: %s", html)
-	}
-	if fake.last("deleteMessage") == nil {
-		t.Fatal("comment reply was not deleted")
 	}
 }
 
