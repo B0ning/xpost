@@ -59,6 +59,12 @@ Admin 管理页：
 - 整链测试：`POST /admin/api/chain/test` 由自动注入的 `translate.TestChain` 使用当前 Provider 快照执行真实回退链（隔离临时引擎，不写生产翻译缓存/冷却），返回 `ok/groupId/providerId/output/latencyMs/category/errorClass/code/attempts[]`；逐 attempt 含 `groupId/providerId/ok/latencyMs/category/errorClass`。全链失败在 200 结果中返回 `ok:false`、`code:CHAIN_TEST_FAILED`、`errorClass:all_providers_failed`；仅存储不可用/未注入 ChainTester 时返回 503（对应持久化错误或 `CHAIN_TESTER_UNAVAILABLE`）。
 - 部署日志：应用部署完成消息包含公网地址、完整的 `<PUBLIC_BASE>/admin/providers` 管理页地址与 build；未配置管理员环境变量时在该行注明返回 404。`/api/health.deployLog` 只返回发送状态。
 
+公网页面（首页、解析页、OG 直出页、播放器页）：
+
+- only-dark：`:root` 直接定义暗色语义 token（中性分层背景/表面/边框、XPost 蓝主色、warn/success/danger 状态色、elevation、focus-visible 焦点环），HTML 固定 `data-theme="dark"`/`color-scheme: only dark`，不跟随系统浅色、无主题切换控件。
+- 布局与功能：首页居中输入（手机输入区自动增高、按钮独立居中）；解析页 PC 双栏 + sticky 二维码侧栏，手机单列 + 二维码前置 + 底部固定操作栏 + ≥44px 触控；二维码默认展示、深底浅色可解码、无浅色底板；媒体完整展示；查看器/导出预览/复制/重试行为不变。
+- 视觉仅 clean-room 参考 Read Frog（commit `7951ef0`，GPL-3.0，不复制代码/CSS/图标/品牌资产），保留 XPost 蓝。
+
 Tweet 数据要求：
 
 - 支持 `/user/status/{id}`、纯数字 ID、`/i/article/{id}`；引用最多 3 层、父帖最多 6 层，循环断开。
@@ -134,7 +140,7 @@ Tweet 数据要求：
 
 - 统一门禁：`npm run verify`（gofmt → Go 单测 → 指定 race 包 → Linux 构建 → Node 单测 → 浏览器 E2E）；快速：`npm run verify -- --quick`；细节见 [docs/testing.md](docs/testing.md)。
 - Go 单测不访问外网；上游/翻译/Telegram/媒体用本地 `httptest` 或注入替身；E2E 使用 `test/mock-upstream.mjs`，管理页 E2E 为 `test/admin-providers.e2e.mjs`。
-- 必须覆盖的关键回归：quick/full 与后台补齐、卡片单飞/超时/取消/缓存上限/上传校验、媒体代理重试与 page 切片、webhook 队列满 503、health 降级原因、trace attempts 确定性、Admin 认证/CSRF/Origin/限流/key 脱敏、管理页登录/CRUD/排序/只写密钥/冲突重载/退出失效/PC 与手机布局/无公开入口、部署日志管理页 URL、Provider store 版本冲突与迁移、Provider 分组回退/冷却/重试/errorClass/revision 隔离/整链测试与脱敏。
+- 必须覆盖的关键回归：quick/full 与后台补齐、卡片单飞/超时/取消/缓存上限/上传校验、媒体代理重试与 page 切片、webhook 队列满 503、health 降级原因、trace attempts 确定性、Admin 认证/CSRF/Origin/限流/key 脱敏、管理页登录/CRUD/排序/只写密钥/冲突重载/退出失效/PC 与手机布局/无公开入口、部署日志管理页 URL、Provider store 版本冲突与迁移、Provider 分组回退/冷却/重试/errorClass/revision 隔离/整链测试与脱敏、公网 only-dark 语义 token/焦点环/二维码/媒体/标签/PC 与手机布局。
 
 ## 10. 禁止项与已知边界
 
@@ -145,10 +151,9 @@ Tweet 数据要求：
 - 不把旧 Node 的环境变量、磁盘卡片缓存或全局关闭限流等行为写回 Go 生产。
 - 翻译链始终以 Provider 快照隔离请求，禁止让旧 revision 缓存或挂起结果串到新配置；Provider 存储不可用/未注入 ChainTester 时按真实错误返回 503，不伪装为已执行。
 
-## 11. 下一版设计契约（#45–#48，未实现）
+## 11. 下一版设计契约（#45–#47，未实现）
 
-- 未实现需求的设计/接口/验收以 `docs/design/` 三份文档为准：`telegram-reply-trigger.md`（#45）、`provider-model-list.md`（#46）、`ui-read-frog-alignment.md`（#47/#48）；#44 `telegram-inline-fy.md` 已实现。设计未实现前，不把其中接口/行为描述为当前生产能力。
+- 未实现需求的设计/接口/验收以 `docs/design/` 三份文档为准：`telegram-reply-trigger.md`（#45）、`provider-model-list.md`（#46）、`ui-read-frog-alignment.md`（#47；其中 #48 公网 UI 已实现，见第 3 节）；#44 `telegram-inline-fy.md` 已实现。设计未实现前，不把其中接口/行为描述为当前生产能力。
 - #45：回复 @BOT 仅处理被回复消息中恰好一个受支持 X 链接并复用现有解析+翻译；群/超级群必须显式 @BOT，私聊可省略；回复触发/被回复目标不支持（含非 X/空/多链接/媒体/caption/相册/转发/频道/服务/机器人消息）时统一固定错误，非回复 service update 忽略；不做解析/下载/上游/翻译/缓存/业务 trace；不扩展 `channel_post`。
 - #46/#47：`POST /admin/api/providers/{id}/models` 只使用已保存 Provider 配置，服务端代理 `/models`，复用认证/CSRF/限流/超时/SSRF/错误分类/脱敏/1 MiB 上限，不落库/不改 revision；Admin UI 采用 idle/loading/error/empty/success 状态机，未保存改动提示先保存。
-- #48：Admin/公网 UI 仅 clean-room 参考 Read Frog commit `7951ef0`（GPL-3.0，不复制代码/CSS/图标/品牌资产）；保留 XPost 蓝，只引入暗色语义 token/层级/elevation/状态色；公网 only-dark，保留 QR/媒体/PC 手机布局/导出；web-review E2E 迁移或并跑 Go-backed `xpostd`。
-- 依赖与顺序：#46 → #47；#48 可与其余并行。验收/共享文件详见各设计文档与 `docs/testing.md`。
+- 依赖与顺序：#46 → #47。验收/共享文件详见各设计文档与 `docs/testing.md`。

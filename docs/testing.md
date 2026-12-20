@@ -1,6 +1,6 @@
 # 测试
 
-Go 服务（`go/`）是当前生产实现与主要测试对象；旧 Node 实现保留单元/回归测试与一个网页端审查 E2E，仅作行为参考。
+Go 服务（`go/`）是当前生产实现与主要测试对象；旧 Node 实现保留单元/回归测试，仅作行为参考。浏览器 E2E 均构建并启动 Go `xpostd`。
 
 ## 命令
 
@@ -8,7 +8,7 @@ Go 服务（`go/`）是当前生产实现与主要测试对象；旧 Node 实现
 npm run verify                    # 完整门禁：gofmt、Go 单测、race、Linux 构建、Node 单测、浏览器 E2E
 npm run verify -- --quick         # 快速门禁：gofmt、Go 单测、Node 单测（也可用 npm run verify:quick）
 npm run test:e2e                  # 单独跑 Go 导出图浏览器 E2E（需要 Chrome/Edge）
-node test/web-review.e2e.mjs      # 旧 Node 网页端审查 E2E（当前仍启动 server.js）
+node test/web-review.e2e.mjs      # 公网解析页审查 E2E：Go xpostd + mock 上游（only-dark token、布局、媒体、二维码）
 node test/admin-providers.e2e.mjs # AI Provider 管理页 E2E：Go 服务 + 临时加密 ProviderStore + PC/手机布局
 ```
 
@@ -27,7 +27,7 @@ Node 单测、部署脚本与浏览器 E2E 依赖仓库根 `node_modules`；新 
 
 - `test/export.e2e.mjs` 使用 `@napi-rs/canvas` 与 `playwright-core`：本地构建并启动 Go `xpostd`（不是旧 `server.js`），配合 `test/mock-upstream.mjs` 假上游完成浏览器导出、下载、二维码解码和 JPEG 分页。临时目录 `xpost-e2e-*` 在结束时清理。找不到 Chrome/Edge 时失败（可通过 `CHROME_PATH` 指定）；显式 `SKIP_E2E=1` 才跳过。
 - `test/admin-providers.e2e.mjs` 构建并启动 Go `xpostd`，显式设置临时管理员环境变量 `ADMIN_PASSWORD`、`PROVIDER_STORE_PATH`、`PROVIDER_CONFIG_KEY` 与 `ALLOW_PRIVATE_AI_BASE=1`，使用本地 mock Provider 验证登录/限流/404、Provider 与分组 CRUD/排序/启停、密钥只写不回显、单 Provider 测试（慢请求期间切换 Provider/保存/重载/退出均不串结果，旧会话延迟 401 不登出新会话）、整链成功结果与失败 attempt/category/errorClass 展示、Provider 存储未就绪（如缺少 `PROVIDER_CONFIG_KEY`）的友好提示、版本冲突重载、退出失效、PC 1440 与手机 390 布局以及无公开入口；同时断言请求/响应/页面文本/日志不泄露 API key 或上游原始响应。临时加密存储、临时目录 `xpost-admin-e2e-*` 与 mock 在结束时清理；最终验收截图保存在 `test-results/admin-providers/`（`desktop-1440.png`、`mobile-390.png`）。需要 Chrome/Edge（`CHROME_PATH` 可指定），找不到时失败，`SKIP_E2E=1` 时跳过。
-- `test/web-review.e2e.mjs` 当前仍启动旧 `server.js`（`RATE_LIMIT_DISABLED=1`）并验证 `public/` 的网页布局/媒体/二维码/响应式行为；截图输出到 `test-results/web-review/`。找不到 Chrome/Edge 时它会退出 0（跳过），与 export/admin-providers E2E 的行为不同。旧 Node 使用自己的环境变量与默认值（如旧端口 8787），与 Go 生产配置无关。
+- `test/web-review.e2e.mjs` 本地构建并启动 Go `xpostd`（临时目录 `xpost-web-review-*` 结束时清理），配置 `PUBLIC_DIR`、字体变量与 `test/mock-upstream.mjs` 假上游，并校验 `/api/version` 运行在 Go 构建 `web-review` 上。覆盖 only-dark 语义 token（`:root` 深色 token、`color-scheme: only dark`、无浅色/主题切换控件、卡片/二维码/按钮非纯黑）、`focus-visible` 焦点环、首页居中与手机输入区布局、解析页二维码可解码/深底浅色/标签顺序与颜色、PC 双栏/sticky 侧栏、手机二维码前置/底部固定操作栏/≥44px 触控、媒体完整展示、父帖/引用/嵌套引用、查看器/导出预览与复制/重试行为；截图输出到 `test-results/web-review/`（含 `desktop-home.png`、`mobile-home.png`、`desktop-300-qr-labels-actions.png`、`mobile-300-qr-labels-actions.png`、`desktop-media-9.png`、`mobile-media-9.png` 等）。找不到 Chrome/Edge 时它会退出 0（跳过），与 export/admin-providers E2E 的行为不同。
 - `test-results/` 已被 `.gitignore` 忽略；本地跑完 E2E 后可删除其中产物。
 
 ## Go 测试文件
@@ -64,7 +64,11 @@ SKIP_E2E=1 npm run verify          # 完整门禁但显式跳过三个浏览器 
 SKIP_E2E=1 npm run test:e2e        # 单独显式跳过导出 E2E
 ```
 
-## 下一版设计验收（#45–#48，未实现）
+## 公网 UI 验收（#48）
+
+`node test/web-review.e2e.mjs`（Go-backed `xpostd`）与 `node test/export.e2e.mjs` 覆盖公网解析页暗色改版：only-dark 语义 token/焦点环、QR 可解码/深底浅色/无浅色底板、译文/原文标签顺序与颜色、PC 双栏/sticky 侧栏、手机 QR 前置/固定操作栏/44px 触控、媒体完整展示、查看器/导出预览；截图更新到 `test-results/web-review/*.png`（已被 `.gitignore` 忽略）。
+
+## 下一版设计验收（#45–#47，未实现）
 
 当前测试套件尚未包含以下验收；各实现 issue 按此矩阵补测试并在合并前同步更新本节：
 
@@ -73,7 +77,6 @@ SKIP_E2E=1 npm run test:e2e        # 单独显式跳过导出 E2E
 | #45 回复 @BOT | getMe/mention/entity；纯文本恰好一个 X 链接进入 deliver；群无 @BOT 忽略；非 X/空/多链接/媒体/caption/相册/转发/频道/服务/机器人/富文本在回复触发/目标不支持时（私聊无 @BOT 或任意显式 @BOT）→ 固定错误且 Service/Upstream/Translator/Card 调用 0、无业务 trace；非回复 service update 忽略；群/私聊/隐私/去重 | `cd go && go test -count=1 ./internal/telegram ./internal/app ./internal/service ./internal/rich`；真实群 smoke（线上） |
 | #46 模型拉取 API | 认证/CSRF/Origin/限流/404/503；mock `GET /v1/models` 成功/空/401/403/429→502 rate_limited/5xx/timeout/畸形/超 1 MiB/重定向/私网；key/上游原文不泄漏；revision/文件无变化 | `cd go && go test -count=1 ./internal/admin ./internal/provider ./internal/app`；`go test -race -count=1 ./internal/admin ./internal/provider` |
 | #47 Admin UI | mock `/v1/models` 的 idle/loading/error/empty/success/搜索选择/未保存禁用/旧响应丢弃；现有 CRUD/ETag/冲突/链测/无 key 泄漏/PC 手机布局 | `node test/admin-providers.e2e.mjs`；更新 `test-results/admin-providers/desktop-1440.png`、`mobile-390.png` |
-| #48 公网 UI | Go-backed web-review（从旧 Node `server.js` 迁移或并跑）：QR 可解码/深底浅色/无底板、标签顺序/颜色、PC 双栏/sticky、手机 QR 前置/固定操作栏/44px 触控、媒体完整、导出预览；only-dark 语义 token 截图 | `node test/web-review.e2e.mjs`（Go-backed 后）+ `node test/export.e2e.mjs`；更新 `test-results/web-review/*.png` |
 
 `fy` 已实现并纳入常规测试：`cd go && go test -count=1 ./internal/telegram ./internal/rich ./internal/app ./internal/translate`；`go test -race -count=1 ./internal/telegram ./internal/trace`。
 

@@ -105,13 +105,14 @@ flowchart LR
 - 上游 404→404 `TWEET_NOT_FOUND`，其他失败→502 `TWEET_FAILED`，超时→504 `TWEET_TIMEOUT`；参数错误→400；卡片超时→504 `CARD_TIMEOUT`、取消→503、失败→502、不存在→404；图片上游失败→502/504 且不缓存；webhook 校验失败→401、队列满→503；Telegram 发送失败写日志并按多档降级变体重试（媒体/卡片/纯文本逐级回退）。
 - 历史旧文档中的 202 刷新页、磁盘卡片缓存、图片占位图、独立清键盘请求、多组未实现的媒体/卡片限流均不属于当前 Go 实现。
 
-## 下一版设计边界（#45–#48，未实现）
+## 下一版设计边界（#45–#47，未实现）
 
 以下为已定稿设计、尚未实现的行为；当前数据流/边界以本文上文为准：
 
 - **#45 回复 @BOT**：在 `Handle` 前置无 trace 的纯文本/mention/回复目标分类；仅当被回复消息为纯文本且恰好一个受支持 X 链接时复用现有 `deliver`/`Service`/翻译/卡片。回复触发/被回复目标不支持时统一固定错误（非回复 service update 忽略），不进入解析/下载/上游/翻译/缓存/业务 trace（允许最小去重/传输日志）；群/超级群必须 @BOT，私聊可省略；不扩展 `channel_post`。详见 `docs/design/telegram-reply-trigger.md`。
 - **#46 Admin 模型拉取**：新增 `POST /admin/api/providers/{id}/models`，从已保存快照取 BaseURL/APIKey，服务端代理 OpenAI-compatible `GET <base_url>/models`，复用认证/CSRF/Origin/限流/8s 超时/SSRF/错误分类/脱敏/1 MiB 响应上限；不修改 ProviderStore schema/revision，不落库/不写翻译缓存。详见 `docs/design/provider-model-list.md`。
-- **#47/#48 UI**：Admin 与公网解析页采用 only-dark 语义 token/层级/elevation/状态色（保留 XPost 蓝），Read Frog 仅 clean-room 参考（commit `7951ef0`，GPL-3.0，不复制代码/CSS/图标/品牌资产）。#47 增加模型拉取/搜索选择状态机与字段反馈；#48 保留 QR/媒体/PC 手机布局/导出功能，并把 web-review E2E 迁移或并跑 Go-backed `xpostd`。详见 `docs/design/ui-read-frog-alignment.md`。
+- **#47 Admin UI**：Admin 与公网解析页采用 only-dark 语义 token/层级/elevation/状态色（保留 XPost 蓝），Read Frog 仅 clean-room 参考（commit `7951ef0`，GPL-3.0，不复制代码/CSS/图标/品牌资产）。#47 增加模型拉取/搜索选择状态机与字段反馈；详见 `docs/design/ui-read-frog-alignment.md`。
+- **公网静态 UI（#48 已实现）**：`public/style.css` 的 `:root` 直接定义 only-dark 语义 token（中性分层背景/表面/边框、XPost 蓝、状态色、elevation、focus-visible），HTML 固定 `data-theme="dark"`/`color-scheme: only dark`，无浅色分支/主题切换；保留首页居中输入、解析页 PC 双栏 sticky 二维码、手机 QR 前置/底部固定操作栏/≥44px 触控、媒体完整展示、查看器/导出预览、深底浅色二维码与 OG/播放器页；`test/web-review.e2e.mjs` 运行在 Go-backed `xpostd` 上并断言上述契约与 only-dark token。详见 `docs/design/ui-read-frog-alignment.md` 与 `docs/testing.md`。
 
 ## 当前边界
 

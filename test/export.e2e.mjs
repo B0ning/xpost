@@ -236,7 +236,7 @@ try {
     const tag = el.querySelector('.quote-tag');
     return { text: el.textContent ?? '', tag: tag?.textContent, color: tag ? getComputedStyle(tag).color : '' };
   });
-  if (quoteLabel.text.includes('➥') || quoteLabel.tag !== '引用 1' || quoteLabel.color !== 'rgb(138, 145, 153)') {
+  if (quoteLabel.text.includes('➥') || quoteLabel.tag !== '引用 1' || quoteLabel.color !== 'rgb(142, 146, 152)') {
     throw new Error(`解析页引用标记异常：${JSON.stringify(quoteLabel)}`);
   }
   const order = await page.locator('.quote-card').evaluate((el) => {
