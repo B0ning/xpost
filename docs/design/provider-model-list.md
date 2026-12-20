@@ -1,6 +1,6 @@
 # Provider 模型列表拉取（Admin API）设计
 
-> 状态：设计定稿，待实现（issue #46；UI 由 #47 实现）；Owner 决策 2026-12-21。本文只定义契约与验收，当前代码尚未实现。
+> 状态：已实现（issue #46；Admin UI 由 #47 实现）；Owner 决策 2026-12-21。本文记录后端接口契约、当前行为与验收。
 > 范围：`POST /admin/api/providers/{id}/models` 服务端代理、错误/限流/超时/SSRF/响应契约与测试；不修改 ProviderStore schema，不新增翻译协议。
 > 依赖：设计文档 #43；#47 依赖本文接口契约；与 #44/#45/#48 无代码依赖。
 
@@ -148,7 +148,7 @@ stateDiagram-v2
   - `go/internal/app/app.go`（仅如注入 limiter/timeout 需要）、`docs/http-api.md`、`docs/configuration.md`、`docs/architecture.md`、`docs/testing.md`、`SPEC.md`、`README.md`。
 - #47（Admin UI）依赖本接口；#48（公网 UI）与 #44/#45 均无代码依赖，可并行；文档由 #43 先约定章节。
 
-## 7. 待确认的实现参数（不改变 Owner 已定方案）
-- 是否复用 `testLimiter` 还是独立 `modelsLimiter`；默认均 10/IP/min + 30 global/min。
-- 模型列表数量是否额外设硬上限（本设计仅以 1 MiB 响应上限和模型名 200 rune 约束，避免任意截断）。
-- UI 未保存改动时禁用拉取（推荐）还是允许拉取已保存配置并提示。
+## 7. 实现参数（已按 Owner 方案落实）
+- 复用 `testLimiter`：模型拉取与单 Provider 测试/整链测试共享 10/IP/min + 30 global/min；超限返回 `429 RATE_LIMITED` + `Retry-After`。
+- 模型列表不额外设置数量硬上限：仅受 1 MiB 响应上限与模型 ID 200 rune 过滤约束，不任意截断。
+- 模型列表仅存在响应中，不做服务端缓存、不写 ProviderStore/revision。#47 UI 在 Provider 有未保存改动时禁用拉取并提示先保存。

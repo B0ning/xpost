@@ -83,6 +83,7 @@
 - Provider 文件使用 AES-256-GCM 加密，原子写入并维护同目录 `.bak`；文件权限随部署卷管理，内容不写日志。
 - 配置上限：20 个 Provider、10 个 Group、文档 ≤64 KiB；ID 为 1–64 位字母/数字/`_`/`-`；名称 1–100 字且唯一；模型 1–200 字；API key ≤4096 字节；`timeout_ms` 1000–120000；`max_attempts` 1–5；`temperature` 0–2。公网 Base URL 必须 HTTPS，禁止 userinfo/query/fragment，重定向最多 4 次且必须同源。
 - 仅当管理员环境变量已设置时才会打开 Provider 存储。文件不存在时用旧 `TRANSLATE_BASE/KEY/MODEL/TIMEOUT` 引导出默认 Provider（ID `legacy-translate`、默认 Group `legacy`，`max_attempts=2`、`temperature=0.4`）；文件一旦存在，存储内容优先于 `TRANSLATE_*`。
+- Provider 模型列表拉取（#46 已实现）：`POST /admin/api/providers/{id}/models` 读取已保存 Provider 的 BaseURL/APIKey，在服务端请求 OpenAI-compatible `<base_url>/models`；使用 `ALLOW_PRIVATE_AI_BASE` 等既有 SSRF/重定向策略，超时取 Provider `timeout_ms` 与内部 8s 上限的较小值，响应最多读取 1 MiB；不重试、不修改 ProviderStore schema/revision、不落盘、不写翻译缓存或模型缓存。与单 Provider 测试/整链测试共享 Admin 测试限流（10/IP/分钟、30 全局/分钟）；上游 429 映射为本地 `502 MODELS_FETCH_FAILED` + `rate_limited`。
 
 ### AI Provider 管理页
 
@@ -234,6 +235,7 @@ curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
 | 媒体代理 403/502/504 | 非 HTTPS 或主机不在 `IMAGE_PROXY_HOSTS`；上游失败/类型不符（502）；上游超时（504）；`Cache-Control: no-store` |
 | `/admin/providers` 提示未启用 / API 404 | 未设置 `ADMIN_PASSWORD`；管理页外壳可加载但 `/admin/api/*` 返回 404；设置后需重启/重新部署 |
 | `/admin/api/*` 返回 401/403/503 | 未登录/会话过期；CSRF/Origin 失败；Provider store 初始化错误（`STORE_KEY_MISSING`/`STORE_CORRUPT`）或保存/测试限流 429 |
+| `/admin/api/providers/{id}/models` 失败 | 按错误 category 排查：`auth`（上游 401/403）、`rate_limited`（上游 429）、`timeout`（504，检查 Provider `timeout_ms`）、`network`（连接/重定向拒绝）、`invalid_response`（畸形 JSON/超 1 MiB）；确认已保存 BaseURL/APIKey、`ALLOW_PRIVATE_AI_BASE` 与 Provider 存在；本地限流 429 按 `Retry-After` 重试 |
 | `/admin/providers` 返回 404 | `PUBLIC_DIR` 缺少 `admin/providers.html`（静态资源未随包上传） |
 | 管理页保存后提示版本冲突 | 其他会话已写入新 revision；点击页面“重新加载”获取最新配置后重试 |
 
@@ -241,16 +243,9 @@ Telegram 运维前提：BotFather 开启 inline 模式（`/setinline`）与 inli
 
 公网解析页 only-dark 改版（#48 已实现）不新增环境变量；详见 `docs/design/ui-read-frog-alignment.md` 与 `docs/testing.md`。
 
-## 下一版设计参数（#46–#47，未实现）
+## 下一版设计参数（#47，未实现）
 
-以下变量/约束为设计契约，当前 Go 服务尚未读取；实现后名称/默认值按对应 issue 复核并在此表更新：
-
-| 变量/参数 | 设计默认值 | 说明 |
-| --- | --- | --- |
-| Admin 模型拉取 | 复用 8s/限流 | #46 `POST /admin/api/providers/{id}/models` 使用已保存 Provider 的 `timeout_ms` 与 8s 较小值，复用 Admin 测试限流（10/IP/min、30 全局/min），不新增持久配置 |
-
-- #46 不改变现有 `PROVIDER_*`/`TRANSLATE_*` 变量语义与 ProviderStore schemaVersion；模型列表不落库。
-- #47 Admin UI 无新增环境变量；只涉及 Admin 静态 token/样式与 E2E 验收，详见 `docs/design/ui-read-frog-alignment.md`。
+#47 Admin UI 无新增环境变量；只涉及 Admin 静态 token/样式、模型选择交互与 E2E 验收，详见 `docs/design/ui-read-frog-alignment.md`。
 
 ## 安全边界
 

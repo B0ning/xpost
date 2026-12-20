@@ -364,6 +364,10 @@ func TestRedirectPolicy(t *testing.T) {
 	if err := policy(allowed, tooMany); err == nil || !strings.Contains(err.Error(), "limit") {
 		t.Fatalf("redirect limit not enforced: %v", err)
 	}
+	privateTarget := mustRequestURL(t, "https://127.0.0.1:11434/v2")
+	if err := CheckRedirect(false)(privateTarget, []*http.Request{mustRequestURL(t, "https://127.0.0.1:11434/v1")}); err == nil {
+		t.Fatal("private redirect target allowed when private bases are disabled")
+	}
 	justEnough := make([]*http.Request, MaxRedirects)
 	for i := range justEnough {
 		justEnough[i] = origin
@@ -382,6 +386,22 @@ func TestRedirectPolicy(t *testing.T) {
 	}
 	if err := privatePolicy(mustRequestURL(t, "http://localhost:11434/v2"), []*http.Request{privateOrigin}); err == nil {
 		t.Fatal("hostname-change redirect not rejected")
+	}
+}
+
+func TestModelsURL(t *testing.T) {
+	for _, tc := range []struct {
+		base string
+		want string
+	}{
+		{"https://api.example.com/v1", "https://api.example.com/v1/models"},
+		{"https://api.example.com/v1/", "https://api.example.com/v1/models"},
+		{" https://api.example.com/v1/// ", "https://api.example.com/v1/models"},
+		{"https://api.example.com", "https://api.example.com/models"},
+	} {
+		if got := ModelsURL(tc.base); got != tc.want {
+			t.Fatalf("ModelsURL(%q) = %q, want %q", tc.base, got, tc.want)
+		}
 	}
 }
 

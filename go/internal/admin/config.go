@@ -33,15 +33,17 @@ const (
 	LoginGlobalLimit = 20
 	LoginRateWindow  = 5 * time.Minute
 
-	ProviderTestPerIPLimit     = 10
-	ProviderTestGlobalLimit    = 30
-	ProviderTestRateWindow     = time.Minute
-	DefaultProviderTestTimeout = 8 * time.Second
-	DefaultChainTestTimeout    = 15 * time.Second
-	DefaultProviderTestText    = "Hello"
-	MaxProviderTestRunes       = 200
-	MaxChainTextRunes          = 500
-	MaxChainOutputRunes        = 4000
+	ProviderTestPerIPLimit         = 10
+	ProviderTestGlobalLimit        = 30
+	ProviderTestRateWindow         = time.Minute
+	DefaultProviderTestTimeout     = 8 * time.Second
+	DefaultProviderModelsTimeout   = 8 * time.Second
+	DefaultChainTestTimeout        = 15 * time.Second
+	DefaultProviderTestText        = "Hello"
+	MaxProviderTestRunes           = 200
+	MaxProviderModelsResponseBytes = 1 << 20
+	MaxChainTextRunes              = 500
+	MaxChainOutputRunes            = 4000
 )
 
 // PasswordFromEnv reads the explicit administrator password. Whitespace-only
@@ -74,10 +76,11 @@ type Config struct {
 	ChainTester ChainTester
 	// Now is injectable for tests; defaults to time.Now.
 	Now func() time.Time
-	// Test timeouts are injectable for tests; providers are additionally capped
-	// by their configured timeout_ms.
-	ProviderTestTimeout time.Duration
-	ChainTestTimeout    time.Duration
+	// Test/model timeouts are injectable for tests; providers are additionally
+	// capped by their configured timeout_ms.
+	ProviderTestTimeout   time.Duration
+	ProviderModelsTimeout time.Duration
+	ChainTestTimeout      time.Duration
 }
 
 // PersistenceStatus is the key-free health summary of the provider store.
@@ -125,6 +128,15 @@ type ProviderTestResponse struct {
 	LatencyMS  int64  `json:"latencyMs"`
 	Code       string `json:"code"`
 	Category   string `json:"category"`
+}
+
+// ProviderModelsResponse is the key-free result of a saved-provider model list
+// fetch. Models are normalized, deduplicated and kept in upstream order.
+type ProviderModelsResponse struct {
+	ProviderID string   `json:"providerId"`
+	Models     []string `json:"models"`
+	Count      int      `json:"count"`
+	LatencyMS  int64    `json:"latencyMs"`
 }
 
 // ChainAttempt is one provider attempt inside a chain test.
