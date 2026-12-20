@@ -1,5 +1,7 @@
 # XPost Go 迁移需求与交接文档
 
+> **历史文档**：Go 迁移早期需求/交接稿，已过时。当前实现与规格见 [文档索引](./README.md)、[configuration.md](./configuration.md)、[http-api.md](./http-api.md)、[architecture.md](./architecture.md)。文中 Node 行为、Telegraph、旧按钮/清键盘流程、旧字体方案与未完成状态均不代表当前 Go 生产实现。
+
 > 目的：把本项目当前所有已确认需求、已实现状态、已知问题和部署方式整理成一份可直接交给新会话的规格。新会话应先读本文件，再读 `README.md`、`docs/architecture.md`、`go/` 源码。
 
 ## 1. 产品目标

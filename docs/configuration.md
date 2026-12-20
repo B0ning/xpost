@@ -1,138 +1,177 @@
 # 配置、部署与运维
 
+本文以当前生产实现 **Go 服务（`go/`）** 为准。旧 Node 参考实现（`server.js`、`lib/`）的环境变量和磁盘缓存行为见文末「Legacy Node」；不要把 Node 变量写进 Go 部署。
+
 ## 环境变量
+
+`internal/app`、`internal/upstream`、`internal/provider` 的时间类变量同时接受正整数（毫秒）和 Go duration 字符串（如 `25s`、`1500ms`）；空值、非法值或非正值回退默认值。`TRANSLATE_TIMEOUT` 同样支持毫秒整数或 duration 字符串，请使用正值。
 
 ### HTTP / 服务
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `PORT` | `8787` | 监听端口；部署时由平台注入 |
-| `HOST` | `127.0.0.1` | 本地默认仅回环；部署设 `0.0.0.0` |
-| `NODE_ENV` | 未设置 | `production` 时禁用 localhost 媒体代理白名单 |
-| `BUILD_ID` | 源码哈希 | 覆盖构建 ID；正常不需要设置 |
-| `RATE_LIMIT_TWEET` | `60` | `/api/tweet` 每分钟上限 |
-| `RATE_LIMIT_DISABLED` | 未设置 | `1` 关闭所有限流（测试用） |
-| `FULL_TIMEOUT_MS` | `2500` | 当前代码保留但未使用（历史遗留） |
-| `BOT_FULL_TIMEOUT_MS` | `8000` | 机器人 HTML 请求等待完整数据的预算；卡片最多额外等 1.2s |
-| `CARD_TIMEOUT_MS` | `25000` | 服务端卡片渲染总预算 |
-| `CARD_FAILURE_TTL_MS` | `5000` | 卡片失败后的短期冷却 |
-| `IMAGE_FETCH_TIMEOUT` | `8000` | `/api/img` 单次上游抓取超时 |
+| `PORT` | `3000` | 监听端口；`cmd/xpostd` 绑定 `:PORT`（本机用 `127.0.0.1:PORT` 访问），部署时由平台注入 |
+| `BUILD` | `dev` | 构建号；部署脚本注入打包内容哈希 `go-<12位>`，`BUILD_ID` 可覆盖 |
+| `VERSION` | `0.1.0` | `/api/version` 的 `version` 字段 |
+| `PUBLIC_DIR` | 空 | 静态目录（需包含 `tweet.html`、`public/` 资源与 `admin/providers.html` 等管理页资源）；Docker 设为 `/app/public` |
+| `PUBLIC_ASSET_BASE` | `TELEGRAM_PUBLIC_BASE`，再回退 `http://127.0.0.1:<PORT>` | 对外基址：Telegram 卡片/媒体 URL、OG 图、管理页/部署日志里的完整地址 |
+| `TELEGRAM_PUBLIC_BASE` | 空（回退见上） | 公网基址；应用启动时用它设置 Telegram webhook |
+| `CARD_TIMEOUT_MS` | `25000` | 单次 `/api/card/{id}` 请求的总墙钟预算（含槽位等待、解析/翻译、媒体抓取、渲染与编码） |
+| `FONT_FILE` | `../assets/fonts/PingFangSC-Medium.ttf` | 卡片正文 Medium 字体；相对路径以进程工作目录为基准 |
+| `FONT_FILE_SEMIBOLD` | `../assets/fonts/PingFangSC-Semibold.ttf` | 卡片用户名/标题 Semibold 字体 |
+| `FONT_FILE_EMOJI` | `../assets/fonts/NotoEmoji-Regular.ttf` | 彩色 emoji 字体 |
+| `FONT_FILE_FALLBACKS` | `../assets/fonts/NotoSansSC-Medium.ttf,../assets/fonts/NotoSansKR-Regular.ttf,../assets/fonts/NotoSansArabic-Regular.ttf,../assets/fonts/NotoSansThai-Regular.ttf,../assets/fonts/NotoSansDevanagari-Regular.ttf,../assets/fonts/NotoSansKannada-Regular.ttf,../assets/fonts/NotoEmoji-Regular.ttf` | 逗号分隔的多语言兜底字体链，设置后覆盖默认列表 |
+| `IMAGE_PROXY_HOSTS` | `pbs.twimg.com,abs.twimg.com,video.twimg.com,twimg.com,i.ytimg.com` | 媒体代理允许的 HTTPS 主机，逗号分隔；匹配精确主机及其子域 |
+| `LOG_LEVEL` | `info` | `debug`、`info`、`warn`/`warning`、`error` |
+| `LOG_FORMAT` | `json` | 结构化 slog 输出格式：`json` 或 `text` |
+| `TELEGRAM_BOT_TOKEN` | 空 | Bot token；缺失时 `POST /tg/webhook` 返回 `401`，应用不设置 webhook/不发送部署日志 |
+| `DEPLOY_LOG_CHAT` | 空 | 部署更新日志发送到的 Telegram chat ID；部署脚本设为 `946019147` |
+| `DEPLOY_NOTES` | 空 | 本次部署更新说明；由部署脚本从 `DEPLOY_NOTES.md` 生成 |
 
-### 上游
+`HOST`、`NODE_ENV`、`RATE_LIMIT_DISABLED`、`FULL_TIMEOUT_MS`、`BOT_FULL_TIMEOUT_MS`、`CARD_FAILURE_TTL_MS`、`IMAGE_FETCH_TIMEOUT` 仅存在于旧 Node 实现，Go 服务不读取。
+
+### 上游抓取
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `FXTWITTER_BASE` | `https://api.fxtwitter.com` | FxTwitter 主接口 |
-| `VXTWITTER_BASE` | `https://api.vxtwitter.com` | vxTwitter 兜底 |
+| `VXTWITTER_BASE` | `https://api.vxtwitter.com` | vxTwitter 镜像；依次尝试 `/i/status/{id}`、`/2/status/{id}` |
 | `FXTWITTER_FALLBACK_BASE` | `https://fxtwitter.dpdns.org` | FxTwitter 备用域 |
-| `TWITTER_FETCH_TIMEOUT` | `6000` | 单个上游镜像请求超时（ms） |
-| `VX_FALLBACK_AFTER` | `900` | 主接口等待多久后并发启动 vx hedge（ms） |
-| `TWITTER_FETCH_BUDGET` | `10000` | 单次 `FetchStatus` 总预算，含 hedge/备用域/重试（ms） |
-| `TWITTER_ARTICLE_BUDGET` | `15000` | 文章反查（搜索/镜像/候选验证）总预算（ms） |
-| `TRANSLATE_BASE` | `https://index-translate.bilibili.com/v1` | OpenAI 兼容翻译端点 |
-| `TRANSLATE_KEY` | `sk-index` | 翻译鉴权 |
-| `TRANSLATE_MODEL` | `Index-Translate-35B-A3B` | 翻译模型；可选 `Index-Nailong-9B`、`Index-Translate-9B` 等 |
-| `TRANSLATE_TIMEOUT` | `25000` | 翻译请求超时（ms） |
+| `ARTICLE_MIRROR_BASE` | `https://meppp.com/` | 长文章反查用的搜索镜像页 |
+| `TWITTER_FETCH_TIMEOUT` | `6000`（6s） | 单个上游镜像单次请求超时；5xx 自动重试一次 |
+| `VX_FALLBACK_AFTER` | `900`（900ms） | 主接口等待多久后并发启动 vxTwitter hedge |
+| `TWITTER_FETCH_BUDGET` | `10000`（10s） | 单次 `FetchStatus` 总预算，覆盖主/hedge/备用域/重试及 quote 补全 |
+| `TWITTER_ARTICLE_BUDGET` | `15000`（15s） | `/api/tweet` 等入口解析文章 ID 的总预算，覆盖搜索、镜像和最多 4 个候选验证 |
 
-### Telegram
+抓取规则：主接口返回 404 立即结束；主接口非 404 失败时同时启动 Fx 备用域和 vxTwitter；超过 `VX_FALLBACK_AFTER` 仍无结果时启动 vxTwitter hedge；先成功者获胜并取消其它任务。实际发起的每个 HTTP 请求在 `Do` 前计入 trace 的 `attempts`。
+
+### 翻译（Provider 分组回退链 + 旧兼容）
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `TELEGRAM_BOT_TOKEN` | 空 | Bot token；缺失时 webhook 返回 401、不启动 bot |
-| `TELEGRAM_PUBLIC_BASE` | 空 | Telegram 消息里的公网基址；用于卡 URL 和 webhook 设置 |
-| `PUBLIC_ASSET_BASE` | `TELEGRAM_PUBLIC_BASE` | 覆盖卡片/媒体基址；适合 CDN 或独立域名 |
-| `IMGBB_API_KEY` | 空 | 导出图上传 ImgBB 的 key；缺失时回退 Uguu/Catbox |
+| `TRANSLATE_BASE` | `https://index-translate.bilibili.com/v1` | 旧翻译端点；Provider 存储未启用时作为兼容单 Provider，也在 Provider 文件不存在时用于引导默认配置 |
+| `TRANSLATE_KEY` | `sk-index` | 旧翻译鉴权 key；同上 |
+| `TRANSLATE_MODEL` | `Index-Translate-35B-A3B` | 旧翻译模型；同上 |
+| `TRANSLATE_TIMEOUT` | `45000`（45s） | 旧翻译单次请求超时，同时用于引导默认 Provider 的 `timeout_ms` |
+
+运行时行为：
+
+- **Provider 存储启用时**（管理员口令已配置且 Provider store 成功打开）：`translate.Translator` 从当前不可变 Provider 快照解析回退链，按 `groups[]` 顺序展开启用分组，再按组内 `provider_ids[]` 顺序展开启用 Provider；重复引用的 Provider 只在首次出现时尝试一次；禁用分组/Provider 跳过。每次翻译请求从最新快照读取（配置热更新无需重启）。
+- **单 Provider 容错/回退**：每个 Provider 最多 `max_attempts` 次尝试（默认 2、上限 5），单次超时取该 Provider `timeout_ms`（1000–120000ms）与请求剩余预算的较小值。HTTP 401/403 归类 `auth` 不重试；429 归类 `rate_limited`，有 `Retry-After` 时按该等待（缺失时用约 200/500ms + 0–100ms 抖动）重试；408/5xx 归类 `server_error`、网络错误 `network`、非法/非中文/空输出 `invalid_output`、非法响应 `invalid_response` 可重试；其它 4xx 为 `client_error` 不重试；超时/取消分别为 `timeout`/`canceled`。普通重试间隔约 200ms/500ms + 0–100ms 抖动，按总预算裁剪；旧兼容单 Provider 仅在输出校验失败时重试一次。
+- **Provider 冷却**：失败后该 Provider 冷却 60s，429 按 `Retry-After` 限制在 30–300s（无效/缺失则 60s）；成功清除冷却。链排序把健康 Provider 放在冷却中的 Provider 前面；若全部冷却仍按原顺序尝试一次，避免恢复中的 Provider 被饿死。配置快照 revision 变化时清空冷却状态。
+- **错误与脱敏**：全链失败返回 `all_providers_failed` 及按组/Provider 汇总的尝试摘要（仅 error_class/次数，无 URL/key/原文）；调用方按普通翻译失败降级，不会得到上游原始响应。Provider 名、Trace/失败摘要与整链测试 `output` 均按快照密钥脱敏。
+- **revision 热更新一致性**：Provider revision 变化时，`Translator` 清空翻译缓存与挂起翻译并取消旧 flight，旧 revision 结果不会缓存/返回；`Service` 清空 Full 缓存与文章翻译结果、取消旧 revision 的 Full flight，调用方自动回到新 revision 重取。旧 revision 的挂起结果不会串到新配置。
+- **旧兼容路径**：未配置管理员口令或 Provider 存储打开失败时，`app` 不创建 `ProviderStore`，`translate.Translator` 使用 `TRANSLATE_BASE/KEY/MODEL/TIMEOUT` 组成单个兼容 Provider（`legacy-translate`，保留校验失败重试一次的旧行为）。管理员已启用但加密文件不存在时，`provider.OpenFromEnv` 会用 `TRANSLATE_*` 引导初始 Provider/Group，随后以存储内容为准。
+
+当前验证口径：`/metrics` 会暴露 Provider 尝试/成功/失败/fallback/冷却跳过与按 `error_class` 的失败指标；`/admin/api/chain/test` 会以当前 Provider 快照执行真实链路测试。
 
 ### Provider 配置存储
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `PROVIDER_STORE_PATH` | `/data/providers.json` | AI Provider 加密配置文件路径；必须位于 `docker-compose.yml` 声明的 `/data` 持久卷内。部署脚本在无自定义值时写入该默认值 |
-| `PROVIDER_CONFIG_KEY` | 无（secret） | Provider 文件 AES-256-GCM 密钥，32 字节 base64；现有应用的该变量会作为 secret 保留，本地环境提供时会注入为新应用的 secret（不打印） |
-| `ALLOW_PRIVATE_AI_BASE` | 未设置 | `1` 或 `true` 时允许本地/私网 OpenAI 兼容端点（链路本地仍拒绝） |
-| `ADMIN_PASSWORD` | 空 | 管理员口令；未设置或空白时 `/admin/api/*` 与除管理页外壳外的 `/admin/*` 全部返回 404。设置后可登录独立管理页 |
+| `PROVIDER_STORE_PATH` | `/data/providers.json` | 加密 Provider 配置文件路径；Cloady 部署必须在 `/data/` 持久卷内，部署脚本无自定义值时写入默认值 |
+| `PROVIDER_CONFIG_KEY` | 无（secret） | 32 字节 base64 的 AES-256-GCM 密钥；缺失/非法时 store 初始化失败（应用仍启动、admin 显示 `STORE_KEY_MISSING`，Provider API/链路测试返回 503，翻译走旧兼容路径）。`--replace` 保留现有应用 secret，本地环境提供时会注入新应用 |
+| `ALLOW_PRIVATE_AI_BASE` | 未设置 | `1` 或 `true` 时允许本地/私网 Provider 端点（http/https）；链路本地、组播、未指定地址始终拒绝 |
+
+规则与限制：
+
+- Provider 文件使用 AES-256-GCM 加密，原子写入并维护同目录 `.bak`；文件权限随部署卷管理，内容不写日志。
+- 配置上限：20 个 Provider、10 个 Group、文档 ≤64 KiB；ID 为 1–64 位字母/数字/`_`/`-`；名称 1–100 字且唯一；模型 1–200 字；API key ≤4096 字节；`timeout_ms` 1000–120000；`max_attempts` 1–5；`temperature` 0–2。公网 Base URL 必须 HTTPS，禁止 userinfo/query/fragment，重定向最多 4 次且必须同源。
+- 仅当管理员环境变量已设置时才会打开 Provider 存储。文件不存在时用旧 `TRANSLATE_BASE/KEY/MODEL/TIMEOUT` 引导出默认 Provider（ID `legacy-translate`、默认 Group `legacy`，`max_attempts=2`、`temperature=0.4`）；文件一旦存在，存储内容优先于 `TRANSLATE_*`。
 
 ### AI Provider 管理页
 
-- 地址：`<PUBLIC_BASE>/admin/providers`（独立页面，不挂解析页/首页导航，`<meta name="robots" content="noindex,nofollow">`）。页面本身可公开加载登录壳，但不含任何 Provider 数据；所有 `/admin/api/*` 读取、写入、测试与退出操作都需要管理员会话与 CSRF token。
-- 登录：`POST /admin/api/login`（JSON 口令，会话 12 小时，Cookie `Path=/admin; HttpOnly; SameSite=Strict`）；单 IP 5 次/5 分钟、全局 20 次/5 分钟的登录限流，超限返回 429 与 `Retry-After`。未配置 `ADMIN_PASSWORD` 时页面显示未启用提示，API 返回 404。
-- Provider/分组：按整份配置 GET/PUT `/admin/api/providers`（ETag / `If-Match` / `expectedRevision` 冲突检测），页面支持 Provider 新增/编辑/复制/删除/启停、分组 CRUD、组内与分组排序（PC 与手机均提供上下按钮）；密钥只写不读，已配置显示“已配置”，留空保留，替换写入新值，清除需明确点击清除按钮。
-- 测试：`POST /admin/api/providers/{id}/test` 使用已保存 Provider 配置；`POST /admin/api/chain/test` 使用当前 Provider 快照按整链回退引擎执行测试并返回逐 attempt 脱敏摘要（见下节）；Provider 存储不可用或未启用时返回持久化错误（未注入 ChainTester 时返回 `CHAIN_TESTER_UNAVAILABLE`），页面会给出友好提示。错误摘要不包含密钥或上游原始响应。
-- 部署完成消息（`DEPLOY_NOTES` 发送的更新日志）会附带完整的 `<PUBLIC_BASE>/admin/providers` 地址；即使未配置 `ADMIN_PASSWORD` 也会保留该地址并注明返回 404。
+- 地址：`<PUBLIC_BASE>/admin/providers`（文件 `public/admin/providers.html`，资源 `/admin/providers.css`、`/admin/providers.js`）。独立页面，不挂首页/解析页导航，`<meta name="robots" content="noindex,nofollow">`；页面响应带 `Cache-Control: no-cache`、`X-Robots-Tag: noindex, nofollow`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 和管理页专用 CSP（`default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`）。仅接受 GET/HEAD；资源文件同样带 `noindex,nofollow` 与 `no-cache`。页面本身可公开加载登录壳，但不含任何 Provider 数据；所有 `/admin/api/*` 读取、写入、测试与退出操作都需要管理员会话与 CSRF token。
+- 未配置管理员环境变量 `ADMIN_PASSWORD` 时：管理页外壳仍可加载（200），但只显示登录壳和“管理功能未启用（未配置管理员口令）”提示，不含任何 Provider 数据；`/admin/api/*` 与除管理页/资源外的 `/admin/*` 返回 404，Provider 存储不会打开；翻译走旧 `TRANSLATE_*` 兼容路径。
+- 登录：配置 `ADMIN_PASSWORD` 后通过页面登录（`POST /admin/api/login`，JSON 口令，会话 12 小时，Cookie `Path=/admin; HttpOnly; SameSite=Strict`，HTTPS 时 `Secure`）；单 IP 5 次/5 分钟、全局 20 次/5 分钟的登录限流，超限页面提示等待时间。页面不显示/不返回已保存 API Key：已配置显示“已配置/只写不读”，留空保留，输入新值替换，清除需点击明确的“清除已保存密钥”按钮。
+- 页面功能：暗色主题 PC 双栏（左侧分组/Provider 树与“当前生效顺序（草稿）”，右侧编辑/测试区）、手机单列与底部固定保存栏；Provider 新增/编辑/复制/删除/启停；分组新增/编辑/删除/启停；分组排序与组内 Provider 排序均用上下按钮（不依赖拖拽）；`GET/PUT /admin/api/providers` 使用 ETag/`If-Match`/`expectedRevision`（保存冲突 412 时显示冲突横幅并提供“重新加载”）；退出登录会清空页面内存中的配置与草稿。
+- 测试：`POST /admin/api/providers/{id}/test` 使用已保存 Provider 配置及密钥发一次测试请求，页面显示通过/失败分类、延迟与模型，不显示密钥或上游原始响应；`POST /admin/api/chain/test` 使用当前 Provider 快照按真实回退引擎执行整链测试，返回逐 attempt 的 group/provider、成功状态、延迟、脱敏 `category` 与 `errorClass`，页面显示整体结果、输出和逐 attempt 列表。测试使用隔离临时引擎，不写入翻译缓存或生产 Provider 冷却状态；Provider 存储不可用或未启用时返回持久化错误（未注入 ChainTester 时返回 `CHAIN_TESTER_UNAVAILABLE`），页面会给出友好提示；`PUBLIC_DIR` 缺少 `admin/providers.html` 时页面路由返回 404。错误摘要不包含密钥或上游原始响应。
+- 部署完成消息（`DEPLOY_NOTES` 发送的更新日志）始终附带完整的 `<PUBLIC_BASE>/admin/providers` 地址；即使未配置 `ADMIN_PASSWORD` 也会保留该地址并注明“未配置管理员环境变量时返回 404”。注意 Go 的 `/api/health.deployLog` 仅暴露发送状态，不包含消息正文。
 
-### 管理 API 与链路测试
+### 管理 API（`/admin/*`）
 
-- 启用管理后台（管理员密码已配置）且 Provider 存储可用时，`POST /admin/api/chain/test` 使用当前存储快照，按 `groups[]` → 组内 `provider_ids[]` 顺序执行一次翻译链路测试，返回逐 attempt 的 provider、成功状态、延迟、脱敏 `category` 与 `errorClass`；该测试使用独立临时引擎，不写入翻译缓存或生产 provider 冷却状态。
-- Provider 存储不可用或未启用时，链路测试不可用（持久化错误或 `CHAIN_TESTER_UNAVAILABLE`），公共路由保持可用；结果不包含 API key、URL query、上游响应正文或未脱敏数据。
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `ADMIN_PASSWORD` | 无 | 管理员密码（唯一来源）。为空或仅空白时管理页外壳可加载但 `/admin/api/*` 与其他 `/admin/*` 返回 404，且不会打开 Provider 存储；设置后可登录管理页并访问 API |
+
+管理员密码、登录会话、CSRF、Origin 校验、限流、管理页和 Provider API 细节见 [http-api.md](./http-api.md#管理页与管理-apiadmin)。密码不会写入日志（已注册到日志脱敏器），也不提供内置默认值。
 
 ### 部署脚本（Cloady）
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `CLOADY_TOKEN` | 无（必填） | Cloady personal API token，建议 `deploy` scope |
-| `CLOADY_API` | `https://cloady.com/api` | API 基址 |
+| `CLOADY_TOKEN` | 无（必填） | Cloady personal API token，建议 `deploy` scope；也可放 `.cloady-token`（已忽略） |
+| `CLOADY_API` | `https://cloady.com/api` | Cloady API 基址 |
+| `CLOADY_RUNTIME` | 非 `go` | 设为 `go` 使用 Go 打包/启动；否则走旧 Node 部署 |
 | `CLOADY_APP` | `xpost` | 应用名 |
 | `CLOADY_ENV` | `production` | 环境 |
-| `CLOADY_REGION` | `jpn1` | 区域 |
-| `CLOADY_PORT` | `8787` | 应用端口 |
+| `CLOADY_REGION` | `jpn1` | 区域；生产示例使用 `usw1` |
+| `CLOADY_PORT` | Go：`3000`；Node：`8787` | 应用端口；Go 部署同时注入 `PORT` |
 | `CLOADY_WORKSPACE` | 第一个 workspace | 工作区 slug |
-| `CLOADY_CPU` | 现有值或 `1`（映射为 0.5 vCPU，免费层上限） | CPU 规格 |
-| `CLOADY_MEMORY` | 现有值或 `1` | 内存规格（平台单位） |
-| `CLOADY_PUBLIC_BASE` | 空（使用本次部署的新端点） | bot 的公网基址；填有有效证书的稳定域名时才应覆盖 |
+| `CLOADY_CPU` | 现有值或 `1` | `scale.cpu` 单位是半 vCPU：`1` = 0.5 vCPU（免费层上限） |
+| `CLOADY_MEMORY` | 现有值或 `1` | `scale.memory`（GB）；`>1` 需要 Cloady 支付方式，脚本会在删除旧应用前中止 |
+| `CLOADY_PUBLIC_BASE` | 空（使用本次部署新端点） | `TELEGRAM_PUBLIC_BASE` 和 `PUBLIC_ASSET_BASE` 的覆盖值；应只在证书有效的稳定域名上设置 |
 | `CLOADY_REPLACE` | 未设置 | `1` 等价于 `--replace` |
 | `CLOADY_DRY_RUN` | 未设置 | `1` 等价于 `--dry-run`：只读打印迁移计划后退出 |
-| `CLOADY_PROVIDER_BACKUP_FILE` | 空 | 显式指定本地加密 `providers.json` 备份用于新卷恢复（失败重试/回滚） |
-| `CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP` | 未设置 | `1` 或 `true` 时允许旧卷没有 `providers.json` 而继续首次部署；默认 fail closed 不删除旧应用 |
+| `CLOADY_PROVIDER_BACKUP_FILE` | 空 | 显式指定本地加密 `providers.json` 备份（可带 `.bak`）用于新卷恢复 |
+| `CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP` | 未设置 | `1` 或 `true` 时允许旧卷没有 Provider 文件并继续首次部署；默认 fail closed |
+| `CLOADY_DROP_PENDING_UPDATES` | 未设置 | `1` 或 `true` 时设置 webhook 会丢弃待处理更新；默认 `false`，不丢更新 |
+| `CLOADY_TG_LOG_CHAT` | `946019147` | 部署脚本发送负责人部署日志的 chat ID |
+| `CLOADY_CHANGELOG` | 空 | `DEPLOY_NOTES.md` 没有未发送条目时的内联更新说明后备 |
+| `BUILD_ID` | 空 | 覆盖 Go 打包内容哈希构建号 |
 
 ## Token 与密钥
 
-- Cloady token 形如 `cldy_` + 48 位十六进制；只在创建时显示一次。
-- 本地可放在 `.cloady-token`（已被 `.gitignore` 忽略），或通过环境变量传入。
-- `TELEGRAM_BOT_TOKEN` 属于 secret，不要提交到仓库。
-- webhook secret 不是额外配置：由 `sha256(TELEGRAM_BOT_TOKEN)` 计算，`setWebhook` 与 `server.js` 校验使用同一算法。
+- Cloady token 形如 `cldy_` + 48 位十六进制；只显示一次，勿提交仓库或打印到日志。
+- `TELEGRAM_BOT_TOKEN`、`PROVIDER_CONFIG_KEY`、管理员密码均属于 secret；Go 日志会脱敏已注册 secret、`/bot<token>` URL 片段和 `Bearer ...`。
+- Telegram webhook secret 不单独配置：由 `sha256(TELEGRAM_BOT_TOKEN)` 计算；`setWebhook` 与 Go webhook 校验使用同一算法。
+- Provider API 对客户端只返回 `hasApiKey`，从不返回 `api_key`；校验错误会移除提交/已存 key。
 
 ## 部署
 
-### 当前方式
+### 当前方式（Go，upload 来源需 `--replace`）
 
 ```bash
-CLOADY_TOKEN=$(cat .cloady-token) npm run deploy -- --replace
+CLOADY_TOKEN=$(cat .cloady-token) \
+CLOADY_APP=xpost CLOADY_RUNTIME=go CLOADY_PORT=3000 CLOADY_REGION=usw1 \
+node scripts/deploy.mjs --replace
 ```
 
-自定义域名 `https://fixx.cc.cd` 已恢复，但证书状态可能是 `pending`；证书未生效前，bot 的公网基址使用本次部署的 `*.cloady.io` 端点（TLS 有效）。可通过 Cloady 的 `/domains/certs` 查看状态。
+- 当前应用来源是 **upload**，更新必须 `--replace`；git 来源会自动原地 redeploy。
+- 打包内容：`Dockerfile`、`docker-compose.yml`、`go/`、`public/`（含 `public/admin/`）及 `assets/fonts/` 使用的字体；Go 入口 `/xpostd`，Docker 多阶段构建后为 distroless。
+- 根 Dockerfile 固定设置 `PORT=3000`、`PUBLIC_DIR=/app/public`、两条 PingFang 路径、`FONT_FILE_EMOJI` 和 `FONT_FILE_FALLBACKS`；`docker-compose.yml` 声明 `xpost-provider-data:/data` 持久卷。
+- 部署脚本需要先在仓库根安装 Node 依赖（`npm install`，用于 `fflate` 等）；脚本注入 `PORT`、`BUILD`、`PUBLIC_DIR`、字体变量、`FONT_FILE_FALLBACKS`、`DEPLOY_LOG_CHAT`、`DEPLOY_NOTES`，随后写入 `TELEGRAM_PUBLIC_BASE`、`PUBLIC_ASSET_BASE`、`PROVIDER_STORE_PATH` 和 `TELEGRAM_BOT_TOKEN`（若本地提供）。
+- `--replace` 会保留已有应用的 provider 配置、Bot token、自定义域名及非契约变量（包含已有管理员密码变量），不重新申请证书；新端点先作为公网基址，重启后生效。
+- 应用启动后发送的部署更新日志包含公网地址、完整的 `<PUBLIC_BASE>/admin/providers` 管理页地址与 build；未配置管理员环境变量时管理页地址后附“未配置管理员环境变量时返回 404”说明。
 
-说明：
+### Provider 持久卷迁移（`--replace`）
 
-- 当前应用来源是 **upload**，所以更新必须 `--replace`。
-- `--replace` 会先读取现有应用的变量（secret 会 reveal）和自定义域名；Go 部署还会在删除前只读查询旧卷并导出加密 provider 配置。旧应用没有 `PROVIDER_STORE_PATH` 变量时按默认 `/data/providers.json` 读取；本地 env 自定义路径只用于重建后的新应用。
-- Cloady API/文档事实：卷、服务与数据在创建时固定，`DELETE /apps/{app}` 会永久删除数据/卷；`DeployAppBody` 没有附加卷字段；备份 API 只能恢复**当前**应用的卷，不能跨重建恢复；卷凭据 API `GET /keys?volume=<name>&kind=volume|service` 提供 S3/SFTP 访问。
-- 因此 Go 上传包带 `docker-compose.yml`，在新应用创建时声明 `xpost-provider-data:/data`；脚本在删除前用 S3 读取旧持久卷（或旧服务文件系统 `data/`）的 `providers.json`/`.bak`，写入本地 `data/provider-backups/<app>/`（已忽略、0600，内容不打印），新应用创建并运行后上传到新 `/data` 卷、读回校验摘要，再重启并做最终可读校验。
-- 旧卷没有找到 `providers.json` 时默认 fail closed、不删除旧应用；确认首次部署需显式设置 `CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP=1` 或提供 `CLOADY_PROVIDER_BACKUP_FILE`。此后 `PROVIDER_STORE_PATH` 下的文件在每次 `--replace` 中保留。
-- 删除重建仍会清空容器内可重建缓存（导出卡缓存等）；只有 `/data` 持久卷和脚本恢复的 provider 文件会保留。
-- 域名恢复不会重新申请证书。
-- 创建新应用后，部署脚本把 `TELEGRAM_PUBLIC_BASE` 设为 `CLOADY_PUBLIC_BASE` 或本次新端点，然后重启 `app` 服务并等待 `startedAt` 变化，确保卡片 URL 和 webhook 使用新地址。
-- 如果应用来源是 git，`npm run deploy` 会自动原地 redeploy，无需 `--replace`；但当前项目不是这条路径。
-- 只读演练：`CLOADY_TOKEN=$(cat .cloady-token) CLOADY_APP=xpost CLOADY_RUNTIME=go CLOADY_PORT=3000 CLOADY_REGION=usw1 node scripts/deploy.mjs --replace --dry-run`。不会上传/删除/创建任何资源。
-- 失败回滚：删除前检查（卷匹配、S3 读取、路径校验）失败时旧应用不动；删除后创建/恢复失败时本地加密备份保留，修好后可用 `CLOADY_PROVIDER_BACKUP_FILE=data/provider-backups/<app>/providers.json` 重新执行 `--replace`。
+- 旧应用存在时，脚本先读取现有变量（secret 会 reveal）与自定义域名；Go 还需在删除前备份旧卷中的加密 `providers.json`/`.bak`。
+- 旧应用的 `PROVIDER_STORE_PATH` 已有值时优先使用，否则用 `/data/providers.json`（不受本地新路径覆盖影响）；本地环境变量只决定重建后的新路径。
+- 备份通过 Cloady 卷凭据（S3）读取，保存到本地 `data/provider-backups/<app>/`（已忽略、目录 0700、文件 0600、内容不打印）；新应用创建并等待 `/data` 持久卷就绪后恢复到新 `PROVIDER_STORE_PATH`，读回校验 sha256。
+- 旧卷没有任何 Provider 文件时默认 fail closed、不删除旧应用；首次部署确认可设置 `CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP=1` 或提供 `CLOADY_PROVIDER_BACKUP_FILE`。
+- 删除后创建/恢复失败时本地备份保留，可用 `CLOADY_PROVIDER_BACKUP_FILE=data/provider-backups/<app>/providers.json` 重新执行 `--replace`。
+- 删除重建会清空容器内可重建缓存（翻译/推文/卡片等全在内存）；持久卷中的 Provider 配置与脚本恢复的数据保留。
 
-### 部署脚本做了什么
+### 部署流程与中止条件
 
-1. 计算源码 `build`：Go 用打包内容哈希；Node 用相关文件 sha256 前 12 位。Go 包包含 `Dockerfile`、`docker-compose.yml`、`go/`、`public/` 与字体。
-2. 上传 zip，创建/重建应用；Go 由 compose 声明 `/data` 持久卷。
-3. 旧应用存在时读取变量（secret reveal）与域名；Go 另在删除前备份旧卷里的加密 `providers.json`/`.bak` 到本地。
-4. 创建新应用后（Go）等待 `/data` 持久卷就绪、恢复 provider 文件并读回校验；写入 `PROVIDER_STORE_PATH`（无自定义时 `/data/providers.json`）、`TELEGRAM_PUBLIC_BASE` 等变量。
-5. 重启 `app` 服务，等待 `/api/version` 的 `startedAt` 变化；恢复自定义域名。
-6. 如果本地有 bot token，设置 webhook（`allowed_updates: inline_query, callback_query, chosen_inline_result, message`）；轮询 `/api/version` 校验 build。
-7. Go 最终通过 Cloady 卷凭据读回 `providers.json`/`.bak` 校验存在、可读与摘要一致（不打印内容，无旧文件时校验持久卷存在）。
+1. 计算构建号（Go 为打包文件内容 sha256 前 12 位，`BUILD_ID` 可覆盖）。
+2. 上传 zip；已有应用按来源决定原地部署或 `--replace` 删除重建。
+3. 删除前读取变量/域名（Go 另备份 Provider 卷）；创建新应用并等待运行（`/data` 持久卷就绪）。
+4. 如为 Go：恢复 Provider 文件、写入 `PROVIDER_STORE_PATH`、`TELEGRAM_PUBLIC_BASE`、`PUBLIC_ASSET_BASE`、刷新本地 bot token；等待变量生效并重启 app，必要时再重启一次。
+5. 恢复自定义域名（不申请证书）；设置 Telegram webhook（`allowed_updates` 为 `message, inline_query, callback_query, chosen_inline_result`，默认不丢 pending updates），再轮询 `/api/version` 校验 `startedAt`/`build`。
+6. Go 最终通过 Cloady 卷凭据读回校验 Provider 文件存在/可读/sha256 一致；发送/等待负责人部署日志（包含管理页完整地址）。
 
-部署中止条件：
+中止条件包括：缺少 `CLOADY_TOKEN`；upload 来源无 `--replace`；目标应用和本地均没有 `TELEGRAM_BOT_TOKEN`；内存 `>1`；`PROVIDER_STORE_PATH` 不在 `/data/` 内或旧卷没有匹配挂载导致无法确认备份安全；旧卷无 Provider 文件且未显式允许空备份；8 分钟内未 running；`build` 不匹配或 Provider 恢复/校验失败。
 
-- 缺少 `CLOADY_TOKEN`。
-- 目标是 upload 来源但没有 `--replace`。
-- 目标应用和本地环境都没有 `TELEGRAM_BOT_TOKEN`。
-- Go 的 `PROVIDER_STORE_PATH` 不在 `/data/` 持久卷内，或旧应用没有匹配卷导致无法确认 provider 配置安全。
-- 8 分钟内未达到 `running`。
-- 线上 `build` 不匹配。
+### 只读演练
+
+```bash
+CLOADY_TOKEN=$(cat .cloady-token) CLOADY_APP=xpost CLOADY_RUNTIME=go \
+  CLOADY_PORT=3000 CLOADY_REGION=usw1 node scripts/deploy.mjs --replace --dry-run
+```
+
+只读查询 workspace、变量、卷与迁移计划，不上传、不删除、不创建资源；Provider 路径非法或缺少 compose 卷时退出 2。
 
 ### 部署后验证
 
@@ -141,53 +180,65 @@ curl -s https://<domain>/api/health
 curl -s https://<domain>/api/version
 ```
 
-期望：
-
-- `/api/health`：`ok: true`（存活探针始终成功），`cardReady`/`ready` 最终为 `true`，`degraded` 为 `false`；带 `degradedReasons` 列出卡片/webhook/部署日志降级原因。
-- `/api/version`：`build` 与部署日志一致。
-
-Telegram 侧：
+- `/api/health`：`ok:true`（存活探针始终 200）、`ready`/`cardReady` 最终为 `true`、`degraded:false`；`telegramWebhook` 应无 `set failed` 且 `last_error=none`；`deployLog` 为 `sent` 或 `skipped`；队列深度正常。
+- `/api/version`：`build` 与部署输出一致，`startedAt` 在最近一次重启后更新。
+- `<PUBLIC_BASE>/admin/providers`：返回 200 登录壳（`noindex,nofollow`）；配置管理员口令后完成登录、Provider 列表与单 Provider 测试；未配置口令时页面提示未启用且 `/admin/api/*` 为 404；整链测试使用当前 Provider 快照执行回退链并返回逐 attempt 结果（Provider 存储未就绪时提示存储错误）。
+- Telegram：
 
 ```bash
 curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
 ```
 
-确认 `url` 指向 `/tg/webhook`，`allowed_updates` 包含 `inline_query`、`callback_query` 和 `chosen_inline_result`。
+确认 `url` 指向 `<publicBase>/tg/webhook`，`allowed_updates` 含 `inline_query`、`callback_query`、`chosen_inline_result`、`message`。
 
 ## 运维
 
 ### 日志
 
-- `server.js` 启动时打印端口；卡片预热结果 `[card] renderer ready/unavailable`。
-- Telegram 流程打印 `[telegram] chosen <id> -> <url>`、`prefill failed`、`chosen edit skipped`。
-- 进程级异常打印 `[xpost] uncaught` / `[xpost] unhandled rejection`。
-- 部署脚本打印每一步状态、上传 ID、域名恢复和 build 校验。
+- Go 使用 `log/slog` 单进程日志，stdout 每行一条 JSON（`LOG_FORMAT=text` 时文本）。`LOG_LEVEL` 控制级别。
+- 带追踪上下文的日志包含 `trace_id`，与 Telegram 消息 footer 的 `#<8位追踪码>` 和 `/api/trace/{id}` 对应。
+- HTTP 访问日志仅记录 `method`、`path`、`status`、`duration_ms`（仅 `/api/*` 和 `/tg/webhook`），不记录 query；Telegram 日志不记录正文/链接。
+- 日志脱敏：已注册 secret（管理员密码、Provider key 等）、`/bot<token>` 片段和 `Bearer ...`；翻译 Provider 尝试日志只记录组/Provider 名、attempt、`error_class`、耗时、outcome/fallback，不含正文或密钥。
 
-### 清缓存
+### 缓存与清理
 
-| 目标 | 操作 |
+| 目标 | 位置/操作 |
 | --- | --- |
-| 内存推文/翻译/卡片/限流 | 重启进程 |
-| 磁盘导出卡 | 删除 `data/cards/` |
-| 浏览器脚本/样式 | 重新部署会改变 `__BUILD__` 查询参数；`tweet.js/style.css` 本身 `no-cache` |
+| 推文 Base/Full、翻译、文章反查、卡片/封面/链接面板、失败冷却、限流桶、Telegram 去重 | 全部进程内存；重启进程/重新部署即清空 |
+| Provider 加密配置 | `PROVIDER_STORE_PATH`（默认 `/data/providers.json`，含 `.bak`）；重启保留，需通过备份/卷管理 |
+| 本地部署记录 | `data/domains.json`、`data/provider-backups/<app>/`（均已忽略）；不属于服务运行缓存 |
+| 浏览器脚本/样式 | HTML 中的 `__BUILD__` 占位符和静态 `no-cache` 响应；重新部署后自然刷新 |
+| 导出卡（服务端） | 仅内存缓存（30 分钟 TTL），不落磁盘 |
 
 ### 常见故障
 
 | 现象 | 排查 |
 | --- | --- |
-| Cloady `401 unauthorized` | token 过期/撤销；重新创建 deploy token |
-| Cloady `403 forbidden` | token scope 或工作区角色不足 |
-| 线上 build 不匹配 | 上传包与本地源码不一致；检查 `BUILD_ID`、部署是否用了旧包 |
-| 机器人无回复 | `TELEGRAM_BOT_TOKEN`、`TELEGRAM_PUBLIC_BASE`、webhook secret |
-| chosen 后不编辑 | webhook `allowed_updates` 缺少 `chosen_inline_result` |
-| 导出图 404 | `cardReady=false`、canvas 字体缺失、`CARD_TIMEOUT_MS` 过小、上游图片不可达 |
-| 429 | 触发限流；检查 `RATE_LIMIT_TWEET` 或客户端重试策略 |
-| 媒体代理 403 | 非 twimg 域名；`allowedMediaUrl()` 拒绝 |
+| Cloady `401`/`403` | token 过期/撤销，或 workspace 角色/scope 不足 |
+| 线上 build 不匹配 | 上传包与本地源码不一致；检查 `BUILD_ID`、部署是否用了旧包/旧端点 |
+| 机器人无回复 | `TELEGRAM_BOT_TOKEN`、`TELEGRAM_PUBLIC_BASE`、webhook secret、健康检查的 `telegramWebhook` 状态 |
+| chosen 后不编辑 | webhook `allowed_updates` 缺少 `chosen_inline_result`；查看 `/api/trace/{id}` 的 `bot.call` |
+| 翻译走旧 `TRANSLATE_*` 而非管理页配置 | 未配置管理员口令或 `PROVIDER_CONFIG_KEY`/store 打开失败；查看 `/admin/api/session` 的 `persistence` 与 `/api/health` |
+| 翻译全部失败（`all_providers_failed`） | 查看 `/api/trace/{id}` 中 `translate` 事件的 attempts/error_class/fallback，或管理页“整链测试”；检查启用分组/Provider、密钥、Base URL、冷却与超时 |
+| 配置保存后旧译文/旧 Full 仍出现 | 确认 Provider revision 已递增；设计上 revision 变更会清空/取消旧 flight，结果不缓存旧版本 |
+| `/api/card` 404/502/503/504 | 404=推文不存在/不可见；502=渲染或上游失败；503=客户端取消；504=`CARD_TIMEOUT_MS` 预算耗尽或槽位等待超时；先看 `cardReady`/字体路径与日志 |
+| `/api/tweet` 429 | `/api/tweet` 每 IP 令牌桶 60 桶、120/分钟；客户端按 `Retry-After` 退避；Go 没有全局关闭限流的开关 |
+| `/api/card` 上传 403/429/415/413 | 同源 Origin/Referer 不匹配；每 IP 5 次/分钟；非 PNG/JPEG 或尺寸异常；超过 8MB |
+| 媒体代理 403/502/504 | 非 HTTPS 或主机不在 `IMAGE_PROXY_HOSTS`；上游失败/类型不符（502）；上游超时（504）；`Cache-Control: no-store` |
+| `/admin/providers` 提示未启用 / API 404 | 未设置 `ADMIN_PASSWORD`；管理页外壳可加载但 `/admin/api/*` 返回 404；设置后需重启/重新部署 |
+| `/admin/api/*` 返回 401/403/503 | 未登录/会话过期；CSRF/Origin 失败；Provider store 初始化错误（`STORE_KEY_MISSING`/`STORE_CORRUPT`）或保存/测试限流 429 |
+| `/admin/providers` 返回 404 | `PUBLIC_DIR` 缺少 `admin/providers.html`（静态资源未随包上传） |
+| 管理页保存后提示版本冲突 | 其他会话已写入新 revision；点击页面“重新加载”获取最新配置后重试 |
 
 ## 安全边界
 
-- 媒体代理只允许 twimg 域名；本地开发例外仅限 `NODE_ENV !== production`。
-- `/api/card` 上传限制 8MB、只接受 PNG/JPEG。
-- webhook 必须带正确 secret；请求体限制 1MB。
-- Telegram token 只放环境变量或平台 secret，不进仓库。
-- 所有 HTML 输出经过 `escapeHtml`。
+- 媒体代理只允许 HTTPS 且主机在 `IMAGE_PROXY_HOSTS`（精确或子域）；重定向上限 4 次且必须保持 HTTPS 与白名单主机；图片最大 8 MiB、类型白名单（PNG/JPEG/GIF/WebP/AVIF）；失败返回 502/504 且 `no-store`，不返回占位图。
+- `/api/card` 上传限制：同源校验（请求 Host 或 `PUBLIC_ASSET_BASE` 主机）+ 每 IP 令牌桶 5/分钟；仅 `image/png`/`image/jpeg`、≤8MB、宽 200–4000、高 200–40000。
+- `/tg/webhook`：未配置 token 或 secret 不匹配返回 401；最多读取 1 MiB 请求体；队列满返回 503；更新在独立 worker 中执行并做 panic 捕获。
+- `/admin/*`：管理员环境变量为空时 `/admin/providers` 只返回无数据的登录壳，`/admin/api/*` 与其他 `/admin/*` 返回 404；管理页不发公开导航入口，带 `noindex,nofollow`、`X-Frame-Options: DENY`、`nosniff`、Referrer-Policy 与 CSP。API 会话内存存储最多 32 个/12h；Cookie `Path=/admin`、`HttpOnly`、`SameSite=Strict`，HTTPS 时 `Secure`；写操作要求 CSRF header + 同源 Origin/Referer；API 响应带 `Cache-Control: no-store`、CSP、`nosniff`、`noindex`，不输出 CORS 头；请求体 ≤64 KiB。
+- Provider 配置仅通过 `provider.ProviderStore` 访问；API 响应与页面不包含已保存 key；日志脱敏已注册密钥；管理页 E2E 检查浏览器 URL/请求/响应/页面文本/日志均不泄露 API key 或上游原始响应。翻译链每次请求使用 Provider 快照，旧 revision 挂起请求会被取消/丢弃，防止结果串版本。
+- HTML/OG 输出均经过转义；静态文件限制在 `PUBLIC_DIR` 内；Telegram token/Provider key 仅通过环境变量或平台 secret 注入。
+
+## Legacy Node（历史参考，非生产）
+
+根目录 `server.js` 与 `lib/` 仍保留用于行为对照和旧 Node 测试，不用于 Go 生产部署。以下 Node 变量/机制仅属于旧实现：`HOST`、`NODE_ENV`、`RATE_LIMIT_DISABLED`、`FULL_TIMEOUT_MS`、`BOT_FULL_TIMEOUT_MS`、`IMAGE_FETCH_TIMEOUT`、`CARD_FAILURE_TTL_MS`、旧 Node 的 `PORT=8787` 和 `TRANSLATE_TIMEOUT=25000` 默认值；旧 Node 的磁盘卡片缓存 `data/cards`、内存图片代理缓存/`x-proxy-cache` 响应头、1×1 占位图以及独立的 `editMessageReplyMarkup` 清键盘请求均已不在 Go 实现中。Node 测试命令见 [testing.md](./testing.md)。

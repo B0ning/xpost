@@ -1,5 +1,7 @@
 # 共享布局引擎（Shared Layout Engine）设计方案
 
+> **历史设计稿（Node 时期）**：文中浏览器 Node Canvas 与旧服务端渲染/缓存方案仅为当时提案，当前生产为 Go `internal/card`、`internal/textutil` 与浏览器导出实现。当前文档见 [文档索引](../README.md)、[architecture.md](../architecture.md)。
+
 > 状态：提案（未实施）。范围：`public/tweet.js` 的 Canvas 导出、`lib/server-card.js` 的服务端兜底卡。
 > 目标：两套渲染共用同一份「布局数据模型 + 排版算法 + 绘制后端」，消除重复逻辑、文本溢出、
 > CJK/Emoji/复杂文字断行错误，以及 1620 长卡在 1GB 容器中的崩溃。
