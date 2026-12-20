@@ -1,7 +1,8 @@
 // 网页端审查 E2E：解析后常驻二维码、媒体完整展示、标签与 PC/手机响应式布局。
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { startMockUpstream, getFreePort } from './mock-upstream.mjs';
@@ -24,31 +25,67 @@ if (!executablePath) {
   process.exit(0);
 }
 
-const mock = await startMockUpstream();
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xpost-web-review-'));
+const serverBin = path.join(tempDir, process.platform === 'win32' ? 'xpostd.exe' : 'xpostd');
+const build = spawnSync('go', ['build', '-o', serverBin, './cmd/xpostd'], {
+  cwd: path.join(repo, 'go'),
+  stdio: 'inherit',
+});
+if (build.error || build.status !== 0) {
+  fs.rmSync(tempDir, { recursive: true, force: true });
+  console.error(`E2E 失败：构建 Go xpostd 失败${build.error ? `：${build.error.message}` : ''}`);
+  process.exit(build.status || 1);
+}
+
+let mock;
+try {
+  mock = await startMockUpstream();
+} catch (error) {
+  fs.rmSync(tempDir, { recursive: true, force: true });
+  throw error;
+}
 const port = await getFreePort();
 const base = `http://127.0.0.1:${port}`;
-const server = spawn(process.execPath, ['server.js'], {
+const fontFile = (name) => path.join(repo, 'assets', 'fonts', name);
+let serverLog = '';
+const server = spawn(serverBin, [], {
   cwd: repo,
   env: {
     ...process.env,
     PORT: String(port),
+    BUILD: 'web-review',
+    PUBLIC_DIR: path.join(repo, 'public'),
+    FONT_FILE: fontFile('PingFangSC-Medium.ttf'),
+    FONT_FILE_SEMIBOLD: fontFile('PingFangSC-Semibold.ttf'),
+    FONT_FILE_EMOJI: fontFile('NotoEmoji-Regular.ttf'),
+    FONT_FILE_FALLBACKS: [
+      'NotoSansSC-Medium.ttf', 'NotoSansKR-Regular.ttf', 'NotoSansArabic-Regular.ttf',
+      'NotoSansThai-Regular.ttf', 'NotoSansDevanagari-Regular.ttf', 'NotoSansKannada-Regular.ttf',
+      'NotoEmoji-Regular.ttf',
+    ].map(fontFile).join(','),
     FXTWITTER_BASE: mock.base,
     VXTWITTER_BASE: mock.base,
     FXTWITTER_FALLBACK_BASE: mock.base,
     TRANSLATE_BASE: `${mock.base}/v1`,
-    RATE_LIMIT_DISABLED: '1',
+    ARTICLE_MIRROR_BASE: mock.base,
+    LOG_LEVEL: 'warn',
   },
-  stdio: 'ignore',
+  stdio: ['ignore', 'pipe', 'pipe'],
 });
+const collectLog = (chunk) => {
+  serverLog = `${serverLog}${chunk}`.slice(-8000);
+};
+server.stdout.on('data', collectLog);
+server.stderr.on('data', collectLog);
 
 async function waitForServer() {
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 80; i++) {
     try {
       if ((await fetch(`${base}/api/health`)).ok) return;
     } catch { /* retry */ }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  throw new Error('服务未启动');
+  throw new Error(`Go 服务未启动${serverLog ? `\n${serverLog}` : ''}`);
 }
 
 const photoItem = (id, i) => ({
@@ -426,6 +463,102 @@ async function assertNoOverflow(page, label) {
   if (overflow > 1) throw new Error(`${label} 横向溢出：${overflow}px`);
 }
 
+async function assertOnlyDarkTheme(page, label) {
+  const theme = await page.evaluate(() => {
+    const root = getComputedStyle(document.documentElement);
+    const body = getComputedStyle(document.body);
+    const card = document.querySelector('.card-main, .iv-body.card, .player-shell');
+    const qr = document.querySelector('.qr-card');
+    const button = document.querySelector('.btn');
+    const tokens = {};
+    for (const name of [
+      '--bg', '--surface-1', '--surface-2', '--surface-3', '--border', '--border-strong',
+      '--text', '--text-2', '--text-dim', '--primary', '--warn', '--success', '--danger',
+      '--shadow-sm', '--shadow-md', '--focus-ring',
+    ]) {
+      tokens[name] = root.getPropertyValue(name).trim();
+    }
+    return {
+      colorScheme: root.colorScheme,
+      bodyBg: body.backgroundColor,
+      bodyColor: body.color,
+      htmlTheme: document.documentElement.dataset.theme ?? '',
+      metaTheme: document.querySelector('meta[name="theme-color"]')?.content ?? '',
+      metaScheme: document.querySelector('meta[name="color-scheme"]')?.content ?? '',
+      tokens,
+      cardBg: card ? getComputedStyle(card).backgroundColor : '',
+      qrBg: qr ? getComputedStyle(qr).backgroundColor : '',
+      buttonBg: button ? getComputedStyle(button).backgroundColor : '',
+      toggleCount: document.querySelectorAll('[data-theme-toggle], .theme-toggle, #theme-toggle').length,
+      lightControlCount: [...document.querySelectorAll('button, a, label')].filter((node) => /浅色|深色模式|主题切换/.test(node.textContent ?? '')).length,
+    };
+  });
+  const low = (value) => String(value ?? '').trim().toLowerCase();
+  const expectToken = (name, value) => {
+    if (low(theme.tokens[name]) !== value) {
+      throw new Error(`${label} token ${name}=${theme.tokens[name]}，期望 ${value}`);
+    }
+  };
+  expectToken('--bg', '#0a0a0b');
+  expectToken('--surface-1', '#111214');
+  expectToken('--surface-2', '#1a1b1e');
+  expectToken('--surface-3', '#222327');
+  expectToken('--text', '#f5f5f6');
+  expectToken('--text-2', '#c9cbcf');
+  expectToken('--text-dim', '#8e9298');
+  expectToken('--primary', '#1d9bf0');
+  expectToken('--warn', '#e3b341');
+  expectToken('--success', '#00ba7c');
+  expectToken('--danger', '#f4212e');
+  if (!theme.tokens['--border'].startsWith('rgba(255, 255, 255')) {
+    throw new Error(`${label} 边框 token 异常：${theme.tokens['--border']}`);
+  }
+  if (!theme.tokens['--shadow-md'] || !theme.tokens['--focus-ring'].includes('29, 155, 240')) {
+    throw new Error(`${label} elevation/focus token 缺失：${JSON.stringify(theme.tokens)}`);
+  }
+  if (!/^(only dark|dark only)$/.test(theme.colorScheme) || /light/.test(theme.colorScheme)) {
+    throw new Error(`${label} color-scheme 非 only-dark：${theme.colorScheme}`);
+  }
+  if (theme.htmlTheme !== 'dark' || theme.metaScheme !== 'dark' || low(theme.metaTheme) !== '#0a0a0b') {
+    throw new Error(`${label} only-dark 元信息异常：${JSON.stringify(theme)}`);
+  }
+  if (theme.bodyBg !== 'rgb(10, 10, 11)' || theme.bodyColor !== 'rgb(245, 245, 246)') {
+    throw new Error(`${label} 页面背景/文本异常：${JSON.stringify(theme)}`);
+  }
+  if (theme.cardBg === 'rgb(0, 0, 0)' || (theme.qrBg && (theme.qrBg === 'rgb(0, 0, 0)' || theme.qrBg === theme.bodyBg))) {
+    throw new Error(`${label} 卡片层级未区分纯黑：${JSON.stringify(theme)}`);
+  }
+  if (theme.buttonBg === 'rgb(0, 0, 0)') {
+    throw new Error(`${label} 按钮背景仍为纯黑：${JSON.stringify(theme)}`);
+  }
+  if (theme.toggleCount !== 0 || theme.lightControlCount !== 0) {
+    throw new Error(`${label} 不应出现浅色/主题切换控件：${JSON.stringify(theme)}`);
+  }
+}
+
+async function assertFocusVisible(page, label) {
+  await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('.go-form');
+  await page.evaluate(() => document.activeElement?.blur?.());
+  await page.keyboard.press('Tab');
+  const focus = await page.evaluate(() => {
+    const node = document.activeElement;
+    if (!node) return null;
+    const style = getComputedStyle(node);
+    return {
+      tag: node.tagName,
+      cls: String(node.className || ''),
+      focusVisible: node.matches(':focus-visible'),
+      boxShadow: style.boxShadow,
+      outlineStyle: style.outlineStyle,
+    };
+  });
+  if (!focus || !focus.focusVisible) throw new Error(`${label} Tab 焦点未触发 :focus-visible：${JSON.stringify(focus)}`);
+  if (focus.boxShadow === 'none' && focus.outlineStyle === 'none') {
+    throw new Error(`${label} 焦点环不可见：${JSON.stringify(focus)}`);
+  }
+}
+
 async function assertTranslationLabelGaps(page, label) {
   const bad = await page.evaluate(() => [...document.querySelectorAll('.translation-label')].map((label) => {
     const body = label.nextElementSibling;
@@ -446,6 +579,10 @@ async function mediaColumns(page, selector) {
 let browser;
 try {
   await waitForServer();
+  const version = await (await fetch(`${base}/api/version`)).json();
+  if (!String(version.runtime ?? '').startsWith('go') || version.build !== 'web-review') {
+    throw new Error(`web-review E2E 未运行在 Go xpostd 上：${JSON.stringify(version)}`);
+  }
   browser = await chromium.launch({ executablePath, headless: true });
 
   const desktopContext = await browser.newContext({
@@ -468,11 +605,48 @@ try {
   await preparePage(desktop);
   await preparePage(mobile);
 
+  // ---- 0. only-dark 语义 token、首页布局与键盘焦点环 ----
+  await desktop.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+  await desktop.waitForSelector('.go-form');
+  await assertOnlyDarkTheme(desktop, '桌面首页');
+  await assertFocusVisible(desktop, '桌面首页');
+  await desktop.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+  await desktop.waitForSelector('.go-form');
+  await assertNoOverflow(desktop, '桌面首页');
+  const desktopHome = await desktop.evaluate(() => {
+    const form = document.querySelector('.go-form').getBoundingClientRect();
+    const button = document.querySelector('.go-form .btn').getBoundingClientRect();
+    return {
+      centered: Math.abs((form.left + form.right) / 2 - window.innerWidth / 2) < 2,
+      buttonHeight: button.height,
+    };
+  });
+  if (!desktopHome.centered || desktopHome.buttonHeight < 44) {
+    throw new Error(`桌面首页布局异常：${JSON.stringify(desktopHome)}`);
+  }
+  await desktop.screenshot({ path: path.join(shotDir, 'desktop-home.png'), fullPage: true });
+
+  await mobile.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+  await mobile.waitForSelector('.go-form');
+  await assertOnlyDarkTheme(mobile, '手机首页');
+  await assertNoOverflow(mobile, '手机首页');
+  const mobileHome = await mobile.evaluate(() => {
+    const input = document.querySelector('.go-form textarea').getBoundingClientRect();
+    const button = document.querySelector('.go-form .btn').getBoundingClientRect();
+    return { inputHeight: input.height, buttonHeight: button.height };
+  });
+  if (mobileHome.inputHeight < 160 || mobileHome.buttonHeight < 44) {
+    throw new Error(`手机首页输入/按钮布局异常：${JSON.stringify(mobileHome)}`);
+  }
+  await mobile.screenshot({ path: path.join(shotDir, 'mobile-home.png'), fullPage: true });
+  console.log('首页与 only-dark 语义 token/焦点环 OK');
+
   // ---- 1. 真实解析页：解析后二维码立即可见、标签、操作区、PC/手机布局 ----
   await desktop.goto(`${base}/alice/status/300`, { waitUntil: 'domcontentloaded' });
   await waitTweet(desktop);
   await desktop.waitForFunction(() => window.tweet?.translation && window.tweet?.parent?.parent?.id === '98');
   await desktop.waitForSelector('.qr-canvas');
+  await assertOnlyDarkTheme(desktop, '桌面解析页');
   if (await desktop.locator('.export-overlay').count()) throw new Error('未点击导出却出现了导出预览');
   const desktopQr = await decodeCanvasQr(desktop, '.qr-canvas');
   if (!desktopQr.text?.includes('/alice/status/300')) throw new Error(`桌面二维码解码失败：${JSON.stringify(desktopQr)}`);
@@ -1107,6 +1281,11 @@ try {
   console.log(`截图目录：${shotDir}`);
 } finally {
   await browser?.close();
-  server.kill();
-  mock.server.close();
+  if (server && server.exitCode === null) {
+    const exited = new Promise((resolve) => server.once('exit', resolve));
+    server.kill();
+    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3000))]);
+  }
+  mock?.server?.close();
+  fs.rmSync(tempDir, { recursive: true, force: true });
 }

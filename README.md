@@ -86,13 +86,12 @@ node scripts/deploy.mjs --replace
 - Go 部署的 `build` 是打包内容（`go/`、`public/`、字体等）的稳定 sha256 前 12 位（`go-...`），可用 `BUILD_ID` 覆盖。
 - 部署后校验 `/api/version` 的 `build`；`fixx.cc.cd` 的 TLS 证书仍需单独恢复。
 
-## 下一版设计（#45–#48，未实现）
+## 下一版设计（#45–#47，未实现）
 
-以下为已定稿、待实现的设计文档；当前线上行为不变，详细契约/验收/依赖见各文档：
+以下为已定稿、待实现的设计文档；当前线上行为不变，详细契约/验收/依赖见各文档（#48 公网解析页暗色 UI 已实现，见“主题”一节）：
 
 - [#45 回复 @BOT 触发 X 解析](docs/design/telegram-reply-trigger.md)：仅检测被回复消息中恰好一个受支持 X 链接并复用解析+翻译；其他内容统一固定错误且不做处理。
 - [#46 Provider 模型拉取 API](docs/design/provider-model-list.md) 与 [#47 Admin UI](docs/design/ui-read-frog-alignment.md)：`POST /admin/api/providers/{id}/models` 服务端代理、模型列表搜索选择，Admin 参考 Read Frog 暗色语义 token/UX（clean-room，GPL-3.0 不复制资产）。
-- [#48 公网解析页 Read Frog 风格暗色 UI](docs/design/ui-read-frog-alignment.md)：保留 XPost 蓝与现有功能/布局，only-dark；web-review E2E 迁移或并跑 Go-backed `xpostd`。
 
 ## 文档与验证
 
@@ -102,4 +101,8 @@ node scripts/deploy.mjs --replace
 
 ## 主题
 
-入口页、解析页与 OG 直出页固定暗色（`color-scheme: only dark`），不跟随系统浅色模式；导出图始终为深色背景。
+入口页、解析页、OG 直出页与独立视频播放页固定暗色（`color-scheme: only dark`），`:root` 直接定义暗色语义 token，不跟随系统浅色模式、也没有主题切换控件；导出图始终为深色背景。
+
+- 公网页面使用 only-dark 语义 token：中性分层背景/表面（页面底 `#0A0A0B`、卡片 `#111214`、侧栏/浮层 `#1A1B1E`、交互表面 `#222327`）、10%/16% 白色边框、XPost 蓝主色 `#1D9BF0`、状态色（warn/success/danger）与 elevation/focus-visible 焦点环；卡片、引用/父帖、外链卡、长文章、投票、社区笔记、媒体 chip、查看器、导出预览与二维码卡统一层级。
+- 保留现有布局与功能：首页居中输入（手机输入区自动增高、按钮独立居中）；解析页 PC 双栏 + sticky 二维码侧栏，手机单列 + 二维码前置 + 底部固定操作栏 + ≥44px 触控；媒体完整展示；深底浅色二维码默认展示且可解码；查看器/导出/复制/重试行为不变。
+- 视觉仅 clean-room 参考 Read Frog（commit `7951ef0`）的布局/token 思路（GPL-3.0，不复制代码/CSS/图标/品牌资产）；`node test/web-review.e2e.mjs` 运行在 Go-backed `xpostd` 上并校验 only-dark token、焦点环、二维码、标签与 PC/手机布局。
