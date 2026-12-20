@@ -129,7 +129,7 @@ curl -s https://<domain>/api/version
 
 期望：
 
-- `/api/health`：`ok: true`，`cardReady` 最终为 `true`。
+- `/api/health`：`ok: true`（存活探针始终成功），`cardReady`/`ready` 最终为 `true`，`degraded` 为 `false`；带 `degradedReasons` 列出卡片/webhook/部署日志降级原因。
 - `/api/version`：`build` 与部署日志一致。
 
 Telegram 侧：

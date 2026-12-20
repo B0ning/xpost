@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"xpost/internal/logging"
+	"xpost/internal/metrics"
 	"xpost/internal/model"
 	"xpost/internal/trace"
 	"xpost/internal/translate"
@@ -456,6 +457,20 @@ func (s *Service) full(ctx context.Context, id string, parentDepth int, seen map
 		}
 		logging.Debug(opCtx, "full parsed", "id", id, "quote", quote, "parent", parent,
 			"translated", translated, "partial", partial, "duration_ms", time.Since(started).Milliseconds(), "err", err)
+		outcome := "ok"
+		switch {
+		case err == nil:
+		case errors.Is(err, upstream.ErrNotFound):
+			outcome = "not_found"
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(opCtx.Err(), context.DeadlineExceeded):
+			outcome = "timeout"
+		case errors.Is(err, context.Canceled), errors.Is(opCtx.Err(), context.Canceled):
+			outcome = "canceled"
+		default:
+			outcome = "error"
+		}
+		trace.Log(opCtx, "full", "outcome=%s partial=%t quote=%t parent=%t translated=%t duration_ms=%d",
+			outcome, partial, quote, parent, translated, time.Since(started).Milliseconds())
 	}()
 
 	select {
@@ -489,6 +504,7 @@ func (s *Service) buildFull(parent context.Context, id string, parentDepth int, 
 				trace.Log(ctx, "translate", "main ok runes=%d", len([]rune(translation)))
 			} else {
 				partial.Store(true)
+				metrics.IncTranslateFailure(metrics.TranslateTweet, metrics.ReasonForError(ctx, err))
 				trace.Log(ctx, "translate", "main failed: %v", err)
 			}
 		}()
@@ -558,6 +574,7 @@ func (s *Service) translateQuoteTree(ctx context.Context, tweet *model.Tweet) bo
 			if translation, err := s.cfg.Translator.Translate(ctx, cursor.Text); err == nil {
 				cursor.Translation = translation
 			} else {
+				metrics.IncTranslateFailure(metrics.TranslateQuote, metrics.ReasonForError(ctx, err))
 				ok = false
 			}
 		}
@@ -840,6 +857,7 @@ func (s *Service) translateArticleContent(ctx context.Context, article *model.Ar
 			defer func() { <-sem }()
 			output, err := s.cfg.Translator.Translate(ctx, source)
 			if err != nil || output == "" {
+				metrics.IncTranslateFailure(metrics.TranslateArticle, metrics.ReasonForError(ctx, err))
 				return
 			}
 			translated[i] = model.ArticleBlock{Type: kind, Text: output}
@@ -855,9 +873,12 @@ func (s *Service) translateArticleContent(ctx context.Context, article *model.Ar
 				return
 			}
 			defer func() { <-sem }()
-			if output, err := s.cfg.Translator.Translate(ctx, title); err == nil && output != "" {
-				translatedTitle = output
+			output, err := s.cfg.Translator.Translate(ctx, title)
+			if err != nil || output == "" {
+				metrics.IncTranslateFailure(metrics.TranslateArticle, metrics.ReasonForError(ctx, err))
+				return
 			}
+			translatedTitle = output
 		}()
 	}
 	wg.Wait()

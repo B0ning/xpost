@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"xpost/internal/logging"
+	"xpost/internal/metrics"
 )
 
 const (
@@ -134,11 +135,13 @@ func (s *server) metricsHandler(w http.ResponseWriter, _ *http.Request) {
 	write("xpost_updates_in_flight", "Telegram updates currently being handled.", "gauge", m.updatesInFlight.Load())
 	write("xpost_webhook_queue_depth", "Updates waiting in the worker queue.", "gauge", int64(s.updates.depth()))
 	write("xpost_inline_queue_depth", "Inline and callback updates waiting in the fast queue.", "gauge", int64(s.fastUpdates.depth()))
+	write("xpost_chosen_queue_depth", "Chosen inline results waiting in their dedicated queue.", "gauge", int64(s.chosen.depth()))
 	write("xpost_cards_queued_total", "Card renders that waited for a render slot.", "counter", m.cardsQueued.Load())
 	write("xpost_card_wait_timeouts_total", "Card renders that timed out waiting for a slot.", "counter", m.cardsWaitTimeouts.Load())
 	write("xpost_cards_active", "Card renders using a slot.", "gauge", m.cardsActive.Load())
 	write("xpost_cards_done_total", "Card renders completed.", "counter", m.cardsDone.Load())
 	write("xpost_cards_failed_total", "Card renders failed.", "counter", m.cardsFailed.Load())
+	metrics.WritePrometheus(w)
 }
 
 // acquireCardSlot bounds concurrent Canvas renders. Waiting requests are
