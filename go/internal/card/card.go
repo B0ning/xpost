@@ -56,6 +56,12 @@ const (
 	subTextX           = mainTextX
 	subTextW           = width - padding - subTextX
 	maxCardHeight      = 6000
+	// The footer and the clipped-content notice own fixed bands at the bottom
+	// of the card. Truncated cards stop drawing above both bands with a gap so
+	// body text never sits behind the notice or runs through the footer.
+	footerHeight     = 78
+	clipNoticeHeight = 92
+	clipContentGap   = 16
 	// Telegram fetches rich-message images by URL and silently drops photos
 	// over its limits. Keep every card PNG below a conservative byte ceiling;
 	// zero-text standalone photo cards also get a tighter height cap. Cards
@@ -284,11 +290,16 @@ func (r *Renderer) RenderWithOptions(ctx context.Context, tweet *model.Tweet, qr
 			total += 24
 		}
 	}
-	height := int(total + 16 + 78)
+	height := int(total + 16 + footerHeight)
 	clipped := false
+	contentLimit := float64(height)
 	if height > maxCardHeight {
 		height = maxCardHeight
 		clipped = true
+		contentLimit = float64(height - footerHeight - clipNoticeHeight - clipContentGap)
+	}
+	fits := func(bottom float64) bool {
+		return !clipped || bottom <= contentLimit
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -310,18 +321,24 @@ func (r *Renderer) RenderWithOptions(ctx context.Context, tweet *model.Tweet, qr
 			bodyX = float64(subTextX)
 			bodyW = float64(subTextW)
 		}
+		avSize := float64(avatarSub)
+		avX := float64(subAvX)
+		if node.main {
+			avSize = avatarMain
+			avX = float64(mainAvX)
+		}
+		// The avatar is the tallest part of a header (the main name/handle and
+		// QR stay inside its square), so requiring the whole header to fit
+		// keeps avatars, names and QR codes either complete or skipped.
+		if !fits(node.y + node.hintHeight + avSize) {
+			break
+		}
 		top := node.y
 		if node.hint != "" {
 			r.drawTextWeight(dc, node.hint, bodyX, top, contextHintSize, muteColor, 500)
 			top += node.hintHeight
 		}
-		avSize := float64(avatarSub)
-		avX := float64(subAvX)
 		avY := top
-		if node.main {
-			avSize = avatarMain
-			avX = float64(mainAvX)
-		}
 		// Both avatars sit on railX, so this is a pure vertical segment.
 		if hasPrevious {
 			dc.SetColor(railColor)
@@ -334,76 +351,129 @@ func (r *Renderer) RenderWithOptions(ctx context.Context, tweet *model.Tweet, qr
 
 		nameX := float64(subTextX)
 		r.drawHeader(dc, node, nameX, bodyW, top)
+		if node.main {
+			r.drawQR(dc, qrURL, width-padding-qrSize, node.y)
+		}
 		y := top + node.bodyY
+		stopped := false
 		if node.unavailable {
-			r.drawTextWeight(dc, "原帖不可用（已删除/受限）", bodyX, y, contextHintSize, dangerColor, 500)
+			if fits(y + contextHintLine) {
+				r.drawTextWeight(dc, "原帖不可用（已删除/受限）", bodyX, y, contextHintSize, dangerColor, 500)
+			} else {
+				stopped = true
+			}
 		} else {
+		blockLoop:
 			for index, block := range node.textBlocks() {
 				if index > 0 {
+					if !fits(y + paragraphGap) {
+						stopped = true
+						break blockLoop
+					}
 					y += paragraphGap
 				}
 				if block.label != "" {
+					labelEnd := y + translationLabelHeight + translationLabelGap
+					if !fits(labelEnd) {
+						stopped = true
+						break blockLoop
+					}
+					// Never leave a label orphaned at the cut: the first line
+					// under it must fit too.
+					if len(block.lines) > 0 && !fits(labelEnd+block.lines[0].gap+node.lineHeight) {
+						stopped = true
+						break blockLoop
+					}
 					r.drawTextWeight(dc, block.label, bodyX, y, 22, block.labelColor, 600)
-					y += translationLabelHeight + translationLabelGap
+					y = labelEnd
 				}
 				for _, line := range block.lines {
+					if !fits(y + line.gap + node.lineHeight) {
+						stopped = true
+						break blockLoop
+					}
 					y += line.gap
 					r.drawTextWeight(dc, line.text, bodyX, y, node.fontSize, textColor, 500)
 					y += node.lineHeight
 				}
 			}
 		}
-		if node.photoRow && len(node.media) != 0 {
-			y += panelGap
-			x, top := int(bodyX), int(y)
-			for _, media := range node.media {
-				right := x + int(media.width)
-				rect := image.Rect(x, top, right, top+int(media.height))
-				xdraw.CatmullRom.Scale(dc.Image().(*image.RGBA), rect, media.image, media.image.Bounds(), xdraw.Over, nil)
-				x = right
-			}
-			y += node.media[0].height
-		}
-		for _, media := range node.media {
-			if node.photoRow || media.height <= 0 {
-				continue
-			}
-			y += panelGap
-			drawW := media.width
-			if drawW <= 0 || drawW > bodyW {
-				drawW = bodyW
-			}
-			if media.image != nil {
-				if scaled := fitImage(media.image, drawW, media.height); scaled != nil {
-					dc.DrawImage(scaled, int(bodyX), int(y))
+		if !stopped && node.photoRow && len(node.media) != 0 {
+			mediaTop := y + panelGap
+			if fits(mediaTop + node.media[0].height) {
+				x, top := int(bodyX), int(mediaTop)
+				for _, media := range node.media {
+					right := x + int(media.width)
+					rect := image.Rect(x, top, right, top+int(media.height))
+					xdraw.CatmullRom.Scale(dc.Image().(*image.RGBA), rect, media.image, media.image.Bounds(), xdraw.Over, nil)
+					x = right
 				}
+				y = mediaTop + node.media[0].height
 			} else {
-				dc.SetColor(panelColor)
-				dc.DrawRectangle(bodyX, y, drawW, media.height)
-				dc.Fill()
+				stopped = true
 			}
-			y += media.height
 		}
-		if node.omitted > 0 {
-			y += panelGap
-			r.drawTextWeight(dc, node.mediaHint(), bodyX, y, 26, muteColor, 500)
-			y += 34
+		if !stopped {
+			for _, media := range node.media {
+				if node.photoRow || media.height <= 0 {
+					continue
+				}
+				mediaTop := y + panelGap
+				if !fits(mediaTop + media.height) {
+					stopped = true
+					break
+				}
+				y = mediaTop
+				drawW := media.width
+				if drawW <= 0 || drawW > bodyW {
+					drawW = bodyW
+				}
+				if media.image != nil {
+					if scaled := fitImage(media.image, drawW, media.height); scaled != nil {
+						dc.DrawImage(scaled, int(bodyX), int(y))
+					}
+				} else {
+					dc.SetColor(panelColor)
+					dc.DrawRectangle(bodyX, y, drawW, media.height)
+					dc.Fill()
+				}
+				y += media.height
+			}
 		}
-		if node.linkDomain != "" {
-			y += panelGap
-			r.drawLinkCard(dc, node, bodyX, y, bodyW)
-			y += node.linkHeight
+		if !stopped && node.omitted > 0 {
+			hintTop := y + panelGap
+			if fits(hintTop + 34) {
+				r.drawTextWeight(dc, node.mediaHint(), bodyX, hintTop, 26, muteColor, 500)
+				y = hintTop + 34
+			} else {
+				stopped = true
+			}
 		}
-		if len(node.articleTitle) > 0 {
-			y += panelGap
-			r.drawArticlePanel(dc, node, bodyX, y, bodyW)
-			y += node.articleHeight
+		if !stopped && node.linkDomain != "" {
+			cardTop := y + panelGap
+			if fits(cardTop + node.linkHeight) {
+				r.drawLinkCard(dc, node, bodyX, cardTop, bodyW)
+				y = cardTop + node.linkHeight
+			} else {
+				stopped = true
+			}
 		}
-		if node.main {
-			r.drawQR(dc, qrURL, width-padding-qrSize, node.y)
+		if !stopped && len(node.articleTitle) > 0 {
+			panelTop := y + panelGap
+			if fits(panelTop + node.articleHeight) {
+				r.drawArticlePanel(dc, node, bodyX, panelTop, bodyW)
+				y = panelTop + node.articleHeight
+			} else {
+				stopped = true
+			}
 		}
 	}
 	if clipped {
+		// Clear from the content safety line down so no body pixels can remain
+		// behind the notice band or the footer.
+		dc.SetColor(bgColor)
+		dc.DrawRectangle(0, contentLimit, width, float64(height)-contentLimit)
+		dc.Fill()
 		// Silently cropping used to hand back a card that just stopped mid-sentence.
 		r.drawClipNotice(dc, height)
 	}
@@ -1575,8 +1645,8 @@ func (r *Renderer) drawArticlePanel(dc *gg.Context, node *cardNode, x, y, w floa
 // drawClipNotice marks a card that was cut at maxCardHeight so the reader knows
 // the text continues, and where to find it.
 func (r *Renderer) drawClipNotice(dc *gg.Context, height int) {
-	band := 92
-	top := height - 78 - band
+	band := clipNoticeHeight
+	top := height - footerHeight - band
 	dc.SetColor(color.RGBA{0, 0, 0, 235})
 	dc.DrawRectangle(0, float64(top), width, float64(band))
 	dc.Fill()
@@ -1632,7 +1702,7 @@ func (r *Renderer) footerSpacing(metrics []footerMetric, dateText string) float6
 }
 
 func (r *Renderer) drawFooter(dc *gg.Context, tweet *model.Tweet, height int) {
-	y := float64(height - 78)
+	y := float64(height - footerHeight)
 	dc.SetColor(lineColor)
 	dc.DrawRectangle(padding, y, width-padding*2, 1)
 	dc.Fill()
