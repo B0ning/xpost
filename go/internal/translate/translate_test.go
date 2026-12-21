@@ -29,21 +29,31 @@ func TestOutputValidationLogsAndTraceSafeFields(t *testing.T) {
 		name   string
 		source string
 		reply  string
+		finish string
 		code   string
 		urls   int
 	}{
-		{"empty translation", sourceSecret + " English sentence", "", validationCodeEmptyTranslation, 0},
-		{"prompt echo", sourceSecret + " English sentence", explicitTranslationPrompt + outputSecret, validationCodePromptEcho, 0},
-		{"translation too long", sourceSecret + " English sentence", longOutput, validationCodeTooLong, 0},
-		{"not chinese", sourceSecret + " English sentence", outputSecret + " still English.", validationCodeNotChinese, 0},
-		{"missing url placeholder", sourceSecret + " Read " + urlSecret, outputSecret + " 新版本已上线。", validationCodeMissingURL, 1},
-		{"duplicate url placeholder", sourceSecret + " Read " + urlSecret + " and https://second.example/b", outputSecret + " 阅读 [[XPOST_URL_0]] [[XPOST_URL_0]] 现在", validationCodeDuplicateURL, 2},
-		{"unexpected url placeholder", sourceSecret + " English sentence", outputSecret + " [[XPOST_URL_0]] 已上线", validationCodeUnexpectedURL, 0},
+		{"empty translation", sourceSecret + " English sentence", "", "", validationCodeEmptyTranslation, 0},
+		{"prompt echo", sourceSecret + " English sentence", explicitTranslationPrompt + outputSecret, "", validationCodePromptEcho, 0},
+		{"translation too long", sourceSecret + " English sentence", longOutput, "", validationCodeTooLong, 0},
+		{"not chinese", sourceSecret + " English sentence", outputSecret + " still English.", "", validationCodeNotChinese, 0},
+		{"output truncated", sourceSecret + " English sentence", outputSecret + " 被截断的译文", "length", validationCodeOutputTruncated, 0},
+		{"untranslated", "今日はとても暑いですね", "今日はとても暑いですね", "", validationCodeUntranslated, 0},
+		{"missing url placeholder", sourceSecret + " Read " + urlSecret, outputSecret + " 新版本已上线。", "", validationCodeMissingURL, 1},
+		{"duplicate url placeholder", sourceSecret + " Read " + urlSecret + " and https://second.example/b", outputSecret + " 阅读 [[XPOST_URL_0]] [[XPOST_URL_0]] 现在", "", validationCodeDuplicateURL, 2},
+		{"unexpected url placeholder", sourceSecret + " English sentence", outputSecret + " [[XPOST_URL_0]] 已上线", "", validationCodeUnexpectedURL, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			reply := tc.reply
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.finish != "" {
+					w.Header().Set("content-type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"choices": []map[string]any{{"message": map[string]string{"content": reply}, "finish_reason": tc.finish}},
+					})
+					return
+				}
 				writeTranslationJSON(w, reply)
 			}))
 			defer server.Close()
@@ -143,6 +153,53 @@ func TestIsTranslation(t *testing.T) {
 	}
 }
 
+// Kana and Hangul inside URLs, mentions and hashtags are metadata and must not
+// make a legitimate translation look untranslated.
+func TestIsTranslationIgnoresMetadataScripts(t *testing.T) {
+	cases := []struct {
+		name, source, output string
+		want                 bool
+	}{
+		{
+			"japanese url preserved",
+			"Read https://example.com/はじめに",
+			"阅读 https://example.com/はじめに",
+			true,
+		},
+		{
+			"japanese hashtag preserved",
+			"Check this #はじめに",
+			"看看这个 #はじめに",
+			true,
+		},
+		{
+			"korean hashtag preserved",
+			"This is great #한글",
+			"这很棒 #한글",
+			true,
+		},
+		{
+			"japanese echo still rejected",
+			"今日はとても暑いですね",
+			"今日はとても暑いですね",
+			false,
+		},
+		{
+			"korean echo still rejected",
+			"안녕하세요",
+			"안녕하세요",
+			false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isTranslation(tc.source, tc.output); got != tc.want {
+				t.Fatalf("isTranslation(%q, %q) = %v, want %v", tc.source, tc.output, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestIsTranslationProperNamesAndMentions(t *testing.T) {
 	brandList := "Claude Opus, GPT-5, Gemini Pro, Grok and Llama"
 	if got := translationNeedHan(brandList); got != 1 {
@@ -153,6 +210,15 @@ func TestIsTranslationProperNamesAndMentions(t *testing.T) {
 	}
 	if isTranslation(brandList, brandList) {
 		t.Fatal("proper-name list echo must be rejected")
+	}
+	// A fully capitalized English sentence is real prose, even though every
+	// token looks like a proper name; annotating one term must not pass.
+	sentence := "OpenAI Releases New Model With Improved Reasoning And Coding Performance"
+	if isTranslation(sentence, "OpenAI Releases New Model With Improved Reasoning（推理）And Coding Performance") {
+		t.Fatal("capitalized sentence with a single annotation must be rejected")
+	}
+	if !isTranslation(sentence, "OpenAI 发布新模型，推理与编程性能均有提升") {
+		t.Fatal("proper translation of capitalized sentence must be accepted")
 	}
 	mentions := "@sama @elonmusk @karpathy @ylecun congrats!"
 	if got := translationNeedHan(mentions); got != 1 {
@@ -301,6 +367,9 @@ func TestTranslateRejectsPromptLeakAndFrameworkPrefixes(t *testing.T) {
 		{"here's the translation", "Here's the translation: 这是译文"},
 		{"here is your translation", "Here is your translation: 这是译文"},
 		{"translation colon", "Translation: 这是译文"},
+		{"short instruction echo", "只输出译文，不要解释"},
+		{"sentence by sentence echo", "逐句对照"},
+		{"no explanation echo", "不要解释"},
 		{"the translation is", "The translation is 这是译文"},
 		{"translation yiwen fullwidth", "译文：这是译文"},
 		{"translation yiwen ascii", "译文:这是译文"},
@@ -340,6 +409,17 @@ func TestTranslateRejectsPromptLeakAndFrameworkPrefixes(t *testing.T) {
 	got, err := tr.chat(context.Background(), "The best translation engine is DeepL", false)
 	if err != nil || got != "最好的翻译引擎是 DeepL" {
 		t.Fatalf("chat = %q, err=%v", got, err)
+	}
+	// A source that itself starts with "Translation:" translates its prefix
+	// legitimately; the Chinese rendering must not be rejected as commentary.
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTranslationJSON(w, "翻译：教育是探索世界的关键。")
+	}))
+	defer server.Close()
+	tr = New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+	got, err = tr.chat(context.Background(), "Translation: Education is the key to exploring the world.", false)
+	if err != nil || got != "翻译：教育是探索世界的关键。" {
+		t.Fatalf("source framework prefix chat = %q, err=%v", got, err)
 	}
 }
 
@@ -434,6 +514,9 @@ func TestTranslateKeepsNaturalModelOutput(t *testing.T) {
 func TestRetryableOutput(t *testing.T) {
 	if !retryableOutput(errors.New("translation not in Chinese")) {
 		t.Fatal("validation failure must retry")
+	}
+	if !retryableOutput(errors.New("translation truncated")) {
+		t.Fatal("truncated translation must retry")
 	}
 	if retryableOutput(errors.New("translate HTTP 500")) {
 		t.Fatal("http failure must not retry")

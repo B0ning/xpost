@@ -298,6 +298,7 @@ func retryableOutput(err error) bool {
 		strings.Contains(message, "empty translation") ||
 		strings.Contains(message, "prompt echo") ||
 		strings.Contains(message, "untranslated") ||
+		strings.Contains(message, "translation truncated") ||
 		strings.Contains(message, "url placeholder")
 }
 
@@ -411,7 +412,7 @@ func (t *Translator) chatProvider(ctx context.Context, entry chainCandidate, tex
 	if output == "" {
 		return "", rejectTranslationOutput(ctx, validationCodeEmptyTranslation, "empty translation", text, "", len(urls))
 	}
-	if responseHasFrameworkPrefix(output) {
+	if responseHasFrameworkPrefix(text, output) {
 		return "", rejectTranslationOutput(ctx, validationCodePromptEcho, "prompt echo rejected", text, output, len(urls))
 	}
 	restored, err := restoreURLs(output, urls)
@@ -461,6 +462,14 @@ var promptEchoFragments = func() map[string]struct{} {
 	return fragments
 }()
 
+// Short instruction fragments are shorter than promptEchoMinRunes but still
+// unmistakable prompt leakage when they appear verbatim in the output.
+var promptEchoShortFragments = []string{
+	"只输出译文",
+	"逐句对照",
+	"不要解释",
+}
+
 var frameworkPrefixes = []string{
 	"here is the translation",
 	"here's the translation",
@@ -478,9 +487,19 @@ var frameworkPrefixes = []string{
 }
 
 // responseHasFrameworkPrefix rejects provider commentary that wraps the
-// translation in a framework prefix such as "Translation:".
-func responseHasFrameworkPrefix(output string) bool {
+// translation in a framework prefix such as "Translation:". When the source
+// itself starts with such a prefix (for example "Translation: ..."), the
+// matching Chinese prefix in the output is part of the translation.
+func responseHasFrameworkPrefix(source, output string) bool {
 	lowered := strings.ToLower(strings.TrimSpace(output))
+	if startsWithFrameworkPrefix(source) {
+		return false
+	}
+	return startsWithFrameworkPrefix(lowered)
+}
+
+func startsWithFrameworkPrefix(value string) bool {
+	lowered := strings.ToLower(strings.TrimSpace(value))
 	for _, prefix := range frameworkPrefixes {
 		if strings.HasPrefix(lowered, prefix) {
 			return true
@@ -494,6 +513,11 @@ func responseHasFrameworkPrefix(output string) bool {
 // restored so a legitimate placeholder never looks like the prompt's own
 // placeholder instruction.
 func responseLeaksPrompt(output string) bool {
+	for _, fragment := range promptEchoShortFragments {
+		if strings.Contains(output, fragment) {
+			return true
+		}
+	}
 	runes := []rune(strings.TrimSpace(output))
 	for start := 0; start+promptEchoMinRunes <= len(runes); start++ {
 		if _, ok := promptEchoFragments[string(runes[start:start+promptEchoMinRunes])]; ok {
@@ -537,10 +561,12 @@ func isTranslation(source, output string) bool {
 // hiragana/hangul means the model did not translate, while katakana names may
 // survive a Chinese rendering.
 func translationScriptError(source, output string) *outputValidationError {
-	_, kana, hangul, _ := scriptCounts(source)
+	sourceProse := strings.TrimSpace(stripMetadata(source))
+	outputProse := strings.TrimSpace(stripMetadata(output))
+	_, kana, hangul, _ := scriptCounts(sourceProse)
 	if kana > 0 || hangul > 0 {
-		if strings.TrimSpace(source) == strings.TrimSpace(output) ||
-			containsHiragana(output) || containsHangul(output) {
+		if sourceProse == outputProse ||
+			containsHiragana(outputProse) || containsHangul(outputProse) {
 			return &outputValidationError{reason: "untranslated output", code: validationCodeUntranslated}
 		}
 	}
@@ -579,7 +605,7 @@ func containsHangul(value string) bool {
 // snippets only; long English posts still need Han characters, and Japanese or
 // Korean echoes are never accepted.
 func shortUnchangedEcho(source, output string) bool {
-	han, kana, hangul, _ := scriptCounts(source)
+	han, kana, hangul, _ := scriptCounts(stripMetadata(source))
 	if han > 0 || kana > 0 || hangul > 0 {
 		return false
 	}
@@ -654,7 +680,25 @@ func translatableContentLength(prose string) int {
 			kept = out.String()
 		}
 	}
-	return len([]rune(strings.TrimSpace(kept)))
+	kept = strings.TrimSpace(kept)
+	// When every content token looks like a proper name (for example a
+	// capitalized English sentence), nothing translatable remains. Fall back to
+	// the full letter count so a single bracket annotation cannot pass as a
+	// translation.
+	if !containsLetter(kept) {
+		return letterCount(prose)
+	}
+	return len([]rune(kept))
+}
+
+func letterCount(value string) int {
+	count := 0
+	for _, r := range value {
+		if unicode.IsLetter(r) {
+			count++
+		}
+	}
+	return count
 }
 
 // properNameToken reports whether a Latin token is an obvious proper name:
