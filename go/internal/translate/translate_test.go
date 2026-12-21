@@ -49,9 +49,23 @@ func TestIsTranslationShortSources(t *testing.T) {
 			t.Errorf("isTranslation(%q, %q) = false, want true", tc.source, tc.output)
 		}
 	}
-	reject := []struct{ source, output string }{
+	// Brand and proper-noun snippets returned verbatim are acceptable short
+	// sources; long English echoes must still be rejected.
+	echoes := []struct{ source, output string }{
 		{"foo", "foo"},
+		{"xpost", "xpost"},
+		{"OpenAI GPT", "OpenAI GPT"},
+		{"  OpenAI GPT  ", "OpenAI GPT"},
 		{"hello world", "hello world"},
+	}
+	for _, tc := range echoes {
+		if !isTranslation(tc.source, tc.output) {
+			t.Errorf("isTranslation(%q, %q) = false, want true", tc.source, tc.output)
+		}
+	}
+	reject := []struct{ source, output string }{
+		{strings.Repeat("word ", 7), strings.Repeat("word ", 7)},
+		{"slop research existed before ai. those pi's would have phd student armies writing papers.", "slop research existed before ai. those pi's would have phd student armies writing papers."},
 	}
 	for _, tc := range reject {
 		if isTranslation(tc.source, tc.output) {
