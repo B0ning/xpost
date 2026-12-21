@@ -2,7 +2,7 @@
 
 > 状态：已实现（issue #45）；Owner 决策 2026-12-21。本文记录行为契约与验收矩阵。
 > 范围：Telegram 群/超级群/私聊中，用户回复某条消息并 @BOT 触发 X 帖子解析；非支持内容固定错误与严格拦截。
-> Guest Mode（bot 无需入群）设计见 [telegram-guest-mode.md](./telegram-guest-mode.md)（issues #57–#59）；本文只定义 #45 member 路径，guest 设计不改变本文行为。
+> Guest Mode（bot 无需入群）已实现，见 [telegram-guest-mode.md](./telegram-guest-mode.md)；本文只定义 #45 member 路径，Guest Mode 复用本文 mention/受支持 X 链接/分类与固定文案，不改变本文行为。
 > 依赖：设计文档 #43；与 #44 仅按同文件修改顺序合并；与 #46–#48 无代码依赖。
 
 ## 1. 目标与非目标
@@ -27,7 +27,7 @@
 - Bot Features Privacy Mode：默认开启；关闭后需重新加群；https://core.telegram.org/bots/features#privacy-mode
 - `setWebhook.allowed_updates`：https://core.telegram.org/bots/api/methods/setwebhook.md
 - 现有 webhook/队列：`go/internal/app/app.go:1565-1601`（1 MiB、立即 200、队列满 503）、`go/internal/app/workers.go:16-26,66-91,181-194`（普通 4/64、快速 4/64、chosen 2/32、240s deadline/panic guard）、`go/internal/app/app.go:1624-1630`（仅识别 4 类 update）。
-- 现有 `allowed_updates`：`go/internal/telegram/telegram.go:1912-1920`、`scripts/deploy.mjs:701-720`（`message, inline_query, callback_query, chosen_inline_result`；不含 `channel_post`）。
+- 现有 `allowed_updates`：Go 应用启动的 `SetWebhook` 默认与 `scripts/deploy.mjs` 均包含 `message, inline_query, callback_query, chosen_inline_result, guest_message`（`guest_message` 用于 Guest Mode；`TELEGRAM_GUEST_QUERIES` 关闭时 Go 应用启动的 `SetWebhook` 省略，部署脚本当前始终包含，最终订阅以 `getWebhookInfo` 为准）；仍不含 `channel_post`。
 - 现有消息处理：`go/internal/telegram/telegram.go:740-835`（`from.is_bot` 忽略；`text`/`caption` 合并；`chat_id:message_id` 10 分钟去重；`/start`/`/help`；其余直接 `Resolve`）；`:838-847,853-918`（`repliedRichMessage`/`commentOnDelivery`，本设计在触发范围内对机器人消息改为统一固定错误）；`:972-981`（`isHelpCommand` 当前不匹配 `/start@bot`）；`:1997-2028`（去重实现）。
 - 现有弱链接判断：`go/internal/telegram/telegram.go:1808-1812`（子串 `x.com/`/`twitter.com/`）、`go/internal/service/service.go:165-178`（`Resolve` 正则不校验主机）；本设计必须新增统一主机/路径校验，不直接复用。
 - 现有 trace 提前创建：`go/internal/telegram/telegram.go:288-335`（`Handle` 先 `ensureTrace` + `logUpdateDetail`）；`go/internal/telegram/bot_audit.go:51-130`（Bot API 调用日志/审计）；`go/internal/trace/trace.go:178-195`（无 trace 时仍计 untraced seq）。
@@ -101,7 +101,7 @@
 实现要求：
 - `Handle` 目前在最前面 `ensureTrace`（`telegram.go:289`）并 `logUpdateDetail`（`:302`）；需要把消息分类预检放在 `ensureTrace` 前，或在 `Handle` 中先判断是否需要 trace，拒绝路径直接调用无 recorder 的轻量 `sendMessage`（`requestResult` 仍会写 Bot API 审计日志，这是允许的传输日志；如 Owner 要求连 Bot API 日志也无，则需增加 silent 发送模式并明确变更可观测性契约）。
 - `handleMessage` 现有 `begin(messageKey)` 在分类前（`:761-766`）；保留最小去重，但拒绝路径不要写其他业务状态。
-- `isHelpCommand` 修复 `/start@bot`/`/help@bot` 匹配（`:972-981`），并更新 `helpText`（`:985-1004`）说明回复 @BOT 与 `fy`。
+- `isHelpCommand` 修复 `/start@bot`/`/help@bot` 匹配，并更新 `helpText` 说明 member 私聊/群回复 @BOT、Guest Mode 与 `fy`。
 - 新增 `getMe` 获取 bot username/id（可缓存于 `Handler`，启动/首次需要时调用；允许可选 `TELEGRAM_BOT_USERNAME` 覆盖用于测试/预览），不要硬编码 `@ptxxbot`。`mention`/`text_mention`/`bot_command` 统一经 UTF-16 entity 解析；命令后缀大小写不敏感。
 - 消息解析必须检查媒体/服务/转发字段，不能只读 `text`/`caption`；建议新增纯函数 `classifyMessage` 返回 `{allowed, reason}`，单测覆盖矩阵。
 
@@ -109,7 +109,7 @@
 
 - 默认隐私模式下，群 bot 只收到明确命令/回复/提及（官方 FAQ/Features 引用见 §2）；本功能要求显式 @BOT 是必要的，不能假设 bot 能看到所有群消息。
 - 真实群验收必须测试：默认隐私模式、bot 管理员、关闭隐私模式（需重新加群）；如果“回复别的用户消息 + @BOT”在特定客户端/隐私配置下未送达，文档给出操作说明（设为管理员或按 BotFather 关闭隐私模式并重新加群），但**不要求**默认关闭隐私。
-- 现有 `allowed_updates` 不变（`message` 已包含回复）；若未来支持频道需同时改 Go `SetWebhook`（`telegram.go:1918`）和 `scripts/deploy.mjs:707`，本版不做。
+- `allowed_updates` 在本版 member 路径不需要新增类别（`message` 已包含回复）；Guest Mode 额外订阅 `guest_message`（Go 应用启动的 `SetWebhook` 在 `TELEGRAM_GUEST_QUERIES` 关闭时省略，部署脚本当前始终包含，最终订阅以 `getWebhookInfo` 为准）；若未来支持频道需同时改 Go `SetWebhook` 和 `scripts/deploy.mjs`，本版不做。
 - `README.md`、`SPEC.md`、`docs/configuration.md`、`docs/http-api.md`、`docs/testing.md` 同步记录用法、隐私前提与限制。
 
 ## 7. 测试与验收（issue #45）
@@ -141,7 +141,7 @@
   - `docs/architecture.md`、`docs/http-api.md`、`docs/configuration.md`、`docs/testing.md`、`README.md`、`SPEC.md`。
 - 与 #44 的接口：仅共享 `telegram.go` handler 分发，不复用 `fy` 文本翻译队列/渲染；仅按同文件修改顺序合并。
 - 与 #46–#48 独立，可并行；文档冲突由 #43 约定章节归属。
-- Guest Mode：见 [telegram-guest-mode.md](./telegram-guest-mode.md)（#57–#59）；复用本文 mention、受支持 X 链接与目标分类，但使用独立 guest handler/队列/单次 `answerGuestQuery`，不改变本文 #45 member 路径。
+- Guest Mode：见 [telegram-guest-mode.md](./telegram-guest-mode.md)；复用本文 mention、受支持 X 链接与目标分类，但使用独立 guest handler/队列/单次 `answerGuestQuery`，不改变本文 #45 member 路径。
 
 ## 9. 待 Owner 确认/实现细节
 - 受支持域名是否包含 `mobile.`/`www.`、是否允许镜像域名（本文建议仅 x.com/twitter.com 及 www/mobile；镜像不支持）。

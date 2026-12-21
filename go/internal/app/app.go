@@ -88,19 +88,20 @@ type Config struct {
 	UpstreamClient *http.Client
 	// VideoClient streams long video bodies; it keeps transport timeouts but
 	// deliberately has no whole-request Timeout.
-	VideoClient         *http.Client
-	StartedAt           time.Time
-	Tweets              *service.Service
-	Translator          *translate.Translator
-	Providers           provider.ProviderStore
-	Cards               *card.Renderer
-	CardTimeout         time.Duration
-	PublicBase          string
-	TelegramToken       string
-	TelegramBotUsername string
-	Traces              *trace.Store
-	DeployLogChat       string
-	DeployNotes         string
+	VideoClient           *http.Client
+	StartedAt             time.Time
+	Tweets                *service.Service
+	Translator            *translate.Translator
+	Providers             provider.ProviderStore
+	Cards                 *card.Renderer
+	CardTimeout           time.Duration
+	PublicBase            string
+	TelegramToken         string
+	TelegramBotUsername   string
+	TelegramGuestDisabled bool
+	Traces                *trace.Store
+	DeployLogChat         string
+	DeployNotes           string
 	// Inline `fy` text translation limits and dedicated worker pool. Zero
 	// values fall back to the production defaults in New.
 	TelegramTextTranslatePerMin   int
@@ -164,6 +165,7 @@ func ConfigFromEnv() Config {
 		PublicBase:                    env("PUBLIC_ASSET_BASE", env("TELEGRAM_PUBLIC_BASE", "http://127.0.0.1:"+port)),
 		TelegramToken:                 strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
 		TelegramBotUsername:           strings.TrimSpace(os.Getenv("TELEGRAM_BOT_USERNAME")),
+		TelegramGuestDisabled:         telegramGuestQueriesDisabled(),
 		DeployLogChat:                 strings.TrimSpace(os.Getenv("DEPLOY_LOG_CHAT")),
 		DeployNotes:                   strings.TrimSpace(os.Getenv("DEPLOY_NOTES")),
 		TelegramTextTranslatePerMin:   intEnv("TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN", 6),
@@ -231,6 +233,7 @@ func New(cfg Config) http.Handler {
 	tg := telegram.New(telegram.Config{
 		Token: cfg.TelegramToken, PublicBase: cfg.PublicBase, BotUsername: cfg.TelegramBotUsername,
 		Traces: cfg.Traces, TextTranslatePerMin: cfg.TelegramTextTranslatePerMin,
+		DisableGuestQueries: cfg.TelegramGuestDisabled,
 	}, cfg.Tweets)
 	s := &server{
 		cfg: cfg, translator: cfg.Translator, cards: map[string]*cardEntry{}, flights: map[string]*cardCall{},
@@ -244,6 +247,9 @@ func New(cfg Config) http.Handler {
 	s.chosen = newUpdateQueue(tg, s.metrics, chosenWorkers, chosenQueueLen)
 	s.guestUpdates = newUpdateQueue(tg, s.metrics, guestWorkers, guestQueueLen)
 	s.fyTranslate = newUpdateQueue(tg, s.metrics, cfg.TelegramTextTranslateWorkers, cfg.TelegramTextTranslateQueueLen)
+	if cfg.TelegramGuestDisabled {
+		s.setGuestStatus("disabled")
+	}
 	if cfg.TelegramToken != "" && cfg.PublicBase != "" {
 		go s.configureTelegram(tg)
 	} else {
@@ -354,6 +360,10 @@ type server struct {
 
 	webhookMu     sync.Mutex
 	webhookStatus string
+
+	guestMu     sync.Mutex
+	guestStatus string
+	guestReason string
 
 	deployMu     sync.Mutex
 	deployStatus string
@@ -560,6 +570,32 @@ func (s *server) getWebhookStatus() string {
 	return s.webhookStatus
 }
 
+func (s *server) setGuestStatus(status string) {
+	s.setGuestState(status, "")
+}
+
+func (s *server) setGuestState(status, reason string) {
+	s.guestMu.Lock()
+	s.guestStatus = status
+	s.guestReason = reason
+	s.guestMu.Unlock()
+}
+
+func (s *server) getGuestStatus() string {
+	status, _ := s.getGuestState()
+	return status
+}
+
+func (s *server) getGuestState() (string, string) {
+	s.guestMu.Lock()
+	defer s.guestMu.Unlock()
+	status := s.guestStatus
+	if status == "" {
+		status = "unknown"
+	}
+	return status, s.guestReason
+}
+
 func (s *server) configureTelegram(tg *telegram.Handler) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
@@ -572,18 +608,41 @@ func (s *server) configureTelegram(tg *telegram.Handler) {
 	if err != nil {
 		s.setWebhookStatus("set ok; info failed: " + err.Error())
 		logging.Warn(ctx, "telegram webhook info failed", "err", err)
+	} else {
+		last := ""
+		if raw, ok := info["last_error_message"].(string); ok {
+			last = strings.TrimSpace(raw)
+		}
+		if last == "" {
+			last = "none"
+		}
+		s.setWebhookStatus(fmt.Sprintf("url=%v pending=%v last_error=%s", info["url"], info["pending_update_count"], last))
+		logging.Info(ctx, "telegram webhook ready", "url", info["url"],
+			"pending", info["pending_update_count"], "last_error", last)
+	}
+	s.configureGuestQueries(tg, ctx)
+}
+
+func (s *server) configureGuestQueries(tg *telegram.Handler, ctx context.Context) {
+	if s.cfg.TelegramGuestDisabled {
+		s.setGuestStatus("disabled")
 		return
 	}
-	last := ""
-	if raw, ok := info["last_error_message"].(string); ok {
-		last = strings.TrimSpace(raw)
+	if err := tg.EnableGuestQueries(ctx); err != nil {
+		s.setGuestState("failed", "telegram_guest_failed")
+		logging.Warn(ctx, "telegram guest enable failed")
+		return
 	}
-	if last == "" {
-		last = "none"
+	s.setGuestStatus("enabled")
+	supported, err := tg.GuestQueriesSupported(ctx)
+	if err != nil {
+		logging.Warn(ctx, "telegram guest capability check failed")
+		return
 	}
-	s.setWebhookStatus(fmt.Sprintf("url=%v pending=%v last_error=%s", info["url"], info["pending_update_count"], last))
-	logging.Info(ctx, "telegram webhook ready", "url", info["url"],
-		"pending", info["pending_update_count"], "last_error", last)
+	if !supported {
+		s.setGuestState("disabled", "telegram_guest_disabled")
+		logging.Warn(ctx, "telegram guest capability disabled")
+	}
 }
 
 // healthStatus keeps liveness and readiness separate. ok stays true whenever
@@ -610,6 +669,11 @@ func (s *server) healthStatus() (cardReady, ready, degraded bool, reasons []stri
 	}
 	if strings.HasPrefix(s.getDeployStatus(), "failed") {
 		reasons = append(reasons, "deploy_log_failed")
+	}
+	if status, reason := s.getGuestState(); reason != "" {
+		reasons = append(reasons, reason)
+	} else if status == "failed" {
+		reasons = append(reasons, "telegram_guest_failed")
 	}
 	ready = cardReady
 	degraded = len(reasons) > 0
@@ -640,6 +704,7 @@ func (s *server) health(w http.ResponseWriter, _ *http.Request) {
 		"cardReady":        cardReady,
 		"deployLog":        s.getDeployStatus(),
 		"telegramWebhook":  s.getWebhookStatus(),
+		"telegramGuest":    s.getGuestStatus(),
 		"updateQueue":      s.updates.depth(),
 		"inlineQueue":      s.fastUpdates.depth(),
 		"chosenQueue":      s.chosen.depth(),
@@ -2141,6 +2206,15 @@ func defaultImageHosts() map[string]struct{} {
 		}
 	}
 	return hosts
+}
+
+func telegramGuestQueriesDisabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("TELEGRAM_GUEST_QUERIES"))) {
+	case "0", "false", "off", "no":
+		return true
+	default:
+		return false
+	}
 }
 
 func env(key, fallback string) string {

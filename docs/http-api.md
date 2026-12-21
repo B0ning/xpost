@@ -54,10 +54,11 @@
 | `cardReady` | 服务端卡片渲染器是否就绪（字体可加载） |
 | `ready` | 当前等于 `cardReady`（核心导出/OG 能力就绪） |
 | `degraded` | `degradedReasons` 非空时为 `true` |
-| `degradedReasons` | 数组，可能含 `card_not_ready`、`telegram_webhook_failed`、`telegram_webhook_error`、`deploy_log_failed` |
+| `degradedReasons` | 数组，可能含 `card_not_ready`、`telegram_webhook_failed`、`telegram_webhook_error`、`telegram_guest_failed`、`telegram_guest_disabled`、`deploy_log_failed` |
 | `deployLog` | 部署日志发送状态：`skipped`、`skipped: already sent`、`sending`、`sent`、`waiting for public base`、`failed: ...`、`unknown` |
 | `telegramWebhook` | webhook 配置状态：`disabled`、`set failed: ...`、`set ok; info failed: ...`、`url=... pending=... last_error=...`、`unknown` |
-| `updateQueue`、`inlineQueue`、`chosenQueue`、`fyTranslateQueue` | 四个 Telegram 更新队列当前等待深度 |
+| `telegramGuest` | Guest Mode 能力状态：`unknown`（未配置/尚未核对）、`enabled`（`setMySettings` 成功且能力核对未返回 `false`；`getMe` 失败仍保留 `enabled`）、`failed`（启用调用失败）、`disabled`（`TELEGRAM_GUEST_QUERIES` 显式关闭，或启用后 `getMe` 返回 `false`） |
+| `updateQueue`、`inlineQueue`、`chosenQueue`、`guestQueue`、`fyTranslateQueue` | 五个 Telegram 更新队列当前等待深度（guest 独立 2 workers / 32 容量） |
 
 降级判断：
 
@@ -65,12 +66,13 @@
 - webhook 状态以 `set failed` 或 `set ok; info failed` 开头 → `telegram_webhook_failed`。
 - webhook 状态中 `last_error=` 后非 `none`、非空且非 `<nil>` → `telegram_webhook_error`；`last_error_message` 缺失或为空时状态记为 `last_error=none`，不算降级。
 - 部署日志状态以 `failed` 开头 → `deploy_log_failed`；`disabled`/`skipped` 等显式未配置状态不算降级。
+- Guest Mode 启用调用（`setMySettings`）失败 → `telegram_guest_failed`（`telegramGuest=failed`）；启用成功但 `getMe.supports_guest_queries=false` → `telegram_guest_disabled`（`telegramGuest=disabled`）；`getMe` 调用失败只写告警、不改变已启用状态，也不降级。`TELEGRAM_GUEST_QUERIES` 显式关闭时 `telegramGuest=disabled` 不算降级。`ready` 仍只由 `cardReady` 决定。
 
 ## `/metrics`
 
 Prometheus 文本（`text/plain; version=0.0.4`）。固定 label 组合始终输出（含 0）；翻译 Provider 按错误类别的序列在首次失败后出现，label 集合固定有界：
 
-- 更新队列：`xpost_updates_queued_total`、`xpost_updates_dropped_total`、`xpost_updates_done_total`、`xpost_updates_failed_total`、`xpost_updates_in_flight`、`xpost_webhook_queue_depth`、`xpost_inline_queue_depth`、`xpost_chosen_queue_depth`、`xpost_fy_translate_queue_depth`
+- 更新队列：`xpost_updates_queued_total`、`xpost_updates_dropped_total`、`xpost_updates_done_total`、`xpost_updates_failed_total`、`xpost_updates_in_flight`、`xpost_webhook_queue_depth`、`xpost_inline_queue_depth`、`xpost_chosen_queue_depth`、`xpost_guest_queue_depth`、`xpost_fy_translate_queue_depth`
 - 卡片渲染：`xpost_cards_queued_total`、`xpost_card_wait_timeouts_total`、`xpost_cards_active`、`xpost_cards_done_total`、`xpost_cards_failed_total`
 - 上游失败：`xpost_upstream_failures_total{op,reason}`（`op=status|article`，`reason=not_found|timeout|canceled|error`）
 - 翻译失败：`xpost_translate_failures_total{stage,reason}`（`stage=tweet|quote|article`，`reason` 同上）
@@ -176,9 +178,10 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
   - `inline_query`、`callback_query` → 快速队列（4 workers / 64 容量）
   - 非 `fy` 的 `chosen_inline_result` → chosen 队列（2 workers / 32 容量）
   - 显式 `fy` 的 `chosen_inline_result`（`query` 以 `fy` 开头或 `result_id` 以 `xpost-t` 开头）→ 独立 `fyTranslate` 队列（默认 2 workers / 32 容量，环境变量可调）
+  - `guest_message` → 独立 `guest` 队列（2 workers / 32 容量）
   - `message` 及其它 → 普通队列（4 workers / 64 容量）
 - 入队成功立即返回 `200` 文本 `ok`；队列满返回 `503 BUSY` + `Retry-After: 1`（让 Telegram 重试），不吞掉更新。worker 同步执行单条 update，兜底 240s 截止时间并捕获 panic。
-- 同一 `update_id` 与同一用户消息（`chat_id:message_id`）有内存去重，避免 Telegram 重试产生重复占位/结果。
+- 同一 `update_id`、同一用户消息（`chat_id:message_id`）及 guest/member 共享触发键（`message:<chat.id>:<message_id>`）有内存去重，避免 Telegram 重试或 member/guest 双路径产生重复占位/结果；同一 `guest_query_id` 只允许进入一次 `answerGuestQuery`。
 
 支持的 update 行为：
 
@@ -187,7 +190,9 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 - `chosen_inline_result`：X 结果自动开始解析并进入 chosen 队列；选中后无需点击按钮。临时「查看原帖」按钮由首次内容编辑携带的空 `reply_markup` 一并清除（不再单独发起清键盘请求）；解析慢时先更新进度，最终写入 Rich Message；快速命中直接写最终结果。`fy` 结果在独立 `fyTranslate` 队列中重新校验 query 边界/hash/长度后调用现有 Translator；成功渲染译文可见 + `<details><summary>点击查看原文</summary>` 原文折叠（原文=译文只显示一份；无导出卡、无 via、成功无 #trace；Rich 被拒降级纯文本），失败/限流为固定错误 + #trace（不泄露原文/key）。重复/过期结果有去重。
 - `callback_query`：先 `answerCallbackQuery`；支持旧消息按钮恢复（含追问评论 token），使用 quiet 模式直接写最终结果；非法或无 `inline_message_id` 忽略。
 - `message`：`/start`、`/help`（含 `/start@bot`、`/help@bot`）返回使用说明；普通非回复链接/纯 ID 消息先发 12% 占位再解析并更新为 Rich Message，支持 `-f`/`-s`/`-t`/`-T` 等参数；链接后的文字仍作为评论；解析失败发送带追踪码的错误消息。
-- 回复触发：群/超级群必须显式 @BOT（`mention`/`text_mention`/`bot_command` 实体按 UTF-16 offset/length 解析；bot username 通过 `getMe` 缓存或 `TELEGRAM_BOT_USERNAME` 覆盖），私聊可省略 @。仅当被回复消息是纯文字且恰好一个受支持 X 链接（`x.com`/`twitter.com` 及 `www.`/`mobile.`，路径 `/<user>/status/<digits>`、`/status/<digits>`、`/i/status/<digits>`、`/i/article/<digits>`，剥离 tracking query）时复用现有 Resolve/deliver/翻译/卡片流程。非 X/空文本/多链接/不支持域或路径、任意媒体或 caption、相册、转发/频道/匿名、服务消息、`external_reply`、机器人消息或机器人富文本目标统一回复固定错误文本 `暂不支持该消息。请回复一条包含单个 X 链接的纯文字消息，并 @我。`（禁用 link preview，不含原文/链接/via/#trace）；拒绝路径不调用 Service/Upstream/Translator/Card/Cache、不写业务 trace，仅保留最小去重与传输日志。非回复 service update 忽略；不扩展 `channel_post`；机器人富文本消息不再进入评论重渲染或删除流程；群无 @BOT 回复忽略（触发消息自身含直接 X 链接/纯 ID 时仍按既有直接解析）。
+- Member 回复触发（`message`）：Bot 在群内时，群/超级群必须显式 @BOT（`mention`/`text_mention`/`bot_command` 实体按 UTF-16 offset/length 解析；bot username 通过 `getMe` 缓存或 `TELEGRAM_BOT_USERNAME` 覆盖），私聊可省略 @。仅当被回复消息是纯文字且恰好一个受支持 X 链接（`x.com`/`twitter.com` 及 `www.`/`mobile.`，路径 `/<user>/status/<digits>`、`/status/<digits>`、`/i/status/<digits>`、`/i/article/<digits>`，剥离 tracking query）时复用现有 Resolve/deliver/翻译/卡片流程。非 X/空文本/多链接/不支持域或路径、任意媒体或 caption、相册、转发/频道/匿名、服务消息、`external_reply`、机器人消息或机器人富文本目标统一回复固定错误文本 `暂不支持该消息。请回复一条包含单个 X 链接的纯文字消息，并 @我。`（禁用 link preview，不含原文/链接/via/#trace）；拒绝路径不调用 Service/Upstream/Translator/Card/Cache、不写业务 trace，仅保留最小去重与传输日志。非回复 service update 忽略；不扩展 `channel_post`；机器人富文本消息不再进入评论重渲染或删除流程；群无 @BOT 回复忽略（触发消息自身含直接 X 链接/纯 ID 时仍按既有直接解析）。
+- `guest_message`（Telegram Guest Mode）：Bot 不在群内时仍可在非 secret 私聊/群/超级群被显式 @BOT 回复触发（content protection 群不会产生 guest 事件）。触发与拒绝规则同 member 路径（触发消息显式 @BOT，被回复消息为同聊天纯文字且恰好一个受支持 X 链接；不带 flags/评论）；`from.is_bot`、空 `guest_query_id` 或禁用 `TELEGRAM_GUEST_QUERIES` 时忽略。拒绝路径只调用一次 `answerGuestQuery` 返回纯文本固定错误（无原文/链接/via/#trace、禁用预览、不建业务 trace、不调用 Service/Upstream/Translator/Card/缓存/下载）；支持路径只调用一次 `answerGuestQuery` 返回最小纯文本 `InlineQueryResultArticle` 占位，再用返回的 `inline_message_id` 通过现有 `deliver` 编辑进度/Rich/卡片/翻译/失败 `#trace`，最终样式与 inline 一致；`answerGuestQuery` 失败/超时/过期/缺少 `inline_message_id` 时不重试、不二次 answer、不向 guest `chat.id` 调用 `sendMessage`/`sendRichMessage`/`sendPhoto`。`answerGuestQuery` 及 guest 目标审计只记 HMAC 指纹与分类，不记录裸 `guest_query_id`/`inline_message_id`/原文。
+- 启动能力与订阅：Go 应用启动的 `SetWebhook` 默认在 `allowed_updates` 中包含 `guest_message`，`TELEGRAM_GUEST_QUERIES` 关闭时省略；部署脚本当前始终包含 `guest_message`，最终订阅以 `getWebhookInfo` 为准；opt-out 时 `Handle` 会忽略 guest 更新。启动在 webhook 设置成功后异步调用 `setMySettings({"supports_guest_queries": true})`，再用独立 `getMe` 核对 `supports_guest_queries`（不受 `TELEGRAM_BOT_USERNAME` 覆盖或 mention 缓存影响）；启用失败只告警并在 `/api/health` 体现 `telegramGuest=failed` / `telegram_guest_failed`，不阻塞 webhook/inline/member，不改变 `ready`；`getMe` 失败保留已启用状态，返回 `false` 记为 `disabled` / `telegram_guest_disabled`。
 
 ## 帖子和文章页面
 

@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"xpost/internal/logging"
@@ -43,6 +44,34 @@ func guestArticleResult(id, title, description, messageText string) map[string]a
 			"link_preview_options": map[string]any{"is_disabled": true},
 		},
 	}
+}
+
+// EnableGuestQueries asks Telegram to enable Guest Mode for this bot. Calling
+// it repeatedly is safe: the requested setting is idempotent.
+func (h *Handler) EnableGuestQueries(ctx context.Context) error {
+	if h.cfg.Token == "" || h.cfg.DisableGuestQueries {
+		return nil
+	}
+	return h.request(trace.WithoutRecorder(ctx), "setMySettings", map[string]any{
+		"supports_guest_queries": true,
+	})
+}
+
+// GuestQueriesSupported verifies BotFullInfo.supports_guest_queries through a
+// fresh getMe call. It deliberately bypasses the mention username cache and
+// TELEGRAM_BOT_USERNAME override.
+func (h *Handler) GuestQueriesSupported(ctx context.Context) (bool, error) {
+	if h.cfg.Token == "" {
+		return false, fmt.Errorf("telegram token missing")
+	}
+	reqCtx, cancel := context.WithTimeout(trace.WithoutRecorder(ctx), botIdentityTimeout)
+	defer cancel()
+	result, err := h.requestResult(reqCtx, "getMe", map[string]any{})
+	if err != nil {
+		return false, err
+	}
+	supported, _ := result["supports_guest_queries"].(bool)
+	return supported, nil
 }
 
 func guestPlaceholderResult() map[string]any {

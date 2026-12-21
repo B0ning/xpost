@@ -87,6 +87,9 @@ type Config struct {
 	// BotUsername optionally overrides getMe discovery for mention/command
 	// matching (TELEGRAM_BOT_USERNAME).
 	BotUsername string
+	// DisableGuestQueries opts out of Telegram Guest Mode
+	// (TELEGRAM_GUEST_QUERIES=0). The zero value keeps guest mode enabled.
+	DisableGuestQueries bool
 }
 
 type Handler struct {
@@ -291,6 +294,9 @@ func (h *Handler) Handle(ctx context.Context, raw map[string]any) error {
 		defer h.end(key, true)
 	}
 	if value, present := raw["guest_message"]; present {
+		if h.cfg.DisableGuestQueries {
+			return nil
+		}
 		guest, _ := value.(map[string]any)
 		if guest == nil {
 			return nil
@@ -909,8 +915,8 @@ func helpText() string {
 		"链接后面的文字会成为评论，显示在消息末尾。",
 		"",
 		"回复一条含单个 X 链接的纯文字消息并 @我（私聊可省略 @），即可解析被回复的消息；",
-		"群/超级群必须显式 @我，且被回复消息须为纯文字。",
-		"暂不支持的消息（非 X/多链接/媒体/转发/机器人等）会返回统一提示。",
+		"群/超级群必须显式 @我；开启 Guest Mode 后无需入群也能同样解析。",
+		"直接 @我发链接、无回复，或空消息/非 X/多链接/媒体/转发/机器人等不支持的消息会返回统一提示。",
 		"inline 输入 @我 fy <文本> 可翻译为简体中文。",
 		"inline 输入框最多 256 字符，超长评论会被截断，请缩短后再发。",
 	}, "\n")
@@ -1812,9 +1818,13 @@ func (h *Handler) SetWebhook(ctx context.Context, webhookURL string) error {
 	if h.cfg.Token == "" || webhookURL == "" {
 		return nil
 	}
+	allowed := []string{"message", "inline_query", "callback_query", "chosen_inline_result"}
+	if !h.cfg.DisableGuestQueries {
+		allowed = append(allowed, "guest_message")
+	}
 	return h.request(ctx, "setWebhook", map[string]any{
 		"url": webhookURL, "secret_token": h.Secret(),
-		"allowed_updates": []string{"message", "inline_query", "callback_query", "chosen_inline_result", "guest_message"},
+		"allowed_updates": allowed,
 	})
 }
 

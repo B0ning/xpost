@@ -11,7 +11,7 @@ XPost 把 x.com / twitter.com 的帖子转换成可分享的网页解析页、�
 | [configuration.md](./configuration.md) | Go 环境变量、Provider 存储、部署、运维与故障排查 |
 | [testing.md](./testing.md) | Go/Node 测试命令、E2E、mock 与测试约定 |
 
-### 当前功能设计（#43–#48，已实现）
+### 当前功能设计（已实现）
 
 | 设计文档 | 对应 issue / 内容 |
 | --- | --- |
@@ -19,12 +19,7 @@ XPost 把 x.com / twitter.com 的帖子转换成可分享的网页解析页、�
 | [design/telegram-reply-trigger.md](./design/telegram-reply-trigger.md) | #45 回复 @BOT 检测 X 链接、严格类型拦截、固定错误与隐私边界 |
 | [design/provider-model-list.md](./design/provider-model-list.md) | #46 Admin 模型拉取 API 契约、安全/限流/错误与验收 |
 | [design/ui-read-frog-alignment.md](./design/ui-read-frog-alignment.md) | #47 Admin UI 与 #48 公网解析页的 Read Frog clean-room 视觉/UX 对齐 |
-
-### 计划中设计（#57–#59，设计定稿待实现）
-
-| 设计文档 | 对应 issue / 内容 |
-| --- | --- |
-| [design/telegram-guest-mode.md](./design/telegram-guest-mode.md) | #57–#59 Telegram Guest Mode：无需入群回复 @BOT 解析、单次 `answerGuestQuery`、独立队列、能力开启/运维与验收；#57 设计、#58 handler、#59 能力/运维 |
+| [design/telegram-guest-mode.md](./design/telegram-guest-mode.md) | #57–#59 Telegram Guest Mode：无需入群回复 @BOT 解析、单次 `answerGuestQuery`、独立队列、能力开启/运维与验收（已实现） |
 
 ## 快速开始（Go）
 
@@ -73,7 +68,7 @@ go/internal/provider/     Provider 加密文件存储、校验、版本快照与
 go/internal/service/      推文 Base/Full 缓存、单飞、引用/父帖链、文章反查与翻译预算
 go/internal/upstream/     FxTwitter/vxTwitter/备用域抓取、hedge/fallback、文章镜像
 go/internal/translate/    翻译客户端、Provider 分组回退链/冷却/重试、ChainTest、缓存/单飞、校验重试
-go/internal/telegram/     inline/chosen/callback/私聊、进度、Rich 交付、评论与去重
+go/internal/telegram/     inline/chosen/callback/私聊、回复触发、Guest Mode、进度、Rich 交付、评论与去重
 go/internal/rich/         Telegram Rich HTML、文章 teaser、媒体与转义
 go/internal/card/         Canvas 导出卡、字体/emoji、SVG 图标、二维码、封面/链接面板
 go/internal/model/        推文/文章/媒体/视图模型
