@@ -237,6 +237,7 @@ func New(cfg Config) http.Handler {
 		Token: cfg.TelegramToken, PublicBase: cfg.PublicBase, BotUsername: cfg.TelegramBotUsername,
 		Traces: cfg.Traces, TextTranslatePerMin: cfg.TelegramTextTranslatePerMin,
 		DisableGuestQueries: cfg.TelegramGuestDisabled,
+		InlineReassertDelay: 2 * time.Second,
 	}, cfg.Tweets)
 	s := &server{
 		cfg: cfg, translator: cfg.Translator, cards: map[string]*cardEntry{}, flights: map[string]*cardCall{},

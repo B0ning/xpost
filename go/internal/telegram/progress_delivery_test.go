@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	"html"
 	"io"
 	"net/http"
 	"slices"
@@ -108,6 +109,229 @@ func TestChosenInlineFirstPostEditIsFinalOrProgress(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A successful inline final edit gets one delayed distinct copy. Telegram can
+// acknowledge the first edit while a client still shows the original inline
+// placeholder; an identical retry is rejected as "not modified", so the
+// second copy marks its export card URL with a harmless query parameter.
+func TestChosenInlineFinalReassertsWithDistinctCardURL(t *testing.T) {
+	ctx, store := progressDeliveryTrace(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 10*progressInterval)
+		defer cancel()
+		bot := &roundTripFake{}
+		h := newProgressDeliveryHandler(bot, store, func(context.Context) error { return nil })
+		if _, err := h.svc.Full(ctx, "123456"); err != nil {
+			t.Fatalf("warm cache: %v", err)
+		}
+		h.cfg.InlineReassertDelay = 50 * time.Millisecond
+		chosen, footer := chooseProgressDelivery(t, ctx, h, bot)
+		if err := h.Handle(ctx, chosen); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(120 * time.Millisecond)
+		synctest.Wait()
+		checkProgressDeliveryMethods(t, bot, "answerInlineQuery", "editMessageText", "editMessageText")
+		calls := bot.find("editMessageText")
+		first := richHTML(calls[0].payload)
+		second := richHTML(calls[1].payload)
+		if strings.Contains(first, "reassert=1") {
+			t.Fatalf("first final edit already carried the reassert marker: %q", first)
+		}
+		if second == first || second != reassertHTML(first) {
+			t.Fatalf("second edit = %q, want distinct card URL after %q", second, first)
+		}
+		if !strings.Contains(html.UnescapeString(second), `src="/api/card/123456?telegram=album&reassert=1"`) {
+			t.Fatalf("second edit lost the formal card URL: %q", second)
+		}
+		if strings.ReplaceAll(second, "&amp;reassert=1", "") != first {
+			t.Fatalf("second edit changed more than the card URL: %q vs %q", second, first)
+		}
+		if htmlFooter(second) != footer {
+			t.Fatalf("reassert footer = %q, want %q", htmlFooter(second), footer)
+		}
+		for _, marker := range []string{"\u2060", "\u200b", "\u200c", "\u200d", "\ufeff"} {
+			if strings.Contains(second, marker) {
+				t.Fatalf("reassert introduced invisible character %q: %q", marker, second)
+			}
+		}
+		match := traceRef.FindStringSubmatch(second)
+		if match == nil {
+			t.Fatalf("reassert rich HTML lost trace ID: %q", second)
+		}
+		for _, call := range calls {
+			if call.payload["inline_message_id"] != progressDeliveryInline || payloadIsProgress(call.payload) {
+				t.Fatalf("reassert used wrong target or progress: %#v", call.payload)
+			}
+			assertEmptyKeyboard(t, call.payload)
+		}
+		if keyboard := bot.find("editMessageReplyMarkup"); len(keyboard) != 0 {
+			t.Fatalf("reassert sent a separate keyboard edit: %#v", keyboard)
+		}
+		events, _ := store.Snapshot(match[1])
+		found := false
+		for _, event := range events {
+			if event.Stage == "reassert" && event.Detail == "inline final reasserted" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("reassert event missing for trace %s: %#v", match[1], events)
+		}
+		h.mu.Lock()
+		left := len(h.gates)
+		h.mu.Unlock()
+		if left != 0 {
+			t.Fatalf("gates left open after reassert: %d", left)
+		}
+	})
+}
+
+func TestReassertHTMLMarksOnlyCardURLs(t *testing.T) {
+	const doc = `<figure><img src="https://x.test/api/card/123?telegram=album&amp;noFold=1"/></figure>` +
+		`<p>final</p><footer>via: <a href="https://x.com/a/status/1">https://x.com/a/status/1</a><br/>#ABCD1234</footer>`
+	got := reassertHTML(doc)
+	if got == doc {
+		t.Fatalf("reassertHTML did not change card URL: %q", got)
+	}
+	if strings.ReplaceAll(got, "&amp;reassert=1", "") != doc {
+		t.Fatalf("reassertHTML changed non-card content: %q", got)
+	}
+	if htmlFooter(got) != htmlFooter(doc) {
+		t.Fatalf("reassertHTML changed footer: %q -> %q", htmlFooter(doc), htmlFooter(got))
+	}
+	for _, marker := range []string{"\u2060", "\u200b", "\u200c", "\u200d", "\ufeff"} {
+		if strings.Contains(got, marker) {
+			t.Fatalf("reassertHTML introduced invisible character %q: %q", marker, got)
+		}
+	}
+	if again := reassertHTML(got); again != got {
+		t.Fatalf("reassertHTML is not idempotent: %q -> %q", got, again)
+	}
+	const plainCard = `<img src="https://x.test/api/card/123"/>`
+	if got := reassertHTML(plainCard); got != `<img src="https://x.test/api/card/123?reassert=1"/>` {
+		t.Fatalf("plain card URL = %q", got)
+	}
+	for _, noCard := range []string{`<p>article</p><footer>via: x</footer>`, `<img src="https://x.test/api/img/a.jpg"/>`, ""} {
+		if got := reassertHTML(noCard); got != noCard {
+			t.Fatalf("reassertHTML changed cardless content %q -> %q", noCard, got)
+		}
+	}
+}
+
+func TestSessionReassertRequiresCurrentGeneration(t *testing.T) {
+	handler := &Handler{gates: map[string]*editGate{}}
+	old := handler.newSession("inline:reassert-race")
+	current := handler.newSession("inline:reassert-race")
+	called := false
+	err := old.reassert(context.Background(), func(context.Context) error {
+		called = true
+		return nil
+	})
+	if !isSessionClosed(err) || called {
+		t.Fatalf("old session reassert: err=%v called=%v, want session closed", err, called)
+	}
+	if err := current.final(context.Background(), func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := current.reassert(context.Background(), func(context.Context) error {
+		called = true
+		return nil
+	}); err != nil || !called {
+		t.Fatalf("current session reassert: err=%v called=%v", err, called)
+	}
+	current.release(handler)
+	old.release(handler)
+}
+
+// Quiet and non-inline deliveries never schedule the inline reassert.
+func TestInlineReassertSkipsQuietAndChatDeliveries(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target deliveryTarget
+	}{
+		{"quiet inline", deliveryTarget{inlineMessageID: "inline-quiet", kind: "status", id: "123456", quiet: true}},
+		{"direct chat", deliveryTarget{chatID: "42", messageID: "77", kind: "status", id: "123456"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, store := progressDeliveryTrace(t)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(ctx, 10*progressInterval)
+				defer cancel()
+				bot := &roundTripFake{}
+				h := newProgressDeliveryHandler(bot, store, func(context.Context) error { return nil })
+				if _, err := h.svc.Full(ctx, "123456"); err != nil {
+					t.Fatalf("warm cache: %v", err)
+				}
+				h.cfg.InlineReassertDelay = 50 * time.Millisecond
+				if err := h.deliver(ctx, tc.target); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(120 * time.Millisecond)
+				synctest.Wait()
+				checkProgressDeliveryMethods(t, bot, "editMessageText")
+				if payloadIsProgress(bot.last("editMessageText")) {
+					t.Fatalf("final edit is progress: %#v", bot.last("editMessageText"))
+				}
+				h.mu.Lock()
+				left := len(h.gates)
+				h.mu.Unlock()
+				if left != 0 {
+					t.Fatalf("gates left open: %d", left)
+				}
+			})
+		})
+	}
+}
+
+// A newer delivery for the same inline message supersedes the old session, so
+// its pending reassert must be rejected instead of overwriting the new result.
+func TestOldInlineReassertDoesNotOverwriteNewDelivery(t *testing.T) {
+	ctx, store := progressDeliveryTrace(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 10*progressInterval)
+		defer cancel()
+		bot := &roundTripFake{}
+		h := newProgressDeliveryHandler(bot, store, func(context.Context) error { return nil })
+		if _, err := h.svc.Full(ctx, "123456"); err != nil {
+			t.Fatalf("warm cache: %v", err)
+		}
+		h.cfg.InlineReassertDelay = 50 * time.Millisecond
+		chosen, _ := chooseProgressDelivery(t, ctx, h, bot)
+		if err := h.Handle(ctx, chosen); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.deliver(ctx, deliveryTarget{
+			inlineMessageID: progressDeliveryInline, kind: "status", id: "123456",
+			comment: "后续交付", quiet: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(120 * time.Millisecond)
+		synctest.Wait()
+		checkProgressDeliveryMethods(t, bot, "answerInlineQuery", "editMessageText", "editMessageText")
+		last := richHTML(bot.last("editMessageText"))
+		if !strings.Contains(last, "后续交付") || strings.Contains(last, "reassert=1") {
+			t.Fatalf("stale reassert overwrote the new delivery: %q", last)
+		}
+		events, _ := store.Snapshot(trace.ID(ctx))
+		superseded := false
+		for _, event := range events {
+			if event.Stage == "reassert" && event.Detail == "superseded" {
+				superseded = true
+			}
+		}
+		if !superseded {
+			t.Fatalf("stale reassert was not traced as superseded: %#v", events)
+		}
+		h.mu.Lock()
+		left := len(h.gates)
+		h.mu.Unlock()
+		if left != 0 {
+			t.Fatalf("gates left open after superseded reassert: %d", left)
+		}
+	})
 }
 
 func TestChosenSlowLookupJoinsSuccessfulProgressEdit(t *testing.T) {

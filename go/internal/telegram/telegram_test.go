@@ -368,6 +368,7 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := &roundTripFake{}
 			handler := newTestHandlerWithClient(t, mediaStatus, &http.Client{Transport: rt})
+			handler.cfg.InlineReassertDelay = 20 * time.Millisecond
 			if err := handler.Handle(ctx, map[string]any{"inline_query": map[string]any{
 				"id": "q-thumb", "query": tc.query,
 			}}); err != nil {
@@ -399,10 +400,11 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 			if keyboard := rt.find("editMessageReplyMarkup"); len(keyboard) != 0 {
 				t.Fatalf("chosen inline sent a separate keyboard edit: %#v", keyboard)
 			}
+			time.Sleep(120 * time.Millisecond)
 			if tc.photo {
 				mediaCalls := rt.find("editMessageMedia")
-				if len(mediaCalls) != 1 {
-					t.Fatalf("editMessageMedia calls = %d, want 1", len(mediaCalls))
+				if len(mediaCalls) != 2 {
+					t.Fatalf("editMessageMedia calls = %d, want final plus reassert", len(mediaCalls))
 				}
 				final := mediaCalls[0].payload
 				if got := text(objectOf(final["media"])["media"]); got != tc.final {
@@ -412,14 +414,22 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 					t.Fatalf("final photo target = %#v", final)
 				}
 				assertEmptyKeyboard(t, final)
+				reassert := mediaCalls[1].payload
+				if got := text(objectOf(reassert["media"])["media"]); got != reassertCardURL(tc.final) {
+					t.Fatalf("reassert photo media = %q, want %q", got, reassertCardURL(tc.final))
+				}
+				if reassert["inline_message_id"] != inlineID {
+					t.Fatalf("reassert photo target = %#v", reassert)
+				}
+				assertEmptyKeyboard(t, reassert)
 				if edits := rt.find("editMessageText"); len(edits) != 0 {
 					t.Fatalf("photo delivery sent unexpected rich edits: %#v", edits)
 				}
 				return
 			}
 			edits := rt.find("editMessageText")
-			if len(edits) != 1 {
-				t.Fatalf("editMessageText calls = %d, want one final edit with no delayed follow-up", len(edits))
+			if len(edits) != 2 {
+				t.Fatalf("editMessageText calls = %d, want final plus reassert", len(edits))
 			}
 			final := edits[0].payload
 			if final["inline_message_id"] != inlineID || payloadIsProgress(final) {
@@ -435,6 +445,29 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 			}
 			if htmlFooter(placeholder) != htmlFooter(doc) {
 				t.Fatalf("candidate footer %q changed in final %q", htmlFooter(placeholder), htmlFooter(doc))
+			}
+			reassert := edits[1].payload
+			reassertDoc := richHTML(reassert)
+			if reassert["inline_message_id"] != inlineID || payloadIsProgress(reassert) {
+				t.Fatalf("reassert edit = %#v", reassert)
+			}
+			assertEmptyKeyboard(t, reassert)
+			if reassertDoc != reassertHTML(doc) {
+				t.Fatalf("reassert rich card = %q, want card URL marker on %q", reassertDoc, doc)
+			}
+			if !strings.Contains(html.UnescapeString(reassertDoc), `src="`+reassertCardURL(tc.final)+`"`) {
+				t.Fatalf("reassert rich card does not reference formal card %q: %s", tc.final, reassertDoc)
+			}
+			if strings.Contains(html.UnescapeString(reassertDoc), `src="`+tc.thumb+`"`) {
+				t.Fatalf("reassert rich card reused the thumb preview URL %q: %s", tc.thumb, reassertDoc)
+			}
+			if htmlFooter(reassertDoc) != htmlFooter(placeholder) {
+				t.Fatalf("reassert footer %q changed from candidate %q", htmlFooter(reassertDoc), htmlFooter(placeholder))
+			}
+			for _, marker := range []string{"\u2060", "\u200b", "\u200c", "\u200d", "\ufeff"} {
+				if strings.Contains(reassertDoc, marker) {
+					t.Fatalf("reassert rich HTML carries invisible character %q: %s", marker, reassertDoc)
+				}
 			}
 		})
 	}
@@ -572,6 +605,7 @@ func assertEmptyKeyboard(t *testing.T, payload map[string]any) {
 
 func TestDuplicateChosenDoesNotRewriteFinal(t *testing.T) {
 	handler, fake := newTestHandler(t)
+	handler.cfg.InlineReassertDelay = 20 * time.Millisecond
 	chosen := map[string]any{"chosen_inline_result": map[string]any{
 		"result_id": "xpost-s123456", "inline_message_id": "im-dup",
 		"query": "https://x.com/alice/status/123456",
@@ -582,9 +616,10 @@ func TestDuplicateChosenDoesNotRewriteFinal(t *testing.T) {
 	if keyboardEdits := len(fake.find("editMessageReplyMarkup")); keyboardEdits != 0 {
 		t.Fatalf("chosen inline sent %d separate keyboard edits, want none", keyboardEdits)
 	}
+	time.Sleep(120 * time.Millisecond)
 	bodyEdits := len(fake.find("editMessageText"))
-	if bodyEdits != 1 {
-		t.Fatalf("first chosen editMessageText calls = %d, want one final edit", bodyEdits)
+	if bodyEdits != 2 {
+		t.Fatalf("first chosen editMessageText calls = %d, want final plus reassert", bodyEdits)
 	}
 	final := fake.last("editMessageText")
 	if payloadIsProgress(final) {

@@ -90,6 +90,12 @@ type Config struct {
 	// DisableGuestQueries opts out of Telegram Guest Mode
 	// (TELEGRAM_GUEST_QUERIES=0). The zero value keeps guest mode enabled.
 	DisableGuestQueries bool
+	// InlineReassertDelay schedules one delayed edit of a successful inline
+	// final rich/photo message with a distinct, harmless card URL. Telegram
+	// occasionally acknowledges the first edit while the client still shows
+	// the inline placeholder; the distinct second edit forces the client to
+	// apply the final content. Zero disables it (tests).
+	InlineReassertDelay time.Duration
 }
 
 type Handler struct {
@@ -494,6 +500,12 @@ func (h *Handler) cardURL(id string, view model.View) string {
 // used without a full media fold add noFold=1 to link omissions to the source.
 func (h *Handler) telegramCardURL(id string, view model.View) string {
 	return withQuery(h.cardURL(id, view), "telegram=album")
+}
+
+// reassertCardURL builds a distinct URL for the delayed inline reassert. The
+// card handler ignores the parameter and keeps the same cache key and image.
+func reassertCardURL(url string) string {
+	return withQuery(url, "reassert=1")
 }
 
 // telegramThumbURL points the inline preview at the quick thumb card variant
@@ -967,6 +979,10 @@ var errSessionClosed = errors.New("delivery session closed")
 // the result.
 const progressEditTimeout = 2 * time.Second
 
+// inlineReassertTimeout bounds the delayed confirmation edit after a final
+// inline rich or photo message has already succeeded.
+const inlineReassertTimeout = 10 * time.Second
+
 // editGate serializes all writes to one Telegram message. Progress edits and
 // final edits take the same write lock, so a final edit cannot race an older
 // progress edit. finalizing is set before the final HTTP call; any progress
@@ -1057,6 +1073,25 @@ func (s *deliverySession) final(ctx context.Context, fn func(context.Context) er
 	return fn(ctx)
 }
 
+// reassert lets the owning session force one more final edit after its final
+// write succeeded. A newer delivery for the same message allocates a new
+// generation and makes this stale session return errSessionClosed.
+func (s *deliverySession) reassert(ctx context.Context, fn func(context.Context) error) error {
+	if s == nil {
+		return fn(ctx)
+	}
+	s.gate.write.Lock()
+	defer s.gate.write.Unlock()
+
+	s.gate.mu.Lock()
+	open := s.gate.generation == s.generation && s.gate.owners > 0 && !s.gate.closed
+	s.gate.mu.Unlock()
+	if !open {
+		return errSessionClosed
+	}
+	return fn(ctx)
+}
+
 // release drops only this delivery's ownership. The gate is removed when the
 // last owner leaves; a stale progress goroutine still holding the pointer sees
 // closed and is rejected. Lock order is h.mu -> gate.mu.
@@ -1091,6 +1126,82 @@ func (h *Handler) editRichForSession(ctx context.Context, session *deliverySessi
 		}
 		return h.editChatRich(editCtx, target.chatID, target.messageID, html)
 	})
+}
+
+// reassertHTML adds a harmless query parameter to export card image URLs so
+// Telegram sees a distinct edit instead of answering "message is not modified".
+// The card handler ignores the parameter and keeps the same cache key and
+// image, and no invisible character enters copyable text. Documents without an
+// export card (articles and cardless fallbacks) are left unchanged.
+func reassertHTML(html string) string {
+	if html == "" || !strings.Contains(html, "/api/card/") {
+		return html
+	}
+	const attr = `src="`
+	var out strings.Builder
+	changed := false
+	rest := html
+	for {
+		index := strings.Index(rest, attr)
+		if index < 0 {
+			out.WriteString(rest)
+			break
+		}
+		start := index + len(attr)
+		end := strings.Index(rest[start:], `"`)
+		if end < 0 {
+			out.WriteString(rest)
+			break
+		}
+		end += start
+		out.WriteString(rest[:start])
+		src := rest[start:end]
+		if strings.Contains(src, "/api/card/") && !strings.Contains(src, "reassert=1") {
+			sep := "?"
+			if strings.Contains(src, "?") {
+				sep = "&amp;"
+			}
+			src += sep + "reassert=1"
+			changed = true
+		}
+		out.WriteString(src)
+		rest = rest[end:]
+	}
+	if !changed {
+		return html
+	}
+	return out.String()
+}
+
+// handoffInlineReassert keeps this delivery session's ownership while one
+// delayed edit re-sends the final inline message with a distinct card URL. A
+// newer delivery for the same inline message gets a newer session generation,
+// so this stale reassert is rejected instead of overwriting it.
+func (h *Handler) handoffInlineReassert(ctx context.Context, session *deliverySession, target deliveryTarget, retry func(context.Context) error) bool {
+	if h.cfg.InlineReassertDelay <= 0 || target.quiet || target.inlineMessageID == "" || retry == nil {
+		return false
+	}
+	delay := h.cfg.InlineReassertDelay
+	base := context.WithoutCancel(ctx)
+	go func() {
+		defer session.release(h)
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		<-timer.C
+		editCtx, cancel := context.WithTimeout(base, inlineReassertTimeout)
+		defer cancel()
+		err := session.reassert(editCtx, retry)
+		switch {
+		case err == nil || isNotModified(err):
+			trace.Log(base, "reassert", "inline final reasserted")
+		case isSessionClosed(err):
+			trace.Log(base, "reassert", "superseded")
+		default:
+			trace.Log(base, "reassert", "failed outcome=%s", botOutcome(0, nil, err))
+			logging.Warn(base, "inline reassert failed", "err", shortErr(err))
+		}
+	}()
+	return true
 }
 
 // finalBudget gives the final send its own deadline. The worker has 240s; keep
@@ -1184,7 +1295,12 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		}
 	}
 	session := h.newSession(key)
-	defer session.release(h)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			session.release(h)
+		}
+	}()
 	success := false
 	defer func() {
 		if !target.quiet {
@@ -1198,6 +1314,8 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		target.kind, targetFlagSuffix(target), len([]rune(target.comment)), target.quiet)
 	started := time.Now()
 	variant, size := -1, 0
+	finalHTML := ""
+	finalPhotoURL := ""
 	logging.Info(ctx, "deliver started", "kind", target.kind, "mode", deliveryMode(target),
 		"flags", targetFlagSuffix(target), "photo", target.photo, "refresh", target.refresh,
 		"quiet", target.quiet, "comment_runes", len([]rune(target.comment)))
@@ -1329,6 +1447,12 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		success = true
 		variant, size = 0, len(html)
 		logging.Debug(ctx, "article only sent", "runes", len([]rune(html)))
+		if variantHTML := reassertHTML(html); variantHTML != html {
+			inlineID := target.inlineMessageID
+			handedOff = h.handoffInlineReassert(ctx, session, target, func(callCtx context.Context) error {
+				return h.editInlineRich(callCtx, inlineID, variantHTML)
+			})
+		}
 		return nil
 	}
 	photoCardURL := h.cardURL(tweet.ID, view)
@@ -1351,6 +1475,12 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 			success = true
 			variant, size = 0, len(photoURL)
 			trace.Log(ctx, "photo", "card sent")
+			if inlineID := target.inlineMessageID; inlineID != "" {
+				retryURL := reassertCardURL(photoURL)
+				handedOff = h.handoffInlineReassert(ctx, session, target, func(callCtx context.Context) error {
+					return h.editPhoto(callCtx, target, retryURL)
+				})
+			}
 			return nil
 		} else {
 			// A cold card endpoint can miss Telegram's fetch deadline. Keep the
@@ -1448,6 +1578,7 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 			trace.Log(ctx, "rich", "variant %d sent: %d bytes", index, len(html))
 			sent = true
 			variant, size = index, len(html)
+			finalHTML = html
 			logging.Debug(ctx, "rich variant sent", "variant", index, "bytes", len(html))
 			break
 		}
@@ -1456,6 +1587,7 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 			trace.Log(ctx, "rich", "variant %d already applied (not modified)", index)
 			sent = true
 			variant, size = index, len(html)
+			finalHTML = html
 			logging.Debug(ctx, "rich variant already applied", "variant", index, "bytes", len(html))
 			break
 		}
@@ -1475,6 +1607,7 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 				if cardErr == nil || isNotModified(cardErr) {
 					sent = true
 					variant, size = -1, len(noFoldURL)
+					finalPhotoURL = noFoldURL
 					trace.Log(ctx, "rich", "card recovery sent after variant %d timeout", index)
 					break
 				}
@@ -1507,6 +1640,7 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 			if editErr == nil || isNotModified(editErr) {
 				trace.Log(ctx, "rich", "variant %d sent after rate limit", index)
 				variant, size = index, len(html)
+				finalHTML = html
 				sent = true
 				break
 			}
@@ -1526,6 +1660,19 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		return editErr
 	}
 	success = true
+	if variantHTML := reassertHTML(finalHTML); variantHTML != finalHTML {
+		inlineID := target.inlineMessageID
+		handedOff = h.handoffInlineReassert(ctx, session, target, func(callCtx context.Context) error {
+			return h.editInlineRich(callCtx, inlineID, variantHTML)
+		})
+	} else if finalPhotoURL != "" {
+		if inlineID := target.inlineMessageID; inlineID != "" {
+			retryURL := reassertCardURL(finalPhotoURL)
+			handedOff = h.handoffInlineReassert(ctx, session, target, func(callCtx context.Context) error {
+				return h.editPhoto(callCtx, target, retryURL)
+			})
+		}
+	}
 	return nil
 }
 

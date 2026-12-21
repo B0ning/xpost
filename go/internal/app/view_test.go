@@ -89,19 +89,22 @@ func TestCardKeySeparatesTelegramAlbumCardKey(t *testing.T) {
 
 func TestRequestCardPolicy(t *testing.T) {
 	for query, want := range map[string]cardPolicy{
-		"":                                 webCard,
-		"?noFold=1":                        webCard,
-		"?telegram=album":                  telegramFold,
-		"?telegram=album&noFold=1":         telegramNoFold,
-		"?telegram=fallback":               webCard,
-		"?telegram=first":                  webCard,
-		"?telegram=1":                      webCard,
-		"?telegram=unknown":                webCard,
-		"?thumb=1":                         thumbCard,
-		"?telegram=fallback&thumb=1":       thumbCard,
-		"?telegram=album&thumb=1":          telegramThumb,
-		"?telegram=album&noFold=1&thumb=1": telegramNoFoldThumb,
-		"?telegram=album&thumb=0":          telegramFold,
+		"":                                   webCard,
+		"?noFold=1":                          webCard,
+		"?telegram=album":                    telegramFold,
+		"?telegram=album&noFold=1":           telegramNoFold,
+		"?telegram=fallback":                 webCard,
+		"?telegram=first":                    webCard,
+		"?telegram=1":                        webCard,
+		"?telegram=unknown":                  webCard,
+		"?thumb=1":                           thumbCard,
+		"?telegram=fallback&thumb=1":         thumbCard,
+		"?telegram=album&thumb=1":            telegramThumb,
+		"?telegram=album&noFold=1&thumb=1":   telegramNoFoldThumb,
+		"?telegram=album&thumb=0":            telegramFold,
+		"?telegram=album&reassert=1":         telegramFold,
+		"?telegram=album&thumb=1&reassert=1": telegramThumb,
+		"?thumb=1&reassert=1":                thumbCard,
 	} {
 		r := httptest.NewRequest("GET", "/api/card/123"+query, nil)
 		if got := requestCardPolicy(r); got != want {
