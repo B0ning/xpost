@@ -3,6 +3,7 @@ package telegram
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -255,6 +256,36 @@ func TestDisableGuestQueriesSkipsUpdatesAndWebhookSubscription(t *testing.T) {
 	rt.mu.Unlock()
 	if after != before {
 		t.Fatalf("disabled guest update made %d API call(s): %#v", after-before, guestCallsFromRoundTrip(rt))
+	}
+}
+
+func TestGuestErrorSummarySanitizesAPIDetails(t *testing.T) {
+	const token = "987654321:AAFakeGuestSummaryToken"
+	handler := New(Config{Token: token}, nil)
+	if got := handler.GuestErrorSummary(nil); got != "" {
+		t.Fatalf("GuestErrorSummary(nil) = %q, want empty", got)
+	}
+	apiErr := &apiError{
+		method: "setMySettings", status: http.StatusBadRequest,
+		description: "Bad Request: rejected https://api.telegram.org/bot" + token + "/setMySettings secret=" + token,
+	}
+	got := handler.GuestErrorSummary(apiErr)
+	for _, want := range []string{"api_error status=400", "Bad Request: rejected", "[url]", "[redacted]"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("GuestErrorSummary(apiError) = %q, want %q", got, want)
+		}
+	}
+	for _, forbidden := range []string{token, "https://", "/bot987654321"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("GuestErrorSummary(apiError) leaked %q: %q", forbidden, got)
+		}
+	}
+	transport := handler.GuestErrorSummary(errors.New("Post https://api.telegram.org/bot" + token + "/setMySettings: refused"))
+	if transport != "outcome=transport_error" || strings.Contains(transport, token) {
+		t.Fatalf("GuestErrorSummary(transport) = %q", transport)
+	}
+	if got := handler.GuestErrorSummary(context.DeadlineExceeded); got != "outcome=timeout" {
+		t.Fatalf("GuestErrorSummary(deadline) = %q", got)
 	}
 }
 

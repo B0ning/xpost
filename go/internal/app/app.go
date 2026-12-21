@@ -628,15 +628,22 @@ func (s *server) configureGuestQueries(tg *telegram.Handler, ctx context.Context
 		s.setGuestStatus("disabled")
 		return
 	}
+	supported, err := tg.GuestQueriesSupported(ctx)
+	if err != nil {
+		logging.Warn(ctx, "telegram guest capability check failed", "error", tg.GuestErrorSummary(err))
+	} else if supported {
+		s.setGuestStatus("enabled")
+		return
+	}
 	if err := tg.EnableGuestQueries(ctx); err != nil {
 		s.setGuestState("failed", "telegram_guest_failed")
-		logging.Warn(ctx, "telegram guest enable failed")
+		logging.Warn(ctx, "telegram guest enable failed", "error", tg.GuestErrorSummary(err))
 		return
 	}
 	s.setGuestStatus("enabled")
-	supported, err := tg.GuestQueriesSupported(ctx)
+	supported, err = tg.GuestQueriesSupported(ctx)
 	if err != nil {
-		logging.Warn(ctx, "telegram guest capability check failed")
+		logging.Warn(ctx, "telegram guest capability check failed", "error", tg.GuestErrorSummary(err))
 		return
 	}
 	if !supported {
