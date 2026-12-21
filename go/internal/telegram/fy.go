@@ -15,6 +15,7 @@ import (
 	"xpost/internal/logging"
 	"xpost/internal/rich"
 	"xpost/internal/trace"
+	"xpost/internal/translate"
 )
 
 const (
@@ -294,7 +295,8 @@ func (h *Handler) answerTextTranslateInline(ctx context.Context, inline map[stri
 		})
 	}
 	if !h.fyLimiter.Allowed(updateUserKey(inline)) {
-		trace.Log(ctx, "fy", "inline rate limited")
+		trace.Log(ctx, "fy", "inline rate limited reason=rate_limited")
+		logging.Warn(ctx, "text translate rate limited", "lane", "inline", "reason", "rate_limited")
 		return h.answerInline(ctx, queryID, []any{
 			textTranslateHintResult("xpost-t-limited", textTranslateNeedsYourText, textTranslateRateLimited, textTranslateRateLimited),
 		})
@@ -349,13 +351,15 @@ func (h *Handler) handleChosenTextTranslate(ctx context.Context, chosen map[stri
 	ctx, traceID := h.ensureTrace(ctx)
 
 	if !h.fyLimiter.Allow(updateUserKey(chosen)) {
-		trace.Log(ctx, "fy", "chosen rate limited")
+		trace.Log(ctx, "fy", "chosen rate limited reason=rate_limited")
+		logging.Warn(ctx, "text translate rate limited", "lane", "chosen", "reason", "rate_limited")
 		err := h.editTextTranslateFailure(ctx, inlineMessageID, textTranslateRateLimited, traceID)
 		delivered = err == nil || isNotModified(err)
 		return err
 	}
 	if h.svc == nil || h.svc.Translator() == nil {
-		trace.Log(ctx, "fy", "translator unavailable")
+		trace.Log(ctx, "fy", "translator unavailable reason=translator_unavailable")
+		logging.Warn(ctx, "text translate unavailable", "lane", "chosen", "reason", "translator_unavailable")
 		err := h.editTextTranslateFailure(ctx, inlineMessageID, textTranslateFailed, traceID)
 		delivered = err == nil || isNotModified(err)
 		return err
@@ -373,8 +377,9 @@ func (h *Handler) handleChosenTextTranslate(ctx context.Context, chosen map[stri
 		return h.svc.Translator().Translate(ctx, target.textSource)
 	}()
 	if translateErr != nil || strings.TrimSpace(translated) == "" {
-		trace.Log(ctx, "fy", "translate failed")
-		logging.Warn(ctx, "text translate failed")
+		reason, errorClass := translateFailureFields(translateErr, translated)
+		trace.Log(ctx, "fy", "translate failed reason=%s error_class=%s", reason, errorClass)
+		logging.Warn(ctx, "text translate failed", "lane", "chosen", "reason", reason, "error_class", errorClass)
 		err := h.editTextTranslateFailure(ctx, inlineMessageID, textTranslateFailed, traceID)
 		delivered = err == nil || isNotModified(err)
 		return err
@@ -382,19 +387,101 @@ func (h *Handler) handleChosenTextTranslate(ctx context.Context, chosen map[stri
 
 	richDocument := rich.BuildTextTranslation(target.textSource, translated)
 	if len(richDocument) > maxRichBytes || len([]rune(richDocument)) > maxRichChars {
-		trace.Log(ctx, "fy", "rich output over budget")
+		logRichOverBudget(ctx, "chosen", richDocument)
 		richDocument = ""
 	}
 	plain := rich.BuildTextTranslationPlain(target.textSource, translated)
 	editErr := h.editTextTranslateFinal(ctx, inlineMessageID, richDocument, plain)
 	delivered = editErr == nil || isNotModified(editErr)
 	if editErr != nil {
-		trace.Log(ctx, "fy", "edit failed")
-		logging.Warn(ctx, "text translate edit failed")
+		errorClass := translateEditErrorClass(editErr)
+		trace.Log(ctx, "fy", "edit failed reason=edit_failed error_class=%s", errorClass)
+		logging.Warn(ctx, "text translate edit failed", "lane", "chosen", "reason", "edit_failed", "error_class", errorClass)
 		return editErr
 	}
 	trace.Log(ctx, "fy", "delivered")
 	return nil
+}
+
+func logRichOverBudget(ctx context.Context, lane, document string) {
+	bytesLen := len(document)
+	runesLen := len([]rune(document))
+	trace.Log(ctx, "fy", "rich output over budget reason=rich_over_budget lane=%s bytes=%d runes=%d", lane, bytesLen, runesLen)
+	logging.Warn(ctx, "text translate rich over budget", "lane", lane, "reason", "rich_over_budget",
+		"bytes", bytesLen, "runes", runesLen)
+}
+
+// translateFailureFields maps a translation error to fixed labels without
+// exposing provider responses, URLs or post text.
+func translateFailureFields(err error, translated string) (reason, errorClass string) {
+	if err == nil {
+		if strings.TrimSpace(translated) == "" {
+			return "empty_output", "empty_output"
+		}
+		return "completed", "none"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "translate_failed", "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "translate_failed", "canceled"
+	}
+	if errors.Is(err, translate.ErrAllProvidersFailed) {
+		return "translate_failed", summaryErrorClass(err.Error())
+	}
+	return "translate_failed", "other"
+}
+
+func summaryErrorClass(summary string) string {
+	allowed := make(map[string]bool, len(translate.FailureClasses()))
+	for _, class := range translate.FailureClasses() {
+		allowed[class] = true
+	}
+	found := ""
+	for _, field := range strings.Fields(summary) {
+		value, ok := strings.CutPrefix(field, "error_class=")
+		if !ok {
+			continue
+		}
+		value = strings.TrimRight(value, ";,")
+		if allowed[value] {
+			found = value
+		}
+	}
+	if found == "" {
+		return "all_providers_failed"
+	}
+	return found
+}
+
+// translateEditErrorClass classifies Telegram edit errors without logging the
+// raw API description.
+func translateEditErrorClass(err error) string {
+	if err == nil {
+		return "none"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	var api *apiError
+	if errors.As(err, &api) {
+		switch {
+		case api.status == http.StatusTooManyRequests:
+			return "rate_limited"
+		case api.status == http.StatusBadRequest:
+			return "bad_request"
+		case api.status == http.StatusUnauthorized || api.status == http.StatusForbidden:
+			return "auth"
+		case api.status >= 500:
+			return "telegram_server_error"
+		default:
+			return "telegram_api_error"
+		}
+	}
+	return "telegram_error"
 }
 
 func waitTextTranslate(ctx context.Context, wait time.Duration) bool {
@@ -562,12 +649,14 @@ func (h *Handler) handleMessageTranslate(ctx context.Context, chatID, replyTo, u
 		return nil
 	}
 	if h.svc == nil || h.svc.Translator() == nil {
-		trace.Log(ctx, "fy", "translator unavailable")
+		trace.Log(ctx, "fy", "translator unavailable reason=translator_unavailable")
+		logging.Warn(ctx, "text translate unavailable", "lane", "chat", "reason", "translator_unavailable")
 		_, err := h.sendMessage(ctx, chatID, replyTo, textTranslateFailed)
 		return err
 	}
 	if !h.fyLimiter.Allow(userKey) {
-		trace.Log(ctx, "fy", "chat rate limited")
+		trace.Log(ctx, "fy", "chat rate limited reason=rate_limited")
+		logging.Warn(ctx, "text translate rate limited", "lane", "chat", "reason", "rate_limited")
 		_, err := h.sendMessage(ctx, chatID, replyTo, textTranslateRateLimited)
 		return err
 	}
@@ -580,8 +669,12 @@ func (h *Handler) handleMessageTranslate(ctx context.Context, chatID, replyTo, u
 	placeholder, err := h.sendRich(ctx, chatID, replyTo, progressHTML(style, 0.12, "", traceID))
 	placeholderID := text(placeholder["message_id"])
 	if err != nil || placeholderID == "" {
-		trace.Log(ctx, "fy", "chat placeholder rich failed; trying text")
-		logging.Warn(ctx, "text translate placeholder failed")
+		errorClass := "empty_placeholder"
+		if err != nil {
+			errorClass = translateEditErrorClass(err)
+		}
+		trace.Log(ctx, "fy", "chat placeholder rich failed; trying text reason=placeholder_failed error_class=%s", errorClass)
+		logging.Warn(ctx, "text translate placeholder failed", "lane", "chat", "reason", "placeholder_failed", "error_class", errorClass)
 		placeholder, err = h.sendMessage(ctx, chatID, replyTo, textTranslateChatWait)
 		if err != nil {
 			return err
@@ -603,20 +696,22 @@ func (h *Handler) handleMessageTranslate(ctx context.Context, chatID, replyTo, u
 		return h.svc.Translator().Translate(ctx, source)
 	}()
 	if translateErr != nil || strings.TrimSpace(translated) == "" {
-		trace.Log(ctx, "fy", "translate failed")
-		logging.Warn(ctx, "text translate failed")
+		reason, errorClass := translateFailureFields(translateErr, translated)
+		trace.Log(ctx, "fy", "translate failed reason=%s error_class=%s", reason, errorClass)
+		logging.Warn(ctx, "text translate failed", "lane", "chat", "reason", reason, "error_class", errorClass)
 		return h.editChatTextTranslateFailure(ctx, chatID, placeholderID, textTranslateFailed, traceID)
 	}
 	richDocument := rich.BuildTextTranslation(source, translated)
 	if len(richDocument) > maxRichBytes || len([]rune(richDocument)) > maxRichChars {
-		trace.Log(ctx, "fy", "rich output over budget")
+		logRichOverBudget(ctx, "chat", richDocument)
 		richDocument = ""
 	}
 	plain := rich.BuildTextTranslationPlain(source, translated)
 	editErr := h.editChatTextTranslateFinal(ctx, chatID, placeholderID, richDocument, plain)
 	if editErr != nil {
-		trace.Log(ctx, "fy", "edit failed")
-		logging.Warn(ctx, "text translate edit failed")
+		errorClass := translateEditErrorClass(editErr)
+		trace.Log(ctx, "fy", "edit failed reason=edit_failed error_class=%s", errorClass)
+		logging.Warn(ctx, "text translate edit failed", "lane", "chat", "reason", "edit_failed", "error_class", errorClass)
 		return editErr
 	}
 	trace.Log(ctx, "fy", "delivered")

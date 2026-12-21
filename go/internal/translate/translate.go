@@ -393,40 +393,78 @@ func (t *Translator) chatProvider(ctx context.Context, entry chainCandidate, tex
 		return "", &invalidResponseError{}
 	}
 	if len(result.Choices) == 0 {
-		return "", &outputValidationError{reason: "empty translation"}
+		return "", rejectTranslationOutput(ctx, validationCodeEmptyTranslation, "empty translation", text, "", len(urls))
 	}
 	output := strings.TrimSpace(result.Choices[0].Message.Content)
 	if output == "" {
-		return "", &outputValidationError{reason: "empty translation"}
+		return "", rejectTranslationOutput(ctx, validationCodeEmptyTranslation, "empty translation", text, "", len(urls))
 	}
 	if strings.Contains(output, "翻译引擎") || strings.Contains(output, "只输出译文") || strings.Contains(output, "逐句对照") {
-		return "", &outputValidationError{reason: "prompt echo rejected"}
+		return "", rejectTranslationOutput(ctx, validationCodePromptEcho, "prompt echo rejected", text, output, len(urls))
 	}
 	restored, err := restoreURLs(output, urls)
 	if err != nil {
+		code := "url_placeholder"
+		var validation *outputValidationError
+		if errors.As(err, &validation) {
+			code = validation.safeCode()
+		}
+		logOutputRejected(ctx, code, text, output, len(urls))
 		return "", err
 	}
 	output = restored
 	if len([]rune(output)) > maxInt(4000, len([]rune(text))*6) {
-		return "", &outputValidationError{reason: "translation too long"}
+		return "", rejectTranslationOutput(ctx, validationCodeTooLong, "translation too long", text, output, len(urls))
 	}
 	// A translation shown next to its source must actually be in Chinese. The
 	// upstream model sometimes echoes English back (or only annotates a term),
 	// which produced a duplicate English block labelled 翻译.
 	if !isTranslation(text, output) {
-		// The rejected output is post text; record only its size, never content.
-		trace.LogPrivate(ctx, "translate", "rejected non-Chinese output runes=%d", len([]rune(output)))
-		return "", &outputValidationError{reason: "translation not in Chinese"}
+		return "", rejectTranslationOutput(ctx, validationCodeNotChinese, "translation not in Chinese", text, output, len(urls))
 	}
 	return output, nil
+}
+
+// rejectTranslationOutput records only fixed codes and sizes, never the source,
+// output or URL text, then returns the validation error unchanged.
+func rejectTranslationOutput(ctx context.Context, code, reason, source, output string, urls int) error {
+	logOutputRejected(ctx, code, source, output, urls)
+	return &outputValidationError{reason: reason, code: code}
+}
+
+func logOutputRejected(ctx context.Context, code, source, output string, urls int) {
+	sourceRunes := len([]rune(source))
+	outputRunes := len([]rune(output))
+	han := hanCount(output)
+	needHan := translationNeedHan(source)
+	trace.Log(ctx, "translate", "output_rejected code=%s source_runes=%d output_runes=%d han=%d need_han=%d urls=%d",
+		code, sourceRunes, outputRunes, han, needHan, urls)
+	logging.Warn(ctx, "translate output rejected",
+		"code", code,
+		"source_runes", sourceRunes,
+		"output_runes", outputRunes,
+		"han", han,
+		"need_han", needHan,
+		"urls", urls,
+	)
 }
 
 // isTranslation rejects outputs that are not a Chinese rendering of the source.
 // CJK sources are exempt: Japanese and Korean posts may legitimately translate
 // into Chinese that keeps kana or hangul names.
 func isTranslation(source, output string) bool {
-	if hanCount(source) > 0 {
+	need := translationNeedHan(source)
+	if need == 0 {
 		return true
+	}
+	return hanCount(output) >= need
+}
+
+// translationNeedHan returns the Han characters a translation must contain, or
+// zero when the source needs no script validation.
+func translationNeedHan(source string) int {
+	if hanCount(source) > 0 {
+		return 0
 	}
 	// Links dominate short posts ("OpenMouse Desktop 1.0.0 is out!\n\nhttps://…")
 	// and used to inflate the requirement past the Han characters of a correct
@@ -437,16 +475,16 @@ func isTranslation(source, output string) bool {
 	trimmed := strings.TrimSpace(prose)
 	sourceLength := len([]rune(trimmed))
 	if sourceLength == 0 {
-		return true
+		return 0
 	}
 	// A single character has no translation to validate; the provider may
 	// legitimately return it unchanged.
 	if sourceLength == 1 {
-		return true
+		return 0
 	}
 	// Numbers, emoji, punctuation and symbols translate to themselves.
 	if !containsLetter(trimmed) {
-		return true
+		return 0
 	}
 	// Chinese is far denser than English, so a good translation runs about a
 	// third of the source length. Demand at least an eighth in Han characters,
@@ -457,7 +495,7 @@ func isTranslation(source, output string) bool {
 	if need < 1 {
 		need = 1
 	}
-	return hanCount(output) >= need
+	return need
 }
 
 func containsLetter(value string) bool {
@@ -515,4 +553,3 @@ func durationEnv(key string, fallback time.Duration) time.Duration {
 	}
 	return fallback
 }
-

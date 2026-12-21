@@ -205,7 +205,7 @@ curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
 - Go 使用 `log/slog` 单进程日志，stdout 每行一条 JSON（`LOG_FORMAT=text` 时文本）。`LOG_LEVEL` 控制级别。
 - 带追踪上下文的日志包含 `trace_id`，与 Telegram 消息 footer 的 `#<8位追踪码>` 和 `/api/trace/{id}` 对应。
 - HTTP 访问日志仅记录 `method`、`path`、`status`、`duration_ms`（仅 `/api/*` 和 `/tg/webhook`），不记录 query；Telegram 日志不记录正文/链接。
-- 日志脱敏：已注册 secret（管理员密码、Provider key 等）、`/bot<token>` 片段和 `Bearer ...`；翻译 Provider 尝试日志只记录组/Provider 名、attempt、`error_class`、耗时、outcome/fallback，不含正文或密钥。
+- 日志脱敏：已注册 secret（管理员密码、Provider key 等）、`/bot<token>` 片段和 `Bearer ...`；翻译 Provider 尝试日志只记录组/Provider 名、attempt、`error_class`/`error_detail`（如 `http_status=503`、`validation=not_chinese`、`invalid_response`、`timeout`、`canceled`、`network`）、耗时、outcome/fallback，不含正文或密钥；输出校验拒绝额外记录 `translate output rejected`（`code`/`source_runes`/`output_runes`/`han`/`need_han`/`urls`）及 `translate` 事件 `output_rejected`。`fy` 翻译失败/限流/编辑失败等日志与 trace 只带 `lane`/`reason`/`error_class` 等固定标签。管理页 Provider 保存/测试/模型拉取成功记录 `provider_id`/`revision`/`model_count`/`duration_ms`，草稿校验失败记录 `provider_id`/`code`/`category`/`problem_count`，均不含 Base URL 或 API key。
 
 ### 缓存与清理
 
@@ -228,7 +228,7 @@ curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
 | 群回复 @BOT 无反应（Bot 不在群内 / Guest Mode） | 前提：Bot 必须绑定 active 且未封禁的 Fragment 用户名（在 fragment.com 获取/分配给 Bot，可能一次性费用）；绑定后在 BotFather Mini App → Bot Settings → Guest Mode 开启，或重启/重新部署触发启动 `getMe`/`setMySettings` 检测（手动开启后也需重启）。未绑定时 BotFather 与启动 `setMySettings` 返回错误“Guest Mode requires an active, unbanned Fragment username assigned to this bot.”，`/api/health.telegramGuest=failed` 且 degraded 原因 `telegram_guest_failed`（日志含脱敏 API `status`/`description`），但不影响 inline/member/其他功能且 `ready` 不变。启动会先以独立 `getMe` 预检 `supports_guest_queries`（已开启时直接 `enabled`，不再调用 `setMySettings`），未开启才调用 `setMySettings` 并在成功后复核；查看 `/api/health.telegramGuest`（`enabled` 正常，`failed` 查看 `telegram_guest_failed` 与启动告警中的脱敏 API `status`/`description`，`disabled` 检查 `TELEGRAM_GUEST_QUERIES` 或 `getMe.supports_guest_queries`）。替代方案：inline 模式（任意聊天 `@bot <X链接>` 选结果，无需入群）或把 Bot 拉进群并关闭隐私模式/设为管理员后用 member 回复触发。`getWebhookInfo.allowed_updates` 必须含 `guest_message`；内容保护（content protection）群不会产生 guest 事件；触发消息必须显式 @BOT，且被回复消息为同聊天纯文字并恰好一个受支持 X 链接；能力核对独立于 `TELEGRAM_BOT_USERNAME`；`answerGuestQuery` 过期/失败不会重试，也不会 fallback 到 `sendMessage` |
 | chosen 后不编辑 | webhook `allowed_updates` 缺少 `chosen_inline_result`；查看 `/api/trace/{id}` 的 `bot.call` |
 | 翻译走旧 `TRANSLATE_*` 而非管理页配置 | 未配置管理员口令或 `PROVIDER_CONFIG_KEY`/store 打开失败；查看 `/admin/api/session` 的 `persistence` 与 `/api/health` |
-| 翻译全部失败（`all_providers_failed`） | 查看 `/api/trace/{id}` 中 `translate` 事件的 attempts/error_class/fallback，或管理页“整链测试”；检查启用分组/Provider、密钥、Base URL、冷却与超时 |
+| 翻译全部失败（`all_providers_failed`） | 查看 `/api/trace/{id}` 中 `translate` 事件的 attempts/`error_class`/`error_detail`/fallback（`output_rejected` 显示校验拒绝的固定 `code` 与计数），或管理页“整链测试”；检查启用分组/Provider、密钥、Base URL、冷却与超时 |
 | inline `fy`/X 选中后不编辑 | BotFather 开启 inline 模式（`/setinline`）与 inline feedback（`/setinlinefeedback`），否则收不到 `chosen_inline_result`；确认 `fyTranslate`/chosen 队列未满并查看 `/api/trace/{id}` |
 | 配置保存后旧译文/旧 Full 仍出现 | 确认 Provider revision 已递增；设计上 revision 变更会清空/取消旧 flight，结果不缓存旧版本 |
 | `/api/card` 404/502/503/504 | 404=推文不存在/不可见；502=渲染或上游失败；503=客户端取消；504=`CARD_TIMEOUT_MS` 预算耗尽或槽位等待超时；先看 `cardReady`/字体路径与日志 |
