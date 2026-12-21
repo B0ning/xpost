@@ -49,9 +49,23 @@ func TestIsTranslationShortSources(t *testing.T) {
 			t.Errorf("isTranslation(%q, %q) = false, want true", tc.source, tc.output)
 		}
 	}
-	reject := []struct{ source, output string }{
+	// Brand and proper-noun snippets returned verbatim are acceptable short
+	// sources; long English echoes must still be rejected.
+	echoes := []struct{ source, output string }{
 		{"foo", "foo"},
+		{"xpost", "xpost"},
+		{"OpenAI GPT", "OpenAI GPT"},
+		{"  OpenAI GPT  ", "OpenAI GPT"},
 		{"hello world", "hello world"},
+	}
+	for _, tc := range echoes {
+		if !isTranslation(tc.source, tc.output) {
+			t.Errorf("isTranslation(%q, %q) = false, want true", tc.source, tc.output)
+		}
+	}
+	reject := []struct{ source, output string }{
+		{strings.Repeat("word ", 7), strings.Repeat("word ", 7)},
+		{"slop research existed before ai. those pi's would have phd student armies writing papers.", "slop research existed before ai. those pi's would have phd student armies writing papers."},
 	}
 	for _, tc := range reject {
 		if isTranslation(tc.source, tc.output) {
@@ -181,5 +195,191 @@ func TestShouldTranslateIgnoresMetadata(t *testing.T) {
 		if got := ShouldTranslate(tc.text, "ja"); got != tc.want {
 			t.Errorf("ShouldTranslate(%q, %q) = %v, want %v", tc.text, "ja", got, tc.want)
 		}
+	}
+}
+
+func TestIsTranslationEchoLengthBoundary(t *testing.T) {
+	for _, length := range []int{2, 5, 15, 16, 31, 32} {
+		source := strings.Repeat("a", length)
+		if !isTranslation(source, source) {
+			t.Fatalf("echo of %d-rune source must be accepted", length)
+		}
+	}
+	for _, length := range []int{33, 40, 79} {
+		source := strings.Repeat("a", length)
+		if isTranslation(source, source) {
+			t.Fatalf("echo of %d-rune source must be rejected", length)
+		}
+	}
+	spaced := "  " + strings.Repeat("b", 32) + "\n"
+	if !isTranslation(spaced, strings.Repeat("b", 32)) {
+		t.Fatal("trimmed 32-rune echo must be accepted")
+	}
+	if !isTranslation("hello", "  你好  ") {
+		t.Fatal("translation with outer whitespace must be accepted")
+	}
+
+	// Han requirement is runes/8 with a floor of one: 33/8 = 4, 40/8 = 5.
+	source33 := strings.Repeat("a", 33)
+	if isTranslation(source33, strings.Repeat("汉", 3)) {
+		t.Fatal("33-rune source accepted with 3 Han characters, want at least 4")
+	}
+	if !isTranslation(source33, strings.Repeat("汉", 4)) {
+		t.Fatal("33-rune source rejected with 4 Han characters")
+	}
+	source40 := strings.Repeat("a", 40)
+	if isTranslation(source40, strings.Repeat("汉", 4)) {
+		t.Fatal("40-rune source accepted with 4 Han characters, want at least 5")
+	}
+	if !isTranslation(source40, strings.Repeat("汉", 5)) {
+		t.Fatal("40-rune source rejected with 5 Han characters")
+	}
+}
+
+func TestIsTranslationEdgeInputs(t *testing.T) {
+	cases := []struct {
+		name, source, output string
+		want                 bool
+	}{
+		{"empty source", "", "任意输出", true},
+		{"whitespace source", " \n\t ", "任意输出", true},
+		{"url only", "https://example.com/a", "没有链接", true},
+		{"url only echo", "https://example.com/a", "https://example.com/a", true},
+		{"url plus short prose echo", "https://example.com/a xpost", "https://example.com/a xpost", true},
+		{"url plus short prose translation", "https://example.com/a xpost", "https://example.com/a 品牌", true},
+		{"url trimmed never counts", "https://example.com/a " + strings.Repeat("x", 32), "https://example.com/a " + strings.Repeat("x", 32), true},
+		{"url plus long prose echo rejected", "https://example.com/a " + strings.Repeat("x", 33), "https://example.com/a " + strings.Repeat("x", 33), false},
+		{"long digits translate to themselves", strings.Repeat("1", 40), "随便", true},
+		{"long emoji translate to themselves", strings.Repeat("😀", 40), "different", true},
+		{"punctuation only", "!!!???----", "other", true},
+		{"zero width only", "\u200b\u200d", "x", true},
+		{"combining mark translation", "cafe\u0301", "咖啡", true},
+		{"combining mark short echo", "cafe\u0301", "cafe\u0301", true},
+		{"single char accepted unchanged", "I", "I", true},
+		{"single char output not validated", "I", "x", true},
+		{"eight char output not validated", "12345678", "x", true},
+		{"one Han short source", "water", "水", true},
+		{"one Han greeting", "hi", "嗨", true},
+		{"han source exempt", "你好世界", "hello world", true},
+		{"han source echo", "你好世界", "你好世界", true},
+		{"kana with han source exempt", "これは日本語です", "this is Japanese", true},
+		{"kana short echo", "これはテストです", "これはテストです", true},
+		{"kana translation", "これはテストです", "这是一个测试", true},
+		{"long kana echo rejected", strings.Repeat("あ", 33), strings.Repeat("あ", 33), false},
+		{"long kana accepts four han", strings.Repeat("あ", 33), strings.Repeat("汉", 4), true},
+		{"long kana rejects three han", strings.Repeat("あ", 33), strings.Repeat("汉", 3), false},
+		{"hangul short echo", "안녕하세요", "안녕하세요", true},
+		{"long hangul echo rejected", strings.Repeat("한", 33), strings.Repeat("한", 33), false},
+		{"hangul translation", strings.Repeat("한", 33), strings.Repeat("汉", 4), true},
+		{"cyrillic short echo", "Привет", "Привет", true},
+		{"long cyrillic echo rejected", strings.Repeat("д", 33), strings.Repeat("д", 33), false},
+		{"cyrillic translation", strings.Repeat("д", 33), strings.Repeat("汉", 4), true},
+		{"greek short echo", "Γεια", "Γεια", true},
+		{"long greek echo rejected", strings.Repeat("α", 33), strings.Repeat("α", 33), false},
+		{"greek translation", strings.Repeat("α", 33), strings.Repeat("汉", 4), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isTranslation(tc.source, tc.output); got != tc.want {
+				t.Fatalf("isTranslation(%q, %q) = %v, want %v", tc.source, tc.output, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTranslateOutputValidationReasons(t *testing.T) {
+	cases := []struct {
+		name, source, response, reason string
+	}{
+		{"empty", "hello", "   ", "empty translation"},
+		{"prompt echo", "hello", "只输出译文，不要解释", "prompt echo rejected"},
+		{"too long", "hi", strings.Repeat("汉", 4001), "translation too long"},
+		{"english echo", strings.Repeat("a", 33), strings.Repeat("a", 33), "translation not in Chinese"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writeTranslationJSON(w, tc.response)
+			}))
+			defer server.Close()
+			tr := New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+			_, err := tr.chat(context.Background(), tc.source, false)
+			var validation *outputValidationError
+			if !errors.As(err, &validation) || validation.reason != tc.reason {
+				t.Fatalf("chat error = %v, want %q", err, tc.reason)
+			}
+		})
+	}
+	// Output exactly at the 4000-rune floor is still accepted.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTranslationJSON(w, strings.Repeat("汉", 4000))
+	}))
+	defer server.Close()
+	tr := New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+	got, err := tr.chat(context.Background(), "hi", false)
+	if err != nil || len([]rune(got)) != 4000 {
+		t.Fatalf("4000-rune output: len=%d err=%v", len([]rune(got)), err)
+	}
+}
+
+func TestTranslateURLEchoValidation(t *testing.T) {
+	const url = "https://example.com/a?x=1"
+	cases := []struct {
+		name    string
+		source  string
+		reply   string
+		want    string
+		wantErr string
+	}{
+		{
+			name: "url only echo", source: url, reply: urlPlaceholder(0),
+			want: url,
+		},
+		{
+			name: "url plus short prose echo", source: url + " xpost", reply: urlPlaceholder(0) + " xpost",
+			want: url + " xpost",
+		},
+		{
+			name: "url plus short prose translation", source: url + " xpost", reply: urlPlaceholder(0) + " 品牌",
+			want: url + " 品牌",
+		},
+		{
+			name: "url plus long prose echo rejected", source: url + " " + strings.Repeat("x", 33),
+			reply:   urlPlaceholder(0) + " " + strings.Repeat("x", 33),
+			wantErr: "translation not in Chinese",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				_, user := captureTranslationMessages(r)
+				if strings.Contains(user, "https://example.com") {
+					t.Errorf("provider request leaked url: %q", user)
+				}
+				writeTranslationJSON(w, tc.reply)
+			}))
+			defer server.Close()
+			tr := New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+			if tc.wantErr != "" {
+				_, err := tr.chat(context.Background(), tc.source, false)
+				var validation *outputValidationError
+				if !errors.As(err, &validation) || validation.reason != tc.wantErr {
+					t.Fatalf("chat error = %v, want %q", err, tc.wantErr)
+				}
+				if calls != 1 {
+					t.Fatalf("provider calls = %d, want 1", calls)
+				}
+				return
+			}
+			got, err := tr.Translate(context.Background(), tc.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("translation = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

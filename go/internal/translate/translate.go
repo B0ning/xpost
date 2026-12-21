@@ -448,6 +448,12 @@ func isTranslation(source, output string) bool {
 	if !containsLetter(trimmed) {
 		return true
 	}
+	// Brand and proper-noun snippets (e.g. "xpost", "OpenAI GPT") have no
+	// Chinese rendering; providers commonly return them unchanged. Accept that
+	// exact echo for short sources only, so long English posts still need Han.
+	if sourceLength <= 32 && strings.TrimSpace(output) == strings.TrimSpace(source) {
+		return true
+	}
 	// Chinese is far denser than English, so a good translation runs about a
 	// third of the source length. Demand at least an eighth in Han characters,
 	// with a floor of one so short words like "water" → "水" pass: enough to
@@ -515,4 +521,3 @@ func durationEnv(key string, fallback time.Duration) time.Duration {
 	}
 	return fallback
 }
-
