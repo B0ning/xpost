@@ -18,6 +18,8 @@ const (
 	messageIgnore messageAction = iota
 	messageHelp
 	messageDirect
+	messageTranslateDirect
+	messageTranslateReply
 	messageReplyParse
 	messageReplyReject
 )
@@ -311,6 +313,14 @@ func (h *Handler) classifyMessage(ctx context.Context, message map[string]any) m
 		plan.action = messageHelp
 		return plan
 	}
+	// `/fy` only works as an explicit reply to a message, in private chats and
+	// groups alike; `/fy@botusername` must target this bot.
+	if h.isTargetedFYReplyCommand(ctx, raw) {
+		if hasReply && plan.chatType != "channel" {
+			plan.action = messageTranslateReply
+		}
+		return plan
+	}
 	isPrivate := plan.chatType == "" || plan.chatType == "private"
 	if hasReply && isPrivate {
 		return classifyReplyTrigger(message, plan)
@@ -329,6 +339,13 @@ func (h *Handler) classifyMessage(ctx context.Context, message map[string]any) m
 	}
 	if _, _, _, ok := directMessageQuery(raw); ok {
 		plan.action = messageDirect
+		return plan
+	}
+	// Private text/caption messages that are neither commands nor valid X
+	// queries translate automatically; unrecognized slash commands and all
+	// group messages stay ignored.
+	if trimmed := strings.TrimSpace(raw); isPrivate && trimmed != "" && !strings.HasPrefix(trimmed, "/") {
+		plan.action = messageTranslateDirect
 	}
 	return plan
 }

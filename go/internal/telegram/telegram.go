@@ -368,7 +368,9 @@ func logUpdateDetail(ctx context.Context, raw map[string]any) {
 func (h *Handler) handleInline(ctx context.Context, inline map[string]any) error {
 	queryID := text(inline["id"])
 	rawQuery := text(inline["query"])
-	if source, fy := parseTextTranslateQuery(rawQuery); fy {
+	// Explicit `fy` keeps its legacy behavior even for links/flags. Without it,
+	// a valid X query must stay on the parse/card lane; anything else is text.
+	if source, translate := textTranslateQuerySource(rawQuery); translate {
 		return h.answerTextTranslateInline(ctx, inline, queryID, rawQuery, source)
 	}
 	raw := strings.TrimSpace(rawQuery)
@@ -797,6 +799,10 @@ func (h *Handler) handleMessage(ctx context.Context, message map[string]any, pla
 			return nil
 		}
 		return h.deliverMessageQuery(ctx, plan.chatID, plan.messageID, query, comment, flags)
+	case messageTranslateDirect:
+		return h.handleMessageTranslateDirect(ctx, message, plan)
+	case messageTranslateReply:
+		return h.handleMessageTranslateReply(ctx, message, plan)
 	case messageReplyParse:
 		// Reply triggers always use the default view and ignore flags in the
 		// trigger message.
@@ -919,7 +925,7 @@ func helpText() string {
 		"",
 		"  -f  不取父帖（father）",
 		"  -s  不取引用子帖（son）",
-		"  -t  仅显示译文（translation）",
+		"  -t  仅显示译文（translation，-T 同义，不区分大小写）",
 		"  -p  只发送图片卡片（photo）",
 		"  -r  跳过缓存重新解析（refresh）",
 		"",
@@ -932,8 +938,12 @@ func helpText() string {
 		"回复一条含单个 X 链接的纯文字消息并 @我（私聊可省略 @），即可解析被回复的消息；",
 		"群/超级群必须显式 @我；Guest Mode 需已开启且 Bot 已绑定 Fragment 用户名，开启后无需入群也能同样解析。",
 		"直接 @我发链接、无回复，或空消息/非 X/多链接/媒体/转发/机器人等不支持的消息会返回统一提示。",
-		"inline 输入 @我 fy <文本> 可翻译为简体中文。",
-		"inline 输入框最多 256 字符，超长评论会被截断，请缩短后再发。",
+		"私聊直接发送或转发的文本/媒体说明（caption）会自动翻译为简体中文，无需加 fy；",
+		"群组里回复一条消息并发送 /fy（或 /fy@bot）即可翻译被回复的文本/说明。",
+		"inline 输入 @我 <文本> 直接翻译为简体中文（fy <文本> 仍兼容）；",
+		"inline 输入 @我 X 链接（可带 -T/-P 等参数，前置/后置均可）仍解析为卡片。",
+		"inline 输入框最多 256 字符，超长评论会被截断，请缩短后再发；",
+		"需要翻译较长文本请私聊发送、转发消息，或回复消息发送 /fy。",
 	}, "\n")
 }
 

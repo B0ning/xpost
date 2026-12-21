@@ -848,10 +848,19 @@ func TestReplyTriggerNonReplyServiceAndPrivateMentionIgnored(t *testing.T) {
 		msg["pinned_message"] = map[string]any{"message_id": "5"}
 		assertReplyIgnored(t, env, map[string]any{"message": msg})
 	})
-	t.Run("private non-reply mention", func(t *testing.T) {
+	t.Run("private non-reply mention translates as plain text", func(t *testing.T) {
 		env := newReplyTestEnv(t)
 		msg := replyMessage("2001", "42", "private", "1001", "@xpost_bot hello")
-		assertReplyIgnored(t, env, map[string]any{"message": msg})
+		if err := env.handler.Handle(context.Background(), map[string]any{"message": msg}); err != nil {
+			t.Fatal(err)
+		}
+		if len(env.fake.find("sendRichMessage")) != 1 || len(env.fake.find("editMessageText")) == 0 {
+			t.Fatalf("private text did not enter translation flow: %#v", env.fake.calls)
+		}
+		if env.translatorProvider.calls.Load() != 1 || env.upstreamHits.Load() != 0 {
+			t.Fatalf("private mention translation calls: translate=%d upstream=%d",
+				env.translatorProvider.calls.Load(), env.upstreamHits.Load())
+		}
 	})
 	t.Run("group non-reply mention", func(t *testing.T) {
 		env := newReplyTestEnv(t)

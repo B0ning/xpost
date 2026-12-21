@@ -212,13 +212,14 @@ func TestTextTranslateInlinePlaceholderAndSyntax(t *testing.T) {
 	}
 
 	// Empty directives are static usage hints, never translation tasks.
-	for _, query := range []string{"fy", "fy   "} {
+	for _, query := range []string{"", "   ", "fy", "fy   "} {
 		hint := inlineFY(t, handler, fake, query, "42")
 		if hint == nil {
 			t.Fatalf("%q returned no usage hint", query)
 		}
 		textBody := text(objectOf(hint["input_message_content"])["message_text"])
-		if !strings.Contains(textBody, "用法：@bot fy 待翻译文本") {
+		if !strings.Contains(textBody, "用法：@bot <文本> 直接翻译") ||
+			!strings.Contains(textBody, "-T/-P") || !strings.Contains(textBody, "/fy") {
 			t.Fatalf("%q hint = %#v", query, hint)
 		}
 		if _, keyboard := hint["reply_markup"]; keyboard {
@@ -226,7 +227,7 @@ func TestTextTranslateInlinePlaceholderAndSyntax(t *testing.T) {
 		}
 	}
 
-	// Non-boundary words stay ordinary invalid inline queries.
+	// Words that merely start with "fy" are now plain text translation inputs.
 	for _, query := range []string{"fyodor", "fylight"} {
 		before := len(fake.find("answerInlineQuery"))
 		inline := map[string]any{"id": "q-" + query, "query": query}
@@ -238,8 +239,12 @@ func TestTextTranslateInlinePlaceholderAndSyntax(t *testing.T) {
 			t.Fatalf("%q did not answer", query)
 		}
 		results, _ := payload["results"].([]any)
-		if len(results) != 0 {
-			t.Fatalf("%q results = %#v, want empty", query, results)
+		if len(results) != 1 {
+			t.Fatalf("%q results = %#v, want one translation candidate", query, results)
+		}
+		candidate := objectOf(results[0])
+		if candidate["title"] != "翻译为中文" || candidate["input_message_content"] == nil {
+			t.Fatalf("%q candidate = %#v", query, candidate)
 		}
 	}
 	if provider.calls.Load() != 0 {
@@ -266,7 +271,9 @@ func TestTextTranslateInlineLengthBoundaries(t *testing.T) {
 			t.Fatalf("%d-char query returned no hint", length)
 		}
 		body := text(objectOf(hint["input_message_content"])["message_text"])
-		if !strings.Contains(body, "文本超过 Telegram inline 256 字符上限，请缩短后重试。") {
+		if !strings.Contains(body, "文本超过 Telegram inline 256 字符上限") ||
+			!strings.Contains(body, "私聊") || !strings.Contains(body, "转发") ||
+			!strings.Contains(body, "/fy") {
 			t.Fatalf("%d-char hint = %#v", length, hint)
 		}
 		if _, keyboard := hint["reply_markup"]; keyboard {

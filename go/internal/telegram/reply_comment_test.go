@@ -83,7 +83,7 @@ func TestHelpCommandListsFlags(t *testing.T) {
 	}
 	sent := fake.last("sendMessage")
 	body, _ := sent["text"].(string)
-	if strings.Contains(body, "-T") || !strings.Contains(body, "-t") ||
+	if !strings.Contains(body, "-T") || !strings.Contains(body, "-t") ||
 		!strings.Contains(body, "-f") || !strings.Contains(body, "-p") || !strings.Contains(body, "-r") {
 		t.Fatalf("help not updated: %#v", sent)
 	}
