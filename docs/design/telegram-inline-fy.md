@@ -90,11 +90,13 @@ sequenceDiagram
 
 ### 5.1 成功样式（固定）
 - **不带导出卡**（不请求 `/api/card`）。
-- Rich Message：译文段落作为可见主体；原文放入 `<details><summary>点击查看原文</summary>原文</details>`。
-- 若 `strings.TrimSpace(translation) == strings.TrimSpace(source)`，只显示一份文本，不再输出重复折叠区。
+- 样式按原文估算显示行数切换（硬换行 + 自动换行；每行约 22 个全角/汉字或 44 个半角字符保守估计，≤5 行走 C、>5 行走 B）：
+  - **短原文 ≤5 行 → 样式 C（双语完整展开）**：`<p><b>译文</b></p>` + 译文段落 + `<hr/>` + `<p><b>原文</b></p>` + 原文段落；译文/原文标签保留，不折叠。5 行时约 5 行译文 + 5 行原文 + 2 行标签 ≈ 12 行，不显著拉长聊天气泡。
+  - **长原文 >5 行 → 样式 B**：译文段落直接显示（无“译文”标签）；原文放入 `<details><summary>原文（<源语言>）</summary>原文</details>`。`<源语言>` 由 whatlanggo v1.0.1 + 脚本/短文本回退按原文检测，使用语言本地写法（English/日本語/한국어/Français/Deutsch/Español/Русский/中文 等）；完全无法判定时 summary 为 `原文`。
+- 若 `strings.TrimSpace(translation) == strings.TrimSpace(source)`，只显示一份文本，不加标签、不折叠。
 - 无 via 链接；**成功不显示 `#trace`**；不使用切换原文按钮（`<details>` 原生展开即可）。
-- 转义/分段复用 `rich.formattedLines` 风格（HTML 转义、CJK 空格、保留段落/换行）。渲染前同时限制 rune 数与 HTML 字节（沿用 `maxRichBytes`/`maxRichChars` 思路）；超限截断并标注，不发送超限 Rich。
-- Rich 被 Telegram 拒绝（400 结构/体积）时降级为普通 `sendMessage`/`editMessageText` 文本：译文 + `原文：` + 原文；清空键盘；不要卡在进度占位。
+- 转义/分段复用 `rich.formattedLines` 风格（HTML 转义、CJK 空格、保留段落/换行）。渲染前同时限制 rune 数与 HTML 字节（沿用 `maxRichBytes`/`maxRichChars` 思路）；超限截断并标注，不发送超限 Rich；C/B 样式与预算/截断逻辑保持一致。
+- Rich 被 Telegram 拒绝（400 结构/体积）时降级为普通 `sendMessage`/`editMessageText` 文本：短原文为 `译文：` + 译文 + `原文：` + 原文，长原文为 译文 + `原文（<源语言>）：` + 原文（无法判定语言时 `原文：`）；清空键盘；不要卡在进度占位。
 - 标题/description 建议：占位 Article title `翻译为中文`，description `发送后自动翻译为中文`；不显示正文预览以免泄露内容到 inline 列表截图。
 
 ### 5.2 失败样式
@@ -115,14 +117,14 @@ sequenceDiagram
 ### 7.1 Go 单测（`go/internal/telegram`、`go/internal/rich`、`go/internal/app`）
 - 语法表：大小写、空白/换行、空文本、`fyodor`、`fy -f`、`fy 123456`、`fy x.com 链接`、长度 255/256/257、截断提示不调用 Translator。
 - `handleInline`：立即 `answerInlineQuery`，断言 Translator 调用次数为 0；占位带临时键盘；`cache_time:0`/`is_personal:true`。
-- `handleChosen`：正确解析源文本并调用 Translator 一次；最终 `editMessageText` 含 `<details><summary>点击查看原文</summary>`，清空键盘；成功无 via/#trace；原文=译文只显示一份；Rich 拒绝时降级纯文本。
+- `handleChosen`：正确解析源文本并调用 Translator 一次；短原文最终 `editMessageText` 为样式 C（`<p><b>译文</b></p>` + 译文 + `<hr/>` + `<p><b>原文</b></p>` + 原文），长原文为样式 B（`<details><summary>原文（<源语言>）</summary>`），清空键盘；成功无 via/#trace；原文=译文只显示一份；Rich 拒绝时降级纯文本（短 `译文：`/`原文：`，长 `原文（<源语言>）：`）。
 - 翻译失败/超时/全链失败：固定错误、无原文/key、可选 #trace；不写缓存。
 - 限流：per-user 超限不调用 Provider；重启/不同用户桶隔离；配置默认值测试。
 - 队列隔离：分别填满 `chosen` 队列与 `fyTranslate` 队列，验证均不阻塞对方（`chosen` 2/32 满时 `fy` chosen 仍能通过 `queueFor` 路由并完成；`fyTranslate` 满时 X chosen 仍能入队/处理且 `fy` webhook 返回 503）；同时验证慢 `fy` 不阻塞 inline/fast 队列；翻译队列取消/240s deadline；revision 变更旧结果丢弃（复用 Translator 测试）。
 - 回归：现有 X inline/链接/flags/chosen/callback/进度/去重测试全部保持通过；`telegram_test.go`、`progress_delivery_test.go`、`reply_comment_test.go`。
 
 ### 7.2 手工/真实客户端验收（线上或测试 bot）
-- `@bot fy Hello world` 选中后出现译文 + “点击查看原文”，无卡片、无 via/#trace。
+- `@bot fy Hello world` 选中后按样式 C 展开译文与原文双标签；长原文选中后按样式 B 显示译文 + 折叠标题“原文（源语言）”（无法判定时为“原文”）；无卡片、无 via/#trace。
 - 空 `fy`、256 字符截断、Provider 失败、限流提示、BotFather inline feedback 关闭时的行为符合文档。
 - 检查 `/api/trace/{id}` 与日志无原文/key 泄漏。
 

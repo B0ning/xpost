@@ -5,6 +5,9 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode"
+
+	"github.com/abadojack/whatlanggo"
 
 	"xpost/internal/model"
 	"xpost/internal/textutil"
@@ -835,20 +838,37 @@ const (
 	mediaCaptionRunes = 100
 )
 
-// TextTranslationFoldSummary is the native <details> label that keeps the
-// source folded under the visible translation.
-const TextTranslationFoldSummary = "点击查看原文"
+// TextTranslationFoldSummary is the base label of the folded source under the
+// visible translation. The long-source style appends the detected source
+// language in parentheses: "原文（English）"; when no language can be
+// identified the summary stays "原文".
+const TextTranslationFoldSummary = "原文"
 
 const (
 	textTranslationTruncatedHTML  = `<p><i>内容过长，已截断</i></p>`
 	textTranslationTruncatedPlain = "\n\n（内容过长，已截断）"
 	textTranslationPlainMaxRunes  = 4096
+	// textTranslationExpandMaxLines is the source-length threshold between the
+	// two output styles. At or below it the translation and source are both
+	// shown in full with their labels (style C): on a phone bubble that is at
+	// most about 5 translation lines + 5 source lines + 2 label lines, roughly
+	// 12 lines, which does not noticeably stretch the chat bubble. A longer
+	// source folds behind <details> (style B) so the translation stays visible
+	// without pushing the original into the reader's face.
+	textTranslationExpandMaxLines = 5
+	// textTranslationLineColumns is a conservative half-width column count for
+	// one line of a phone chat bubble: about 22 CJK/full-width glyphs or 44
+	// half-width characters.
+	textTranslationLineColumns = 44
 )
 
-// BuildTextTranslation renders a translated plain-text message: the
-// translation is visible, the source is folded behind a <details> block, and
-// no export card, via link, or trace id is attached. HTML is escaped and
-// paragraphs follow the same rules as the rest of the rich renderer.
+// BuildTextTranslation renders a translated plain-text message with no export
+// card, via link, or trace id attached. Short sources show both languages in
+// full (译文 label, translation, rule, 原文 label, source). Long sources keep
+// the translation visible and fold the source behind a <details> block whose
+// summary names the detected source language. Identical text stays a single
+// copy. HTML is escaped and paragraphs follow the same rules as the rest of
+// the rich renderer.
 func BuildTextTranslation(source, translation string) string {
 	source = strings.TrimSpace(source)
 	translation = strings.TrimSpace(translation)
@@ -856,43 +876,354 @@ func BuildTextTranslation(source, translation string) string {
 		translation = source
 	}
 	same := translation == source
-	render := func(visible, original string, truncated bool) string {
+	expanded := estimatedDisplayLines(source) <= textTranslationExpandMaxLines
+	summary := TextTranslationFoldSummary
+	if !expanded {
+		if label := sourceLanguageLabel(source); label != "" {
+			summary += "（" + html.EscapeString(label) + "）"
+		}
+	}
+	render := func(visible, original string, visibleTruncated, originalTruncated bool) string {
 		var out strings.Builder
+		if same {
+			out.WriteString(formattedLines(visible))
+			if visibleTruncated {
+				out.WriteString(textTranslationTruncatedHTML)
+			}
+			return out.String()
+		}
+		if expanded {
+			out.WriteString(`<p><b>译文</b></p>`)
+			out.WriteString(formattedLines(visible))
+			if visibleTruncated {
+				out.WriteString(textTranslationTruncatedHTML)
+			}
+			out.WriteString(`<hr/>`)
+			out.WriteString(`<p><b>原文</b></p>`)
+			out.WriteString(formattedLines(original))
+			if originalTruncated {
+				out.WriteString(textTranslationTruncatedHTML)
+			}
+			return out.String()
+		}
 		out.WriteString(formattedLines(visible))
-		if truncated {
+		if visibleTruncated {
 			out.WriteString(textTranslationTruncatedHTML)
 		}
-		if !same {
-			out.WriteString(`<details><summary>` + TextTranslationFoldSummary + `</summary>`)
-			out.WriteString(formattedLines(original))
-			out.WriteString(`</details>`)
+		out.WriteString(`<details><summary>` + summary + `</summary>`)
+		out.WriteString(formattedLines(original))
+		if originalTruncated {
+			out.WriteString(textTranslationTruncatedHTML)
 		}
+		out.WriteString(`</details>`)
 		return out.String()
 	}
-	document := render(translation, source, false)
+	document := render(translation, source, false, false)
 	if richFits(document) {
 		return document
 	}
 	if !same {
-		// Give the folded source the first chance to yield: it is secondary
-		// content, so a small translation should stay intact when the original
-		// is what pushed the document over a limit.
+		// Give the source the first chance to yield: it is secondary content,
+		// so a small translation should stay intact when the original is what
+		// pushed the document over a limit.
 		fitted := fitRenderedText(source, "…", func(candidate string) bool {
-			return richFits(render(translation, candidate, true))
+			return richFits(render(translation, candidate, false, true))
 		})
-		if richFits(render(translation, fitted, true)) {
-			return render(translation, fitted, true)
+		if richFits(render(translation, fitted, false, true)) {
+			return render(translation, fitted, false, true)
 		}
 	}
 	translation = fitRenderedText(translation, "…", func(candidate string) bool {
-		return richFits(render(candidate, source, true))
+		return richFits(render(candidate, source, true, false))
 	})
-	if !richFits(render(translation, source, true)) && !same {
+	sourceTruncated := false
+	if !richFits(render(translation, source, true, false)) && !same {
 		source = fitRenderedText(source, "…", func(candidate string) bool {
-			return richFits(render(translation, candidate, true))
+			return richFits(render(translation, candidate, true, true))
 		})
+		sourceTruncated = true
 	}
-	return render(translation, source, true)
+	return render(translation, source, true, sourceTruncated)
+}
+
+// estimatedDisplayLines approximates how many lines the source occupies in a
+// phone chat bubble. It accounts for explicit line breaks (including empty
+// lines, which still take a row) and soft wrapping by a conservative column
+// width; wide CJK glyphs and most emoji count as two columns.
+func estimatedDisplayLines(value string) int {
+	value = strings.ReplaceAll(strings.ReplaceAll(value, "\r\n", "\n"), "\r", "\n")
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	total := 0
+	for _, line := range strings.Split(value, "\n") {
+		columns := 0
+		for _, r := range line {
+			columns += runeDisplayColumns(r)
+		}
+		wrapped := (columns + textTranslationLineColumns - 1) / textTranslationLineColumns
+		if wrapped < 1 {
+			wrapped = 1
+		}
+		total += wrapped
+	}
+	return total
+}
+
+// runeDisplayColumns returns the chat-bubble columns one rune occupies.
+// Combining marks, joiners and variation selectors attach to the previous
+// glyph and take no width.
+func runeDisplayColumns(r rune) int {
+	switch {
+	case r == '\u200d', r == '\ufe0f', r >= 0x1f3fb && r <= 0x1f3ff:
+		return 0
+	case unicode.Is(unicode.Mn, r), unicode.Is(unicode.Me, r), unicode.Is(unicode.Cf, r):
+		return 0
+	case isWideRune(r):
+		return 2
+	default:
+		return 1
+	}
+}
+
+func isWideRune(r rune) bool {
+	if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul, unicode.Bopomofo) {
+		return true
+	}
+	switch {
+	case r >= 0x1100 && r <= 0x115f, // Hangul Jamo
+		r >= 0x2e80 && r <= 0x303e, // CJK radicals and punctuation
+		r >= 0x3040 && r <= 0x33ff, // Kana, Hangul compatibility and CJK symbols
+		r >= 0xfe30 && r <= 0xfe4f, // CJK compatibility forms
+		r >= 0xff00 && r <= 0xff60, // full-width forms
+		r >= 0xffe0 && r <= 0xffe6,
+		r >= 0x2600 && r <= 0x27bf,   // symbols and dingbats often rendered as emoji
+		r >= 0x1f000 && r <= 0x1faff: // emoji
+		return true
+	}
+	return false
+}
+
+// sourceLanguageLabel names the source language by its own endonym (English,
+// 日本語, 한국어, Français, 中文...). URLs are ignored so a link-only source is
+// treated as undetermined instead of being guessed from the domain. When no
+// language can be determined it returns "", letting callers omit the
+// parenthetical.
+func sourceLanguageLabel(source string) string {
+	sample := languageSample(source)
+	if sample == "" {
+		return ""
+	}
+	// Letters that only one or two Cyrillic languages use are stronger evidence
+	// than whatlanggo's short-text trigram profile, which can confuse Russian
+	// with Bulgarian on a single sentence.
+	if label, ok := cyrillicLanguage(sample); ok {
+		return label
+	}
+	info := whatlanggo.Detect(sample)
+	if info.Lang >= 0 && (info.IsReliable() || info.Confidence >= 0.25) {
+		if name, ok := languageEndonyms[info.Lang]; ok {
+			return name
+		}
+		if name := info.Lang.String(); name != "" {
+			return name
+		}
+		if code := info.Lang.Iso6393(); code != "" {
+			return code
+		}
+	}
+	// whatlanggo is often unreliable on short Latin phrases ("Hello world"
+	// scores 0.02 for Dutch). A small function-word vote recovers common short
+	// phrases without inventing a language when nothing matches.
+	return latinLanguageGuess(sample)
+}
+
+// cyrillicLanguage recognizes languages with distinctive Cyrillic letters
+// before falling back to whatlanggo.
+func cyrillicLanguage(sample string) (string, bool) {
+	hasCyrillic := false
+	for _, r := range sample {
+		if unicode.Is(unicode.Cyrillic, r) {
+			hasCyrillic = true
+		}
+		switch r {
+		case 'ї', 'Ї', 'є', 'Є', 'ґ', 'Ґ':
+			return "Українська", true
+		case 'ў', 'Ў':
+			return "Беларуская", true
+		case 'ђ', 'Ђ', 'ћ', 'Ћ', 'џ', 'Џ', 'љ', 'Љ', 'њ', 'Њ':
+			return "Српски", true
+		case 'ы', 'Ы', 'э', 'Э', 'ё', 'Ё':
+			if hasCyrillic {
+				return "Русский", true
+			}
+		}
+	}
+	return "", false
+}
+
+type latinLanguageProfile struct {
+	label string
+	words map[string]struct{}
+}
+
+func wordSet(words ...string) map[string]struct{} {
+	set := make(map[string]struct{}, len(words))
+	for _, word := range words {
+		set[word] = struct{}{}
+	}
+	return set
+}
+
+var latinLanguageProfiles = []latinLanguageProfile{
+	{"English", wordSet("a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "does", "for", "from", "good", "has", "have", "he", "hello", "hi", "how", "i", "in", "is", "it", "morning", "my", "not", "of", "on", "or", "she", "text", "that", "the", "this", "to", "was", "we", "were", "what", "when", "where", "who", "why", "will", "with", "world", "you", "your")},
+	{"Français", wordSet("au", "aux", "avec", "bonjour", "ce", "cette", "dans", "de", "des", "du", "elle", "en", "est", "et", "français", "il", "la", "le", "les", "mais", "monde", "nous", "ou", "où", "pas", "pour", "que", "qui", "sur", "texte", "un", "une", "vous")},
+	{"Deutsch", wordSet("am", "auch", "auf", "aus", "aber", "bei", "das", "dem", "den", "der", "des", "deutsch", "die", "dies", "du", "ein", "eine", "einem", "einen", "es", "für", "hallo", "ich", "im", "ist", "mit", "nach", "nicht", "oder", "sich", "sie", "text", "über", "und", "vom", "von", "welt", "wie", "wir", "zu")},
+	{"Español", wordSet("al", "como", "con", "de", "del", "el", "en", "es", "español", "esta", "este", "estas", "estos", "hola", "la", "las", "lo", "los", "más", "mundo", "no", "para", "pero", "por", "que", "se", "su", "sus", "texto", "un", "una", "y")},
+	{"Português", wordSet("a", "as", "com", "como", "da", "das", "de", "do", "dos", "e", "em", "é", "mais", "mas", "mundo", "não", "no", "na", "o", "olá", "os", "para", "por", "português", "que", "se", "texto", "um", "uma")},
+	{"Italiano", wordSet("che", "ciao", "come", "con", "di", "è", "e", "gli", "il", "italiano", "la", "le", "lo", "ma", "mondo", "nel", "nella", "non", "per", "più", "questo", "questa", "si", "testo", "un", "una")},
+	{"Nederlands", wordSet("de", "een", "en", "er", "hallo", "het", "in", "is", "maar", "met", "niet", "of", "op", "te", "van", "voor", "wereld", "zijn")},
+}
+
+// latinLanguageGuess votes by common function words. A tie abstains so an
+// ambiguous phrasing stays undetermined instead of picking a random language.
+func latinLanguageGuess(sample string) string {
+	tokens := strings.FieldsFunc(strings.ToLower(sample), func(r rune) bool {
+		return !unicode.IsLetter(r)
+	})
+	if len(tokens) == 0 {
+		return ""
+	}
+	best, bestScore, tied := "", 0, false
+	for _, profile := range latinLanguageProfiles {
+		score := 0
+		for _, token := range tokens {
+			if _, ok := profile.words[token]; ok {
+				score++
+			}
+		}
+		switch {
+		case score > bestScore:
+			best, bestScore, tied = profile.label, score, false
+		case score == bestScore && score > 0:
+			tied = true
+		}
+	}
+	if tied {
+		return ""
+	}
+	return best
+}
+
+// languageSample drops URLs and requires at least one letter. Digits, emoji
+// and punctuation alone carry no language signal.
+func languageSample(source string) string {
+	var text strings.Builder
+	for _, segment := range textutil.SplitURLs(source) {
+		if segment.URL {
+			continue
+		}
+		text.WriteString(segment.Text)
+		text.WriteByte(' ')
+	}
+	sample := strings.TrimSpace(text.String())
+	for _, r := range sample {
+		if unicode.IsLetter(r) {
+			return sample
+		}
+	}
+	return ""
+}
+
+// languageEndonyms maps each whatlanggo language to its native name. An
+// unmapped or unknown language falls back to whatlanggo's common name or ISO
+// code rather than a fixed "English" placeholder.
+var languageEndonyms = map[whatlanggo.Lang]string{
+	whatlanggo.Afr: "Afrikaans",
+	whatlanggo.Aka: "Akan",
+	whatlanggo.Amh: "አማርኛ",
+	whatlanggo.Arb: "العربية",
+	whatlanggo.Azj: "Azərbaycan dili",
+	whatlanggo.Bel: "Беларуская",
+	whatlanggo.Ben: "বাংলা",
+	whatlanggo.Bho: "भोजपुरी",
+	whatlanggo.Bul: "Български",
+	whatlanggo.Ceb: "Cebuano",
+	whatlanggo.Ces: "Čeština",
+	whatlanggo.Cmn: "中文",
+	whatlanggo.Dan: "Dansk",
+	whatlanggo.Deu: "Deutsch",
+	whatlanggo.Ell: "Ελληνικά",
+	whatlanggo.Eng: "English",
+	whatlanggo.Epo: "Esperanto",
+	whatlanggo.Est: "Eesti",
+	whatlanggo.Fin: "Suomi",
+	whatlanggo.Fra: "Français",
+	whatlanggo.Guj: "ગુજરાતી",
+	whatlanggo.Hat: "Kreyòl ayisyen",
+	whatlanggo.Hau: "Hausa",
+	whatlanggo.Heb: "עברית",
+	whatlanggo.Hin: "हिन्दी",
+	whatlanggo.Hrv: "Hrvatski",
+	whatlanggo.Hun: "Magyar",
+	whatlanggo.Ibo: "Igbo",
+	whatlanggo.Ilo: "Ilokano",
+	whatlanggo.Ind: "Bahasa Indonesia",
+	whatlanggo.Ita: "Italiano",
+	whatlanggo.Jav: "Basa Jawa",
+	whatlanggo.Jpn: "日本語",
+	whatlanggo.Kan: "ಕನ್ನಡ",
+	whatlanggo.Kat: "ქართული",
+	whatlanggo.Khm: "ខ្មែរ",
+	whatlanggo.Kin: "Ikinyarwanda",
+	whatlanggo.Kor: "한국어",
+	whatlanggo.Kur: "Kurdî",
+	whatlanggo.Lav: "Latviešu",
+	whatlanggo.Lit: "Lietuvių",
+	whatlanggo.Mai: "मैथिली",
+	whatlanggo.Mal: "മലയാളം",
+	whatlanggo.Mar: "मराठी",
+	whatlanggo.Mkd: "Македонски",
+	whatlanggo.Mlg: "Malagasy",
+	whatlanggo.Mya: "မြန်မာ",
+	whatlanggo.Nep: "नेपाली",
+	whatlanggo.Nld: "Nederlands",
+	whatlanggo.Nno: "Norsk nynorsk",
+	whatlanggo.Nob: "Norsk bokmål",
+	whatlanggo.Nya: "Chichewa",
+	whatlanggo.Ori: "ଓଡ଼ିଆ",
+	whatlanggo.Orm: "Oromoo",
+	whatlanggo.Pan: "ਪੰਜਾਬੀ",
+	whatlanggo.Pes: "فارسی",
+	whatlanggo.Pol: "Polski",
+	whatlanggo.Por: "Português",
+	whatlanggo.Ron: "Română",
+	whatlanggo.Run: "Ikirundi",
+	whatlanggo.Rus: "Русский",
+	whatlanggo.Sin: "සිංහල",
+	whatlanggo.Skr: "سرائیکی",
+	whatlanggo.Slv: "Slovenščina",
+	whatlanggo.Sna: "chiShona",
+	whatlanggo.Som: "Soomaali",
+	whatlanggo.Spa: "Español",
+	whatlanggo.Srp: "Српски",
+	whatlanggo.Swe: "Svenska",
+	whatlanggo.Tam: "தமிழ்",
+	whatlanggo.Tel: "తెలుగు",
+	whatlanggo.Tgl: "Tagalog",
+	whatlanggo.Tha: "ไทย",
+	whatlanggo.Tir: "ትግርኛ",
+	whatlanggo.Tuk: "Türkmençe",
+	whatlanggo.Tur: "Türkçe",
+	whatlanggo.Uig: "ئۇيغۇرچە",
+	whatlanggo.Ukr: "Українська",
+	whatlanggo.Urd: "اردو",
+	whatlanggo.Uzb: "Oʻzbekcha",
+	whatlanggo.Vie: "Tiếng Việt",
+	whatlanggo.Ydd: "ייִדיש",
+	whatlanggo.Yor: "Yorùbá",
+	whatlanggo.Zul: "isiZulu",
 }
 
 // fitRenderedText returns the longest rune prefix of value (plus suffix) that
@@ -913,8 +1244,9 @@ func fitRenderedText(value, suffix string, fits func(string) bool) string {
 }
 
 // BuildTextTranslationPlain is the text-only fallback when Telegram rejects
-// the rich document. It keeps the same visible-first order and stays within
-// the plain message rune cap.
+// the rich document. It keeps the same visible-first order, mirrors the rich
+// style split (short: 译文/原文 labels; long: 原文（source language）), and
+// stays within the plain message rune cap.
 func BuildTextTranslationPlain(source, translation string) string {
 	source = strings.TrimSpace(source)
 	translation = strings.TrimSpace(translation)
@@ -923,7 +1255,15 @@ func BuildTextTranslationPlain(source, translation string) string {
 	}
 	body := translation
 	if translation != source {
-		body += "\n\n原文：" + source
+		if estimatedDisplayLines(source) <= textTranslationExpandMaxLines {
+			body = "译文：" + translation + "\n\n" + TextTranslationFoldSummary + "：" + source
+		} else {
+			marker := TextTranslationFoldSummary
+			if label := sourceLanguageLabel(source); label != "" {
+				marker += "（" + label + "）"
+			}
+			body += "\n\n" + marker + "：" + source
+		}
 	}
 	runes := []rune(body)
 	limit := textTranslationPlainMaxRunes

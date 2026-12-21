@@ -7,17 +7,31 @@ import (
 	"xpost/internal/model"
 )
 
-func TestBuildTextTranslationStructureAndEscaping(t *testing.T) {
+func repeatLines(line string, count int) string {
+	return strings.TrimSpace(strings.Repeat(line+"\n", count))
+}
+
+func TestBuildTextTranslationShortStyleExpandedAndEscaping(t *testing.T) {
 	html := BuildTextTranslation("<b>Hello & bye</b>", "你好 & 再见\n第二行")
+	if !strings.Contains(html, "<p><b>译文</b></p>") {
+		t.Fatalf("short source must use the 译文 label: %q", html)
+	}
 	if !strings.Contains(html, "<p>你好 &amp; 再见</p>") || !strings.Contains(html, "<p>第二行</p>") {
 		t.Fatalf("translation not rendered safely: %q", html)
 	}
-	fold := `<details><summary>点击查看原文</summary>`
-	visibleAt := strings.Index(html, "你好")
-	foldAt := strings.Index(html, fold)
+	if !strings.Contains(html, "<hr/><p><b>原文</b></p>") {
+		t.Fatalf("short source must show the 原文 section after a rule: %q", html)
+	}
+	labelAt := strings.Index(html, "<p><b>译文</b></p>")
+	translatedAt := strings.Index(html, "你好")
+	hrAt := strings.Index(html, "<hr/>")
+	originalAt := strings.Index(html, "<p><b>原文</b></p>")
 	sourceAt := strings.Index(html, "&lt;b&gt;Hello &amp; bye&lt;/b&gt;")
-	if visibleAt < 0 || foldAt < visibleAt || sourceAt < foldAt || !strings.HasSuffix(html, "</details>") {
-		t.Fatalf("translation/source order invalid: %q", html)
+	if labelAt < 0 || translatedAt < labelAt || hrAt < translatedAt || originalAt < hrAt || sourceAt < originalAt {
+		t.Fatalf("short translation/source order invalid: %q", html)
+	}
+	if strings.Contains(html, "<details") {
+		t.Fatalf("short source must not fold: %q", html)
 	}
 	for _, forbidden := range []string{"via:", "<footer", "#", "/api/card", "<img"} {
 		if strings.Contains(html, forbidden) {
@@ -26,20 +40,154 @@ func TestBuildTextTranslationStructureAndEscaping(t *testing.T) {
 	}
 }
 
+func TestBuildTextTranslationLongStyleFoldsWithSourceLanguage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		line  string
+		label string
+	}{
+		{"English", "This is an English source text.", "English"},
+		{"Japanese", "これは日本語の原文です。", "日本語"},
+		{"Korean", "이것은 한국어 원문입니다.", "한국어"},
+		{"French", "Ceci est un texte source en français.", "Français"},
+		{"German", "Dies ist ein deutscher Ausgangstext.", "Deutsch"},
+		{"Spanish", "Este es un texto original en español.", "Español"},
+		{"Russian", "Это исходный текст на русском языке.", "Русский"},
+		{"Chinese", "这是用于检测语言的中文原文。", "中文"},
+		{"Unknown symbols", "12345 !!! 🚀🚀", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := repeatLines(tc.line, 6)
+			html := BuildTextTranslation(source, "译文内容")
+			if strings.Contains(html, "<p><b>译文</b></p>") {
+				t.Fatalf("long source must not show a 译文 label: %q", html)
+			}
+			summary := "<details><summary>原文</summary>"
+			if tc.label != "" {
+				summary = "<details><summary>原文（" + tc.label + "）</summary>"
+			}
+			if !strings.Contains(html, summary) {
+				t.Fatalf("summary = %q, want %q", html, summary)
+			}
+			if strings.Contains(html, "点击查看原文") {
+				t.Fatalf("old fold summary leaked: %q", html)
+			}
+			if tc.label == "" && (strings.Contains(html, "（") || strings.Contains(html, "English")) {
+				t.Fatalf("undetermined language must stay bare 原文: %q", html)
+			}
+			translatedAt := strings.Index(html, "<p>译文内容</p>")
+			foldAt := strings.Index(html, summary)
+			sourceAt := strings.Index(html, "<p>"+strings.TrimSpace(tc.line)+"</p>")
+			if translatedAt < 0 || foldAt < translatedAt || sourceAt < foldAt || !strings.HasSuffix(html, "</details>") {
+				t.Fatalf("long translation/source order invalid: %q", html)
+			}
+		})
+	}
+}
+
+func TestSourceLanguageLabel(t *testing.T) {
+	for _, tc := range []struct {
+		source string
+		want   string
+	}{
+		{"Hello world", "English"},
+		{"This is a longer English sentence for detection.", "English"},
+		{"こんにちは世界", "日本語"},
+		{"안녕하세요", "한국어"},
+		{"Ceci est un texte en français.", "Français"},
+		{"Dies ist ein deutscher Text.", "Deutsch"},
+		{"Esta es una frase en español.", "Español"},
+		{"Это русский текст.", "Русский"},
+		{"这是中文", "中文"},
+		{"مرحبا بالعالم", "العربية"},
+		{"Olá, este é um texto em português.", "Português"},
+		{"", ""},
+		{"123456 !!! 🚀", ""},
+		{"https://example.com/path?q=1", ""},
+	} {
+		if got := sourceLanguageLabel(tc.source); got != tc.want {
+			t.Errorf("sourceLanguageLabel(%q) = %q, want %q", tc.source, got, tc.want)
+		}
+	}
+}
+
+func TestEstimatedDisplayLines(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		text string
+		want int
+	}{
+		{"empty", "", 0},
+		{"short latin", "hello", 1},
+		{"44 half-width", strings.Repeat("a", 44), 1},
+		{"45 half-width", strings.Repeat("a", 45), 2},
+		{"22 wide", strings.Repeat("中", 22), 1},
+		{"23 wide", strings.Repeat("中", 23), 2},
+		{"hard line breaks with blank line", "ab\n\ncd", 3},
+		{"mixed width", strings.Repeat("中a", 15), 2},
+		{"emoji width", strings.Repeat("😀", 22), 1},
+		{"emoji overflow", strings.Repeat("😀", 23), 2},
+		{"five hard lines", "a\nb\nc\nd\ne", 5},
+		{"six hard lines", "a\nb\nc\nd\ne\nf", 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := estimatedDisplayLines(tc.text); got != tc.want {
+				t.Fatalf("estimatedDisplayLines(%q) = %d, want %d", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildTextTranslationStyleThreshold(t *testing.T) {
+	fiveLines := repeatLines("hello world", 5)
+	html := BuildTextTranslation(fiveLines, "译文")
+	if !strings.Contains(html, "<p><b>译文</b></p>") || !strings.Contains(html, "<p><b>原文</b></p>") ||
+		strings.Contains(html, "<details") {
+		t.Fatalf("five source lines must use the expanded style: %q", html)
+	}
+
+	sixLines := repeatLines("hello world", 6)
+	html = BuildTextTranslation(sixLines, "译文")
+	if !strings.Contains(html, "<details><summary>原文（English）</summary>") ||
+		strings.Contains(html, "<p><b>译文</b></p>") {
+		t.Fatalf("six source lines must fold with the source language: %q", html)
+	}
+
+	// Soft wrapping uses the same threshold: 44 columns per line.
+	softFive := strings.Repeat("a", 44*5)
+	if got := estimatedDisplayLines(softFive); got != 5 {
+		t.Fatalf("soft five lines estimated as %d", got)
+	}
+	if html := BuildTextTranslation(softFive, "译文"); strings.Contains(html, "<details") {
+		t.Fatalf("soft five lines must stay expanded: %q", html)
+	}
+	softSix := strings.Repeat("this is an english source ", 10)
+	if got := estimatedDisplayLines(softSix); got <= 5 {
+		t.Fatalf("soft six lines estimated as %d", got)
+	}
+	if html := BuildTextTranslation(softSix, "译文"); !strings.Contains(html, "<details><summary>原文（English）</summary>") {
+		t.Fatalf("soft six lines must fold with English: %q", html)
+	}
+}
+
 func TestBuildTextTranslationEqualShowsSingleCopy(t *testing.T) {
 	for _, tc := range []struct {
 		source      string
 		translation string
+		marker      string
+		want        int
 	}{
-		{"你好", "你好"},
-		{" 你好\n世界 ", "你好\n世界"},
+		{"你好", "你好", "你好", 1},
+		{" 你好\n世界 ", "你好\n世界", "你好", 1},
+		{repeatLines("这是很长的中文原文。", 8), repeatLines("这是很长的中文原文。", 8), "这是很长的中文原文。", 8},
 	} {
 		html := BuildTextTranslation(tc.source, tc.translation)
-		if strings.Contains(html, "<details") || strings.Contains(html, TextTranslationFoldSummary) {
-			t.Fatalf("identical text must not fold a duplicate: %q", html)
+		if strings.Contains(html, "<details") || strings.Contains(html, "<p><b>") ||
+			strings.Contains(html, "<summary>") {
+			t.Fatalf("identical text must not label or fold a duplicate: %q", html)
 		}
-		if strings.Count(html, "你好") != 1 {
-			t.Fatalf("identical text repeated: %q", html)
+		if got := strings.Count(html, tc.marker); got != tc.want {
+			t.Fatalf("identical text repeated %d times, want %d: %q", got, tc.want, html)
 		}
 	}
 }
@@ -65,6 +213,9 @@ func TestBuildTextTranslationTruncatesWithinRichBudget(t *testing.T) {
 	}
 	if !strings.Contains(hugeSource, "<p>保留译文</p>") || !strings.Contains(hugeSource, "内容过长，已截断") {
 		t.Fatalf("huge source truncated the visible translation: %q", hugeSource[:min(len(hugeSource), 200)])
+	}
+	if !strings.Contains(hugeSource, "<details><summary>原文（中文）</summary>") {
+		t.Fatalf("huge Chinese source lost its folded language summary: %q", hugeSource[:min(len(hugeSource), 200)])
 	}
 }
 
@@ -106,8 +257,17 @@ func TestBuildWithLongTweetShowsTranslatedBlock(t *testing.T) {
 
 func TestBuildTextTranslationPlain(t *testing.T) {
 	plain := BuildTextTranslationPlain("Hello world", "你好，世界")
-	if !strings.Contains(plain, "你好，世界") || !strings.Contains(plain, "原文：") || !strings.Contains(plain, "Hello world") {
-		t.Fatalf("plain output = %q", plain)
+	if plain != "译文：你好，世界\n\n原文：Hello world" {
+		t.Fatalf("short plain output = %q", plain)
+	}
+	longSource := repeatLines("This is an English sentence.", 6)
+	longPlain := BuildTextTranslationPlain(longSource, "这是译文")
+	if !strings.HasPrefix(longPlain, "这是译文\n\n原文（English）：") || !strings.HasSuffix(longPlain, longSource) {
+		t.Fatalf("long plain output = %q", longPlain)
+	}
+	unknownPlain := BuildTextTranslationPlain(repeatLines("123 !!! 🚀", 6), "这是译文")
+	if !strings.HasPrefix(unknownPlain, "这是译文\n\n原文：") || strings.Contains(unknownPlain, "（") {
+		t.Fatalf("unknown long plain output = %q", unknownPlain)
 	}
 	same := BuildTextTranslationPlain("你好", "你好")
 	if same != "你好" {

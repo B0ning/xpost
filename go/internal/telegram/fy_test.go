@@ -373,11 +373,13 @@ func TestTextTranslateChosenRichOutputAndDedup(t *testing.T) {
 	}
 	assertEmptyKeyboard(t, final)
 	html := richHTML(final)
+	labelAt := strings.Index(html, "<p><b>译文</b></p>")
 	translatedAt := strings.Index(html, "<p>你好，世界</p>")
-	foldAt := strings.Index(html, `<details><summary>点击查看原文</summary>`)
+	ruleAt := strings.Index(html, "<hr/>")
+	originalAt := strings.Index(html, "<p><b>原文</b></p>")
 	sourceAt := strings.Index(html, "<p>Hello world</p>")
-	if translatedAt < 0 || foldAt < translatedAt || sourceAt < foldAt ||
-		!strings.HasSuffix(html, "</details>") {
+	if labelAt < 0 || translatedAt < labelAt || ruleAt < translatedAt ||
+		originalAt < ruleAt || sourceAt < originalAt || strings.Contains(html, "<details") {
 		t.Fatalf("fy rich structure = %q", html)
 	}
 	for _, forbidden := range []string{"via:", "#", "/api/card", "<img"} {
@@ -414,7 +416,8 @@ func TestTextTranslateChosenIdenticalSourceAndTranslationShowsOnce(t *testing.T)
 		t.Fatal("no final edit")
 	}
 	html := richHTML(edits[len(edits)-1].payload)
-	if strings.Count(html, "你好") != 1 || strings.Contains(html, "<details") || strings.Contains(html, "点击查看原文") {
+	if strings.Count(html, "你好") != 1 || strings.Contains(html, "<details") ||
+		strings.Contains(html, "<p><b>") || strings.Contains(html, "原文") {
 		t.Fatalf("identical source/translation must render once: %q", html)
 	}
 }
@@ -469,7 +472,7 @@ func TestTextTranslateChosenRichRejectedFallsBackPlain(t *testing.T) {
 		t.Fatalf("fallback is still rich: %#v", last)
 	}
 	plain, _ := last["text"].(string)
-	if !strings.Contains(plain, "你好，世界") || !strings.Contains(plain, "原文：") || !strings.Contains(plain, "Hello world") {
+	if plain != "译文：你好，世界\n\n原文：Hello world" {
 		t.Fatalf("plain fallback = %q", plain)
 	}
 	if strings.Contains(plain, "#") || strings.Contains(plain, "via:") {
