@@ -17,6 +17,7 @@ import (
 
 	"xpost/internal/logging"
 	"xpost/internal/provider"
+	"xpost/internal/textutil"
 	"xpost/internal/trace"
 )
 
@@ -252,6 +253,12 @@ func awaitTranslation(ctx context.Context, current *call) (string, error) {
 func (t *Translator) runPendingTranslation(ctx context.Context, value string, current *call) {
 	defer current.cancel()
 	output, err := t.engine.translate(ctx, value)
+	if err == nil {
+		// Provider output has already had its URL placeholders restored. Space
+		// CJK and Latin/digits here so stored and returned translations match
+		// the rich/card/plain renderers regardless of the trigger entry point.
+		output = textutil.SpaceCJK(output)
+	}
 	// Observe provider-store saves even when nobody has called Translate since;
 	// an old-revision result must never be handed to waiters as current.
 	t.syncRevision()
@@ -283,10 +290,13 @@ func retryableOutput(err error) bool {
 	message := err.Error()
 	return strings.Contains(message, "not in Chinese") ||
 		strings.Contains(message, "empty translation") ||
-		strings.Contains(message, "prompt echo")
+		strings.Contains(message, "prompt echo") ||
+		strings.Contains(message, "missing url placeholder")
 }
 
-const systemPrompt = "你是中文母语译者。把下面内容译成自然、口语化的简体中文：像真人说话，不照搬英文句式，不要翻译腔；保留产品名、数字和事实，不解释、不点评，也不添加原文没有的信息。只输出译文。"
+const systemPrompt = "你是中文母语译者。把下面内容译成自然、口语化的简体中文：像真人说话，不照搬英文句式，不要翻译腔；保留产品名、数字和事实，不解释、不点评，也不添加原文没有的信息。只输出译文。文中形如 [[XPOST_URL_0]] 的占位符代表链接，必须原样保留，不要翻译、改写或删除；不要翻译链接。"
+
+const explicitTranslationPrompt = "把下面这段内容翻译成中文，只输出译文，不要解释。文中形如 [[XPOST_URL_0]] 的占位符代表链接，必须原样保留，不要翻译、改写或删除；不要翻译链接：\n\n"
 
 // chat keeps the legacy single-provider helper for callers and tests that
 // exercise the TRANSLATE_* configuration directly.
@@ -322,9 +332,10 @@ func (t *Translator) httpClient(entry chainCandidate) *http.Client {
 
 func (t *Translator) chatProvider(ctx context.Context, entry chainCandidate, text string, explicit bool) (string, error) {
 	p := entry.provider
-	userContent := text
+	maskedText, urls := maskURLs(text)
+	userContent := maskedText
 	if explicit {
-		userContent = "把下面这段内容翻译成中文，只输出译文，不要解释：\n\n" + text
+		userContent = explicitTranslationPrompt + maskedText
 	}
 	payload := map[string]any{
 		"model": p.Model,
@@ -379,6 +390,11 @@ func (t *Translator) chatProvider(ctx context.Context, entry chainCandidate, tex
 	if strings.Contains(output, "翻译引擎") || strings.Contains(output, "只输出译文") || strings.Contains(output, "逐句对照") {
 		return "", &outputValidationError{reason: "prompt echo rejected"}
 	}
+	restored, err := restoreURLs(output, urls)
+	if err != nil {
+		return "", err
+	}
+	output = restored
 	if len([]rune(output)) > maxInt(4000, len([]rune(text))*6) {
 		return "", &outputValidationError{reason: "translation too long"}
 	}
@@ -404,7 +420,8 @@ func isTranslation(source, output string) bool {
 	// and used to inflate the requirement past the Han characters of a correct
 	// translation, which then got rejected as an English echo. Measure the
 	// prose only.
-	prose := linkPattern.ReplaceAllString(source, " ")
+	prose := urlPlaceholderPattern.ReplaceAllString(source, " ")
+	prose = linkPattern.ReplaceAllString(prose, " ")
 	sourceLength := len([]rune(strings.TrimSpace(prose)))
 	if sourceLength == 0 {
 		return true

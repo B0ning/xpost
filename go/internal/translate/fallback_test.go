@@ -114,7 +114,7 @@ func TestFallbackChainOrderDisabledAndDedupe(t *testing.T) {
 		case "b":
 			w.WriteHeader(http.StatusNotFound)
 		case "c":
-			writeTranslationJSON(w, "这是C的中文译文。")
+			writeTranslationJSON(w, "这是 C 的中文译文。")
 		default:
 			writeTranslationJSON(w, "不应调用此提供方。")
 		}
@@ -140,7 +140,7 @@ func TestFallbackChainOrderDisabledAndDedupe(t *testing.T) {
 	)
 	tr := fastFallbackTranslator(store)
 	got, err := tr.Translate(context.Background(), "Chain order source text.")
-	if err != nil || got != "这是C的中文译文。" {
+	if err != nil || got != "这是 C 的中文译文。" {
 		t.Fatalf("Translate = %q, err=%v", got, err)
 	}
 	mu.Lock()

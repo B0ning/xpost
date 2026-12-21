@@ -43,7 +43,7 @@ func fakeChunkTranslation(source string) string {
 		marker := "附加段落中文译文"
 		for n := 1; n <= 8; n++ {
 			if strings.Contains(part, fmt.Sprintf("PARA%d", n)) {
-				marker = fmt.Sprintf("第%d段中文译文", n)
+				marker = fmt.Sprintf("第 %d 段中文译文", n)
 				break
 			}
 		}
@@ -104,7 +104,7 @@ func TestTranslateChunksLongMultiParagraphNote(t *testing.T) {
 		t.Fatalf("peak concurrent chunk requests = %d, want 2..%d", peak, translationChunkWorkers)
 	}
 	for n := 1; n <= 5; n++ {
-		if marker := fmt.Sprintf("第%d段中文译文", n); strings.Count(got, marker) != 1 {
+		if marker := fmt.Sprintf("第 %d 段中文译文", n); strings.Count(got, marker) != 1 {
 			t.Fatalf("joined translation missing marker %q: %q", marker, got)
 		}
 	}
@@ -113,7 +113,7 @@ func TestTranslateChunksLongMultiParagraphNote(t *testing.T) {
 	}
 	last := -1
 	for n := 1; n <= 5; n++ {
-		at := strings.Index(got, fmt.Sprintf("第%d段中文译文", n))
+		at := strings.Index(got, fmt.Sprintf("第 %d 段中文译文", n))
 		if at <= last {
 			t.Fatalf("paragraph %d out of order in %q", n, got)
 		}
@@ -183,7 +183,7 @@ func TestTranslateSplitsOverlongSingleParagraph(t *testing.T) {
 			}
 		}
 		for n := 1; n <= 3; n++ {
-			if marker := fmt.Sprintf("第%d句中文译文", n); !strings.Contains(got, marker) {
+			if marker := fmt.Sprintf("第 %d 句中文译文", n); !strings.Contains(got, marker) {
 				t.Fatalf("joined translation missing %q: %q", marker, got)
 			}
 		}
@@ -247,10 +247,12 @@ func TestTranslateChunksKeepURLsMentionsAndParagraphBreaks(t *testing.T) {
 		parts := strings.Split(user, "\n\n")
 		out := make([]string, len(parts))
 		for i, part := range parts {
+			placeholders := urlPlaceholderPattern.FindAllString(part, -1)
 			meta := metadataPattern.FindAllString(part, -1)
+			tokens := append(placeholders, meta...)
 			text := "这是保留元数据的中文译文" + strings.Repeat("译", 150)
-			if len(meta) > 0 {
-				text += " " + strings.Join(meta, " ")
+			if len(tokens) > 0 {
+				text += " " + strings.Join(tokens, " ")
 			}
 			out[i] = text
 		}
@@ -277,9 +279,9 @@ func TestTranslateChunksKeepURLsMentionsAndParagraphBreaks(t *testing.T) {
 			t.Fatalf("request %d runes = %d, want <= %d", i, runes, maxTranslationChunkRunes)
 		}
 		if strings.Contains(request, "https://example.com") {
-			if strings.Count(request, url) != 1 {
-				t.Fatalf("request %d broke url: %q", i, request)
-			}
+			t.Fatalf("request %d leaked original url: %q", i, request)
+		}
+		if strings.Contains(request, "[[XPOST_URL_0]]") {
 			urlCount++
 		}
 		if strings.Contains(request, "@alice") {
@@ -290,7 +292,7 @@ func TestTranslateChunksKeepURLsMentionsAndParagraphBreaks(t *testing.T) {
 		}
 	}
 	if urlCount != 1 || mentionCount != 1 {
-		t.Fatalf("url requests=%d mention requests=%d, want 1/1", urlCount, mentionCount)
+		t.Fatalf("url placeholder requests=%d mention requests=%d, want 1/1", urlCount, mentionCount)
 	}
 	if !strings.Contains(got, url) || !strings.Contains(got, mention) {
 		t.Fatalf("joined translation lost metadata: %q", got)
