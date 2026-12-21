@@ -622,3 +622,285 @@ func TestPrivateTranslationLogsExcludeContent(t *testing.T) {
 		}
 	}
 }
+
+func TestInlineXTargetsKeepValidLinkAndFlags(t *testing.T) {
+	cases := []struct {
+		query    string
+		prefix   string
+		id       string
+		flags    string
+		link     string
+		thumbURL bool
+	}{
+		{"-T https://x.com/alice/status/123456", "xpost-s", "123456", "-t", "https://x.com/alice/status/123456", true},
+		{"-P https://x.com/alice/status/123456", "xpost-s", "123456", "-p", "https://x.com/alice/status/123456", true},
+		{"-fsT https://x.com/alice/status/123456", "xpost-s", "123456", "-fst", "https://x.com/alice/status/123456", true},
+		{"https://x.com/alice/status/123456 -p", "xpost-s", "123456", "-p", "https://x.com/alice/status/123456", true},
+		{"https://x.com/i/article/1234567890", "xpost-a", "1234567890", "", "https://x.com/i/article/1234567890", false},
+		{"-T https://x.com/i/article/1234567890", "xpost-a", "1234567890", "-t", "https://x.com/i/article/1234567890", false},
+		{"123456", "xpost-s", "123456", "", "https://x.com/i/status/123456", true},
+		{"-t 123456", "xpost-s", "123456", "-t", "https://x.com/i/status/123456", true},
+		{"12345", "xpost-s", "12345", "", "https://x.com/i/status/12345", true},
+		{"https://x.com/alice/status/123456。", "xpost-s", "123456", "", "https://x.com/alice/status/123456", true},
+		{"https://x.com/alice/status/123456」", "xpost-s", "123456", "", "https://x.com/alice/status/123456", true},
+		{"https://x.com/alice/status/123456”", "xpost-s", "123456", "", "https://x.com/alice/status/123456", true},
+		{"-T https://x.com/alice/status/123456。", "xpost-s", "123456", "-t", "https://x.com/alice/status/123456", true},
+		{"https://x.com/i/article/1234567890。", "xpost-a", "1234567890", "", "https://x.com/i/article/1234567890", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.query, func(t *testing.T) {
+			env := newReplyTestEnv(t)
+			if err := env.handler.Handle(context.Background(), map[string]any{
+				"inline_query": map[string]any{"id": "q-" + textTranslateHash(tc.query), "query": tc.query, "from": map[string]any{"id": "42"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			answer := env.fake.last("answerInlineQuery")
+			results, _ := answer["results"].([]any)
+			if len(results) != 1 {
+				t.Fatalf("results = %#v", answer["results"])
+			}
+			result := objectOf(results[0])
+			resultID := text(result["id"])
+			if strings.HasPrefix(resultID, "xpost-t") {
+				t.Fatalf("%q entered the translation lane: %#v", tc.query, result)
+			}
+			pattern := statusResultPattern
+			if tc.prefix == "xpost-a" {
+				pattern = articleResultPattern
+			}
+			match := pattern.FindStringSubmatch(resultID)
+			if match == nil || match[1] != tc.id || match[2] != tc.flags {
+				t.Fatalf("%q result id = %q, want id=%s flags=%q", tc.query, resultID, tc.id, tc.flags)
+			}
+			content := objectOf(result["input_message_content"])
+			doc := text(objectOf(content["rich_message"])["html"])
+			if !strings.Contains(doc, `<a href="`+tc.link+`">`+tc.link+`</a>`) {
+				t.Fatalf("%q footer link = %q, want %q", tc.query, doc, tc.link)
+			}
+			if strings.Contains(doc, `href="123456`) || strings.Contains(doc, `href="-`) {
+				t.Fatalf("%q footer carries a non-URL link: %q", tc.query, doc)
+			}
+			rows := objectOf(result["reply_markup"])["inline_keyboard"].([]any)
+			button := objectOf(rows[0].([]any)[0])
+			if button["url"] != tc.link {
+				t.Fatalf("%q button url = %#v, want %q", tc.query, button["url"], tc.link)
+			}
+			_, hasThumb := result["thumbnail_url"]
+			if hasThumb != tc.thumbURL {
+				t.Fatalf("%q thumbnail present = %v, want %v: %#v", tc.query, hasThumb, tc.thumbURL, result)
+			}
+			if tc.thumbURL {
+				thumb := text(result["thumbnail_url"])
+				if !strings.Contains(thumb, "/api/card/"+tc.id) || !strings.Contains(thumb, "thumb=1") ||
+					strings.Contains(thumb, "。") || strings.Contains(thumb, "」") {
+					t.Fatalf("%q thumbnail url = %q", tc.query, thumb)
+				}
+			}
+			if env.translatorProvider.calls.Load() != 0 || env.upstreamHits.Load() != 0 {
+				t.Fatalf("%q inline preview called upstream/translator: hits=%d translate=%d",
+					tc.query, env.upstreamHits.Load(), env.translatorProvider.calls.Load())
+			}
+		})
+	}
+}
+
+func TestInlinePlainTextTrimsAndKeepsXExceptions(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(string) (int, string) { return http.StatusOK, "你好" }
+	handler, fake := newFYHandler(t, translator, 20)
+
+	candidate := inlineFY(t, handler, fake, "  Hello world  ", "42")
+	if candidate == nil {
+		t.Fatal("plain text with outer whitespace returned no candidate")
+	}
+	if err := chooseFYCandidate(handler, candidate, "  Hello world  ", "42", "im-space-trim"); err != nil {
+		t.Fatal(err)
+	}
+	if sources := provider.sourceSnapshot(); len(sources) != 1 || sources[0] != "Hello world" {
+		t.Fatalf("provider sources = %#v, want trimmed plain text", sources)
+	}
+
+	// A plain text query at the 255/256 rune boundary uses the same cap as fy.
+	for _, tc := range []struct {
+		length int
+		hint   bool
+	}{{255, false}, {256, true}, {257, true}} {
+		query := strings.Repeat("a", tc.length)
+		result := inlineFY(t, handler, fake, query, "42")
+		if result == nil {
+			t.Fatalf("%d-rune query returned no result", tc.length)
+		}
+		body := text(objectOf(result["input_message_content"])["message_text"])
+		if strings.Contains(body, "256") != tc.hint {
+			t.Fatalf("%d-rune query hint=%v, body=%q", tc.length, tc.hint, body)
+		}
+	}
+}
+
+func TestInlineFyLinkWithTrailingCJKPunctuation(t *testing.T) {
+	translator, provider := newTextTranslateProvider(t, 0)
+	provider.reply = func(string) (int, string) { return http.StatusOK, "链接 [[XPOST_URL_0]]。" }
+	handler, fake := newFYHandler(t, translator, 20)
+	const query = "fy https://x.com/alice/status/123456。"
+	candidate := inlineFY(t, handler, fake, query, "42")
+	if candidate == nil {
+		t.Fatal("explicit fy link returned no candidate")
+	}
+	if _, ok := candidate["thumbnail_url"]; ok {
+		t.Fatalf("explicit fy link became an X candidate: %#v", candidate)
+	}
+	if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-cjk-punct"); err != nil {
+		t.Fatal(err)
+	}
+	sources := provider.sourceSnapshot()
+	if len(sources) != 1 || sources[0] != "[[XPOST_URL_0]]。" {
+		t.Fatalf("provider sources = %#v", sources)
+	}
+	html := richHTML(fake.last("editMessageText"))
+	if !strings.Contains(html, "https://x.com/alice/status/123456。") || strings.Contains(html, "XPOST_URL") {
+		t.Fatalf("final translation = %q", html)
+	}
+}
+
+func TestPrivateCaptionBoundaryAndEmptyMedia(t *testing.T) {
+	t.Run("caption at limit translates", func(t *testing.T) {
+		env := newReplyTestEnv(t)
+		env.translatorProvider.reply = func(string) (int, string) {
+			return http.StatusOK, strings.Repeat("汉", maxCaptionTranslateSourceRunes/8)
+		}
+		update := privateMessageUpdate("170", "70", "42", "1001", "")
+		msg := update["message"].(map[string]any)
+		msg["photo"] = []any{map[string]any{"file_id": "p"}}
+		msg["caption"] = strings.Repeat("c", maxCaptionTranslateSourceRunes)
+		if err := env.handler.Handle(context.Background(), update); err != nil {
+			t.Fatal(err)
+		}
+		if env.translatorProvider.calls.Load() == 0 || len(env.fake.find("sendRichMessage")) != 1 {
+			t.Fatalf("caption at limit was not translated: calls=%d placeholders=%d",
+				env.translatorProvider.calls.Load(), len(env.fake.find("sendRichMessage")))
+		}
+		if final := env.fake.last("editMessageText"); final == nil || payloadIsProgress(final) {
+			t.Fatalf("caption at limit left placeholder: %#v", final)
+		}
+	})
+	t.Run("caption over limit rejected", func(t *testing.T) {
+		env := newReplyTestEnv(t)
+		update := privateMessageUpdate("171", "71", "42", "1001", "")
+		msg := update["message"].(map[string]any)
+		msg["photo"] = []any{map[string]any{"file_id": "p"}}
+		msg["caption"] = strings.Repeat("c", maxCaptionTranslateSourceRunes+1)
+		if err := env.handler.Handle(context.Background(), update); err != nil {
+			t.Fatal(err)
+		}
+		if env.translatorProvider.calls.Load() != 0 || len(env.fake.find("sendRichMessage")) != 0 {
+			t.Fatalf("over-limit caption entered translation: %#v", env.fake.calls)
+		}
+		sent := env.fake.last("sendMessage")
+		if sent == nil || text(sent["text"]) != textTranslateInputTooLong {
+			t.Fatalf("over-limit caption reply = %#v", sent)
+		}
+	})
+	t.Run("media without caption ignored", func(t *testing.T) {
+		env := newReplyTestEnv(t)
+		update := privateMessageUpdate("172", "72", "42", "1001", "")
+		msg := update["message"].(map[string]any)
+		msg["photo"] = []any{map[string]any{"file_id": "p"}}
+		if err := env.handler.Handle(context.Background(), update); err != nil {
+			t.Fatal(err)
+		}
+		if env.translatorProvider.calls.Load() != 0 || len(env.fake.calls) != 0 {
+			t.Fatalf("empty media produced calls: %#v", env.fake.calls)
+		}
+	})
+}
+
+func TestPrivateFyReplyEdgeCases(t *testing.T) {
+	t.Run("private non-reply /fy ignored", func(t *testing.T) {
+		env := newReplyTestEnv(t)
+		assertReplyIgnored(t, env, map[string]any{"message": replyMessage("2001", "42", "private", "1001", "/fy")})
+	})
+	t.Run("private reply /fy other bot never translates", func(t *testing.T) {
+		env := newReplyTestEnv(t)
+		trigger := replyMessage("2001", "42", "private", "1001", "/fy@other_bot")
+		withReply(trigger, replyTarget("1001", "42", "private target"))
+		if err := env.handler.Handle(context.Background(), map[string]any{"message": trigger}); err != nil {
+			t.Fatal(err)
+		}
+		if env.translatorProvider.calls.Load() != 0 || len(env.fake.find("sendRichMessage")) != 0 {
+			t.Fatalf("/fy@other_bot triggered translation: %#v", env.fake.calls)
+		}
+	})
+	t.Run("group reply over limit rejected", func(t *testing.T) {
+		env := newReplyTestEnv(t)
+		trigger := replyMessage("2001", "-1001", "supergroup", "1001", "/fy")
+		target := replyTarget("1001", "-1001", strings.Repeat("a", maxTextTranslateSourceRunes+1))
+		withReply(trigger, target)
+		if err := env.handler.Handle(context.Background(), map[string]any{"message": trigger}); err != nil {
+			t.Fatal(err)
+		}
+		if env.translatorProvider.calls.Load() != 0 || len(env.fake.find("sendRichMessage")) != 0 {
+			t.Fatalf("over-limit /fy target entered translation: %#v", env.fake.calls)
+		}
+		sent := env.fake.last("sendMessage")
+		if sent == nil || text(sent["text"]) != textTranslateInputTooLong {
+			t.Fatalf("over-limit /fy reply = %#v", sent)
+		}
+	})
+}
+
+func TestTextTranslatePlaceholderAndPlainFallbackErrors(t *testing.T) {
+	t.Run("rich placeholder rejected falls back to plain placeholder", func(t *testing.T) {
+		env := newReplyTestEnv(t)
+		env.translatorProvider.reply = func(string) (int, string) { return http.StatusOK, "你好" }
+		env.fake.reject = func(method string, payload map[string]any) bool {
+			return method == "sendRichMessage"
+		}
+		if err := env.handler.Handle(context.Background(), privateMessageUpdate("180", "80", "42", "1001", "Hello placeholder")); err != nil {
+			t.Fatal(err)
+		}
+		if env.translatorProvider.calls.Load() != 1 {
+			t.Fatalf("provider calls = %d, want 1", env.translatorProvider.calls.Load())
+		}
+		sent := env.fake.find("sendMessage")
+		if len(sent) != 1 || text(sent[0].payload["text"]) != textTranslateChatWait {
+			t.Fatalf("plain placeholder fallback = %#v", sent)
+		}
+		final := env.fake.last("editMessageText")
+		if final == nil || payloadIsProgress(final) || !strings.Contains(richHTML(final), "你好") {
+			t.Fatalf("final after plain placeholder = %#v", final)
+		}
+	})
+	t.Run("plain fallback error is returned and retry is allowed", func(t *testing.T) {
+		translator, provider := newTextTranslateProvider(t, 0)
+		provider.reply = func(string) (int, string) { return http.StatusOK, "你好" }
+		handler, fake := newFYHandler(t, translator, 20)
+		fake.reject = func(method string, payload map[string]any) bool {
+			return method == "editMessageText"
+		}
+		const query = "fy Hello world"
+		candidate := inlineFY(t, handler, fake, query, "42")
+		if candidate == nil {
+			t.Fatal("missing candidate")
+		}
+		if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-plain-error"); err == nil {
+			t.Fatal("plain fallback error was swallowed")
+		}
+		if provider.calls.Load() != 1 {
+			t.Fatalf("provider calls = %d, want 1", provider.calls.Load())
+		}
+		if attempts := len(fake.find("editMessageText")); attempts != 2 {
+			t.Fatalf("edit attempts = %d, want rich then plain", attempts)
+		}
+		fake.reject = nil
+		if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-plain-error"); err != nil {
+			t.Fatalf("retry after error: %v", err)
+		}
+		if provider.calls.Load() != 1 {
+			t.Fatalf("retry re-called provider: %d", provider.calls.Load())
+		}
+		if final := fake.last("editMessageText"); final == nil || !strings.Contains(richHTML(final), "你好") {
+			t.Fatalf("retry final = %#v", final)
+		}
+	})
+}
