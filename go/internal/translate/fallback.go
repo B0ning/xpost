@@ -581,7 +581,7 @@ func (e *providerEngine) failedSummary(runs []providerRunSummary) string {
 	return fmt.Sprintf("providers=%d attempts=%d %s", len(runs), totalAttempts, strings.Join(parts, "; "))
 }
 
-func (e *providerEngine) translate(ctx context.Context, value string) (string, error) {
+func (e *providerEngine) translateSingle(ctx context.Context, value string) (string, error) {
 	entries, sanitize, revision := e.t.resolveChain()
 	e.syncRevision(revision)
 	if len(entries) == 0 {

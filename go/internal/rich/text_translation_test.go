@@ -3,6 +3,8 @@ package rich
 import (
 	"strings"
 	"testing"
+
+	"xpost/internal/model"
 )
 
 func TestBuildTextTranslationStructureAndEscaping(t *testing.T) {
@@ -63,6 +65,42 @@ func TestBuildTextTranslationTruncatesWithinRichBudget(t *testing.T) {
 	}
 	if !strings.Contains(hugeSource, "<p>保留译文</p>") || !strings.Contains(hugeSource, "内容过长，已截断") {
 		t.Fatalf("huge source truncated the visible translation: %q", hugeSource[:min(len(hugeSource), 200)])
+	}
+}
+
+// A long note tweet with a translated body must still render the 译文 block
+// with every translated paragraph ahead of the original, rather than dropping
+// the translation or showing only the English source.
+func TestBuildWithLongTweetShowsTranslatedBlock(t *testing.T) {
+	var translated []string
+	for _, marker := range []string{"甲段中文译文", "乙段中文译文", "丙段中文译文", "丁段中文译文", "戊段中文译文"} {
+		translated = append(translated, marker+strings.Repeat("内容", 120))
+	}
+	translation := strings.Join(translated, "\n\n")
+	tweet := &model.Tweet{
+		ID: "2134579887985905840", Text: strings.Repeat("Long English note source. ", 130),
+		Translation: translation, Lang: "en",
+		Author: model.Author{Name: "Alice", ScreenName: "alice"},
+	}
+	html := BuildWith(tweet, Options{})
+	labelAt := strings.Index(html, "<p><b>译文</b></p>")
+	originalLabelAt := strings.Index(html, "<p><b>原文</b></p>")
+	if labelAt < 0 || originalLabelAt < 0 || labelAt > originalLabelAt {
+		t.Fatalf("translated block missing or after original: label=%d original=%d", labelAt, originalLabelAt)
+	}
+	if strings.Contains(html, "译文 · 可能不完整") {
+		t.Fatalf("unexpected pending label: %s", html[:min(len(html), 200)])
+	}
+	last := labelAt
+	for i, paragraph := range translated {
+		at := strings.Index(html, paragraph)
+		if at < 0 {
+			t.Fatalf("paragraph %d missing from translated block", i+1)
+		}
+		if at < last || at > originalLabelAt {
+			t.Fatalf("paragraph %d out of order: at=%d last=%d original=%d", i+1, at, last, originalLabelAt)
+		}
+		last = at
 	}
 }
 
