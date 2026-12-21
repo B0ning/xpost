@@ -70,7 +70,7 @@ func TestHelpCommandListsFlags(t *testing.T) {
 	}
 	text := helpText()
 	for _, want := range []string{"-f", "-s", "-t", "-p", "-r", "仅显示译文", "图片卡片", "256", "回复", "fy",
-		"Guest Mode", "无需入群", "群/超级群", "纯文字", "单个 X 链接", "统一提示"} {
+		"Guest Mode", "Fragment 用户名", "无需入群", "群/超级群", "纯文字", "单个 X 链接", "统一提示"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("help text lacks %q: %s", want, text)
 		}
