@@ -10,6 +10,7 @@ XPost 把 x.com / twitter.com 的帖子转换成可分享的网页解析页、�
 | [http-api.md](./http-api.md) | HTTP 路由、参数、错误、限流、缓存头、Telegram webhook、Admin 管理页与 API |
 | [configuration.md](./configuration.md) | Go 环境变量、Provider 存储、部署、运维与故障排查 |
 | [testing.md](./testing.md) | Go 测试与部署脚本单测命令、E2E、mock 与测试约定 |
+| [../CHANGELOG.md](../CHANGELOG.md) | 按版本增量的更新日志（部署脚本读取顶部 `## Unreleased` 段） |
 
 ### 当前功能设计（已实现）
 
@@ -21,42 +22,9 @@ XPost 把 x.com / twitter.com 的帖子转换成可分享的网页解析页、�
 | [design/ui-read-frog-alignment.md](./design/ui-read-frog-alignment.md) | #47 Admin UI 与 #48 公网解析页的 Read Frog clean-room 视觉/UX 对齐 |
 | [design/telegram-guest-mode.md](./design/telegram-guest-mode.md) | #57–#59 Telegram Guest Mode：无需入群回复 @BOT 解析、单次 `answerGuestQuery`、独立队列、能力开启/运维与验收（已实现） |
 
-## 快速开始（Go）
+## 快速开始
 
-```bash
-cd go
-go test -count=1 ./...
-go build -o xpostd ./cmd/xpostd
-
-PORT=3099 \
-PUBLIC_DIR=../public \
-FONT_FILE=../assets/fonts/PingFangSC-Medium.ttf \
-FONT_FILE_SEMIBOLD=../assets/fonts/PingFangSC-Semibold.ttf \
-./xpostd
-```
-
-打开 `http://127.0.0.1:3099/`。Go 服务默认监听 `:PORT`（默认 `3000`），不读取 `HOST`/`NODE_ENV`。生产部署由根 Dockerfile 提供 `/app/public` 与字体变量。
-
-可选的 AI Provider 独立管理页位于 `<PUBLIC_BASE>/admin/providers`（不挂首页/解析页导航，`noindex,nofollow`，暗色 PC 双栏/手机单列）。需要设置管理员环境变量 `ADMIN_PASSWORD`、`PROVIDER_CONFIG_KEY`（32 字节 base64）与可写的持久卷 `PROVIDER_STORE_PATH`；未配置管理员口令时页面只可加载未启用登录壳，`/admin/api/*` 与其他 `/admin/*` 返回 404 且不会打开 Provider 存储。详见 [configuration.md](./configuration.md) 与 [http-api.md](./http-api.md#管理页与管理-apiadmin)。
-
-配置 Provider 存储后，翻译由 Provider 分组回退链驱动（分组/Provider 顺序、失败冷却、重试与错误分类、revision 热更新隔离旧结果）；Provider 存储未启用或打开失败时保留 `TRANSLATE_*` 单 Provider 兼容路径。管理页的单 Provider 测试与整链测试分别对接已保存 Provider 与真实回退引擎（整链测试使用隔离临时引擎，不写生产缓存/冷却）。
-
-统一门禁与浏览器 E2E（新 worktree 首次运行前先在仓库根 `npm install`）：
-
-```bash
-npm install                   # 部署脚本/单测/E2E 依赖（fflate、@napi-rs/canvas、playwright-core、jsqr 等）
-npm run verify                # gofmt + Go 单测 + race + Linux build + 部署脚本单测 + 浏览器 E2E
-npm run verify -- --quick     # gofmt + Go 单测 + 部署脚本单测
-npm run test:e2e              # Go 导出卡浏览器 E2E（需要 Chrome/Edge）
-node test/admin-providers.e2e.mjs  # AI Provider 管理页 E2E（需要 Chrome/Edge）
-```
-
-运行要求：
-
-- Go 工具链按 `go/go.mod`（当前 `go 1.26.0`；根 Dockerfile 用 `golang:1.27` 构建）。
-- Go 运行需要 `public/` 静态资源与字体文件（PingFang Medium/Semibold + emoji/fallback）；Docker 会复制所需字体。字体分发需自行确认许可。
-- Node.js >= 20 仅用于部署脚本、部署脚本单测和浏览器 E2E，不是生产运行时。
-- 浏览器 E2E 需要本机 Chrome/Edge，或通过 `CHROME_PATH` 指定。
+构建、本地运行、能力、部署与运行要求见仓库根 [README.md](../README.md)；统一门禁与 E2E 命令见 [testing.md](./testing.md)。
 
 ## 目录结构
 

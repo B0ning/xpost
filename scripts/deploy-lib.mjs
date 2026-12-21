@@ -70,6 +70,62 @@ export function goBuildId(files, override = process.env.BUILD_ID) {
   return `go-${hashPackageFiles(files).slice(0, 12)}`;
 }
 
+/** Entries under the top-level `## Unreleased` heading, one per line. */
+export function changelogUnreleased(markdown) {
+  const lines = String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n');
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^##\s+unreleased\s*$/i.test(lines[i].trim())) {
+      start = i + 1;
+      break;
+    }
+  }
+  if (start === -1) return '';
+  const entries = [];
+  let fenced = false;
+  for (let i = start; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!fenced && /^##\s+/.test(trimmed)) break;
+    if (/^```/.test(trimmed)) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced) continue;
+    if (/^[-*]\s+\S/.test(trimmed)) entries.push(trimmed);
+  }
+  return entries.join('\n');
+}
+
+const TRUNCATED_NOTICE = '…（更新说明过长，已按完整条目截断；完整内容见 CHANGELOG.md）';
+
+/**
+ * Keep whole entries up to maxRunes. When the text does not fit, cut on a
+ * line boundary and append a short notice instead of splitting an entry.
+ */
+export function clipReleaseNotes(text, maxRunes = 3500) {
+  const value = String(text ?? '').trim();
+  if (!value) return '';
+  const limit = Math.max(0, Math.floor(Number(maxRunes) || 0));
+  const runes = [...value];
+  if (runes.length <= limit) return value;
+  const notice = `\n${TRUNCATED_NOTICE}`;
+  const noticeRunes = [...notice].length;
+  const budget = limit - noticeRunes;
+  if (budget <= 0) return [...TRUNCATED_NOTICE].slice(0, limit).join('');
+  const lines = value.split('\n').map((line) => line.trim()).filter(Boolean);
+  const kept = [];
+  let used = 0;
+  for (const line of lines) {
+    const length = [...line].length;
+    const separator = kept.length ? 1 : 0;
+    if (used + separator + length > budget) break;
+    kept.push(line);
+    used += separator + length;
+  }
+  if (!kept.length) return [...TRUNCATED_NOTICE].slice(0, limit).join('');
+  return kept.join('\n') + notice;
+}
+
 // ---- Provider store persistence across Cloady --replace ----
 
 export const DEFAULT_PROVIDER_STORE_PATH = '/data/providers.json';
