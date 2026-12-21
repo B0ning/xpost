@@ -100,7 +100,11 @@ func TestSourceLanguageLabel(t *testing.T) {
 		{"Это русский текст.", "Русский"},
 		{"Это исходный текст на русском языке.", "Русский"},
 		{"Мы жывем у Беларусі.", "Беларуская"},
+		{"Гэта тэкст на беларускай мове.", "Беларуская"},
 		{"Беларуская мова з'яўляецца старажытнапісьменнай.", "Беларуская"},
+		{"В украинском языке есть буква і, а в русском её нет.", "Русский"},
+		{"Це український текст.", "Українська"},
+		{"Ово је српски текст.", "Српски"},
 		{"Биз түркменлериң бири. Түркменистанда яшайарыс.", "Türkmençe"},
 		{"Бизиң дилимиз түркмен дилидир.", "Türkmençe"},
 		{"This is an English sentence with a Russian word Привет and Ы.", "English"},
@@ -114,6 +118,26 @@ func TestSourceLanguageLabel(t *testing.T) {
 	} {
 		if got := sourceLanguageLabel(tc.source); got != tc.want {
 			t.Errorf("sourceLanguageLabel(%q) = %q, want %q", tc.source, got, tc.want)
+		}
+	}
+}
+
+func TestCyrillicLanguageOnlyUniqueLetters(t *testing.T) {
+	for _, tc := range []struct {
+		source string
+		want   string
+		ok     bool
+	}{
+		{"Слава Україні", "Українська", true},
+		{"з'яўляецца", "Беларуская", true},
+		{"љубав", "Српски", true},
+		{"Гэта тэкст на беларускай мове.", "", false},
+		{"В украинском языке есть буква і, а в русском её нет.", "", false},
+		{"Мы жывем у Беларусі.", "", false},
+		{"This is an English sentence with Україна", "", false},
+	} {
+		if got, ok := cyrillicLanguage(tc.source); got != tc.want || ok != tc.ok {
+			t.Errorf("cyrillicLanguage(%q) = (%q, %v), want (%q, %v)", tc.source, got, ok, tc.want, tc.ok)
 		}
 	}
 }

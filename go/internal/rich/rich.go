@@ -1022,6 +1022,15 @@ func sourceLanguageLabel(source string) string {
 		return label
 	}
 	info := whatlanggo.Detect(sample)
+	// whatlanggo's Cyrillic trigram profiles need a full sentence to be
+	// reliable, and a single quoted foreign letter can mislead short text.
+	// When it is not reliable on Cyrillic-dominant text, vote by common
+	// function words (the same fallback used for short Latin phrases).
+	if cyrillicDominant(sample) && !info.IsReliable() {
+		if label := cyrillicWordGuess(sample); label != "" {
+			return label
+		}
+	}
 	if info.Lang >= 0 && (info.IsReliable() || info.Confidence >= 0.25) {
 		if name, ok := languageEndonyms[info.Lang]; ok {
 			return name
@@ -1039,61 +1048,84 @@ func sourceLanguageLabel(source string) string {
 	return latinLanguageGuess(sample)
 }
 
-// cyrillicLanguage recognizes languages with distinctive Cyrillic letters
-// before falling back to whatlanggo. It only acts when Cyrillic letters make
-// up the majority of the sample's letters, so a Latin sentence quoting a
-// Cyrillic word keeps its Latin language.
-func cyrillicLanguage(sample string) (string, bool) {
-	cyrillicLetters, totalLetters := 0, 0
-	var ukrainian, belarusian, serbian, sharedI, russianSignal, nonRussian bool
+// cyrillicDominant reports whether Cyrillic letters make up the majority of
+// the sample's letters. A Latin sentence quoting a Cyrillic word therefore
+// keeps its Latin language.
+func cyrillicDominant(sample string) bool {
+	totalLetters, cyrillicLetters := 0, 0
 	for _, r := range sample {
 		if !unicode.IsLetter(r) {
 			continue
 		}
 		totalLetters++
-		if !unicode.Is(unicode.Cyrillic, r) {
-			continue
+		if unicode.Is(unicode.Cyrillic, r) {
+			cyrillicLetters++
 		}
-		cyrillicLetters++
+	}
+	return totalLetters > 0 && cyrillicLetters*2 > totalLetters
+}
+
+// cyrillicLanguage recognizes only unambiguous Cyrillic letter paths before
+// falling back to whatlanggo. Letters shared by several languages (ы/э/ё/і)
+// are deliberately not guessed here.
+func cyrillicLanguage(sample string) (string, bool) {
+	if !cyrillicDominant(sample) {
+		return "", false
+	}
+	for _, r := range sample {
 		switch unicode.ToLower(r) {
 		case 'ї', 'є', 'ґ':
-			ukrainian = true
+			return "Українська", true
 		case 'ў':
-			belarusian = true
+			return "Беларуская", true
 		case 'ђ', 'ћ', 'џ', 'љ', 'њ':
-			serbian = true
-		case 'і':
-			// Shared by Ukrainian and Belarusian; never evidence of Russian.
-			sharedI = true
-		case 'ы', 'э', 'ё':
-			russianSignal = true
-		case 'ә', 'ғ', 'қ', 'ң', 'ө', 'ү', 'һ', 'җ', 'ѓ', 'ќ', 'ѕ', 'ұ':
-			// Turkic/Macedonian Cyrillic letters rule out a Russian override.
-			nonRussian = true
+			return "Српски", true
 		}
 	}
-	if totalLetters == 0 || cyrillicLetters*2 <= totalLetters {
-		return "", false
+	return "", false
+}
+
+type cyrillicLanguageProfile struct {
+	label string
+	words map[string]struct{}
+}
+
+var cyrillicLanguageProfiles = []cyrillicLanguageProfile{
+	{"Русский", wordSet("это", "есть", "нет", "её", "привет", "дела", "сегодня", "хорошая", "погода", "русский", "русском", "языке", "исходный", "был", "была", "были", "будет", "быть", "когда", "если", "уже", "или", "только", "тоже", "очень", "себя", "меня", "тебя", "его", "она", "они", "что", "как", "так", "все", "ещё", "еще", "для", "без", "можно", "кто", "этот", "эта", "эти", "того", "этого", "потому", "чтобы")},
+	{"Беларуская", wordSet("гэта", "гэты", "гэтая", "гэтага", "гэтай", "тэкст", "беларускай", "беларуская", "беларускі", "беларусі", "беларусь", "мове", "мова", "мовы", "жывем", "жыве", "жыць", "што", "як", "які", "якая", "ёсць", "няма", "але", "або", "ці", "вельмі", "тут", "там", "дзе", "калі", "таму", "тады", "таксама", "толькі", "можа", "трэба", "быў", "была", "былі", "будзе", "сваю", "сваёй", "дзякуй", "прывітанне", "добра")},
+	{"Українська", wordSet("це", "цей", "ця", "ці", "що", "як", "який", "яка", "яке", "які", "та", "є", "немає", "був", "була", "були", "буде", "нічого", "український", "українська", "українському", "мова", "мові", "мови", "привіт", "дякую", "дуже", "тому", "тоді", "також", "тільки", "може", "треба", "тебе", "мені", "його", "її", "їх", "ще", "вже", "теж")},
+	{"Српски", wordSet("ово", "овај", "ова", "је", "су", "није", "што", "који", "која", "које", "српски", "али", "или", "ако", "када", "где", "зашто", "био", "била", "били", "ће", "сада", "увек", "никад", "веома", "врло", "такође", "него", "човек")},
+	{"Български", wordSet("това", "този", "тази", "тези", "съм", "сме", "сте", "ще", "бил", "била", "били", "има", "няма", "много", "добре", "благодаря", "здравей", "български", "език", "който", "която", "което", "които", "защото", "когато", "където", "така", "също", "само", "сега", "винаги", "никога", "хора")},
+}
+
+// cyrillicWordGuess votes by common Cyrillic function words when whatlanggo
+// cannot reliably classify a short Cyrillic text. A tie abstains.
+func cyrillicWordGuess(sample string) string {
+	tokens := strings.FieldsFunc(strings.ToLower(sample), func(r rune) bool {
+		return !unicode.IsLetter(r)
+	})
+	if len(tokens) == 0 {
+		return ""
 	}
-	switch {
-	case ukrainian:
-		return "Українська", true
-	case belarusian:
-		return "Беларуская", true
-	case serbian:
-		return "Српски", true
-	case sharedI && russianSignal:
-		// Belarusian uses both і and ы; Ukrainian uses і without ы.
-		return "Беларуская", true
-	case sharedI || nonRussian:
-		// Hand Ukrainian without distinctive letters and Turkic Cyrillic to
-		// whatlanggo instead of guessing Russian.
-		return "", false
-	case russianSignal:
-		return "Русский", true
-	default:
-		return "", false
+	best, bestScore, tied := "", 0, false
+	for _, profile := range cyrillicLanguageProfiles {
+		score := 0
+		for _, token := range tokens {
+			if _, ok := profile.words[token]; ok {
+				score++
+			}
+		}
+		switch {
+		case score > bestScore:
+			best, bestScore, tied = profile.label, score, false
+		case score == bestScore && score > 0:
+			tied = true
+		}
 	}
+	if tied {
+		return ""
+	}
+	return best
 }
 
 type latinLanguageProfile struct {
