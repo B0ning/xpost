@@ -290,6 +290,13 @@ func (h *Handler) Handle(ctx context.Context, raw map[string]any) error {
 		}
 		defer h.end(key, true)
 	}
+	if value, present := raw["guest_message"]; present {
+		guest, _ := value.(map[string]any)
+		if guest == nil {
+			return nil
+		}
+		return h.handleGuestUpdate(ctx, raw, guest)
+	}
 	if message, _ := raw["message"].(map[string]any); message != nil {
 		plan := h.classifyMessage(ctx, message)
 		switch plan.action {
@@ -332,6 +339,9 @@ func logUpdateDetail(ctx context.Context, raw map[string]any) {
 	} else if message, ok := raw["message"].(map[string]any); ok {
 		kind = "message"
 		queryLen = len([]rune(text(message["text"])))
+	} else if guest, ok := raw["guest_message"].(map[string]any); ok {
+		kind = "guest_message"
+		queryLen = len([]rune(text(guest["text"])))
 	}
 	trace.Log(ctx, "update", "kind=%s query_len=%d", kind, queryLen)
 	logging.Debug(ctx, "webhook update", "kind", kind, "query_len", queryLen)
@@ -1804,7 +1814,7 @@ func (h *Handler) SetWebhook(ctx context.Context, webhookURL string) error {
 	}
 	return h.request(ctx, "setWebhook", map[string]any{
 		"url": webhookURL, "secret_token": h.Secret(),
-		"allowed_updates": []string{"message", "inline_query", "callback_query", "chosen_inline_result"},
+		"allowed_updates": []string{"message", "inline_query", "callback_query", "chosen_inline_result", "guest_message"},
 	})
 }
 
@@ -1873,8 +1883,9 @@ func (h *Handler) requestResult(ctx context.Context, method string, payload map[
 		return nil, &apiError{method: method, status: resp.StatusCode, description: decoded.Description}
 	}
 	result = map[string]any{}
-	if len(decoded.Result) > 0 && decoded.Result[0] == '{' {
-		resultDecoder := json.NewDecoder(bytes.NewReader(decoded.Result))
+	trimmedResult := bytes.TrimSpace(decoded.Result)
+	if len(trimmedResult) > 0 && trimmedResult[0] == '{' {
+		resultDecoder := json.NewDecoder(bytes.NewReader(trimmedResult))
 		resultDecoder.UseNumber()
 		if err := resultDecoder.Decode(&result); err != nil {
 			return nil, fmt.Errorf("telegram %s %d: invalid result", method, resp.StatusCode)

@@ -242,6 +242,7 @@ func New(cfg Config) http.Handler {
 	s.updates = newUpdateQueue(tg, s.metrics, updateWorkers, updateQueueLen)
 	s.fastUpdates = newUpdateQueue(tg, s.metrics, fastUpdateWorkers, fastUpdateQueueLen)
 	s.chosen = newUpdateQueue(tg, s.metrics, chosenWorkers, chosenQueueLen)
+	s.guestUpdates = newUpdateQueue(tg, s.metrics, guestWorkers, guestQueueLen)
 	s.fyTranslate = newUpdateQueue(tg, s.metrics, cfg.TelegramTextTranslateWorkers, cfg.TelegramTextTranslateQueueLen)
 	if cfg.TelegramToken != "" && cfg.PublicBase != "" {
 		go s.configureTelegram(tg)
@@ -331,20 +332,21 @@ func translateChainTester(store provider.ProviderStore) admin.ChainTester {
 }
 
 type server struct {
-	cfg         Config
-	translator  *translate.Translator
-	cardMu      sync.Mutex
-	cards       map[string]*cardEntry
-	linkPanels  map[string]*cardEntry
-	flights     map[string]*cardCall
-	covers      map[string]coverEntry
-	telegram    *telegram.Handler
-	updates     *updateQueue
-	fastUpdates *updateQueue
-	chosen      *updateQueue
-	fyTranslate *updateQueue
-	metrics     *serverMetrics
-	cardSlots   chan struct{}
+	cfg          Config
+	translator   *translate.Translator
+	cardMu       sync.Mutex
+	cards        map[string]*cardEntry
+	linkPanels   map[string]*cardEntry
+	flights      map[string]*cardCall
+	covers       map[string]coverEntry
+	telegram     *telegram.Handler
+	updates      *updateQueue
+	fastUpdates  *updateQueue
+	chosen       *updateQueue
+	guestUpdates *updateQueue
+	fyTranslate  *updateQueue
+	metrics      *serverMetrics
+	cardSlots    chan struct{}
 
 	tgMu     sync.Mutex
 	tgStatus string
@@ -614,6 +616,13 @@ func (s *server) healthStatus() (cardReady, ready, degraded bool, reasons []stri
 	return
 }
 
+func guestQueueDepth(queue *updateQueue) int {
+	if queue == nil {
+		return 0
+	}
+	return queue.depth()
+}
+
 func (s *server) health(w http.ResponseWriter, _ *http.Request) {
 	cardReady, ready, degraded, reasons := s.healthStatus()
 	fyQueue := 0
@@ -634,6 +643,7 @@ func (s *server) health(w http.ResponseWriter, _ *http.Request) {
 		"updateQueue":      s.updates.depth(),
 		"inlineQueue":      s.fastUpdates.depth(),
 		"chosenQueue":      s.chosen.depth(),
+		"guestQueue":       guestQueueDepth(s.guestUpdates),
 		"fyTranslateQueue": fyQueue,
 	})
 }
@@ -1648,7 +1658,7 @@ func runUpdateWithDeadline(update map[string]any, handler updateHandler, deadlin
 // updateKind names the update type without logging the payload: a message or
 // inline query carries user text that must not reach the log.
 func updateKind(update map[string]any) string {
-	for _, kind := range []string{"callback_query", "chosen_inline_result", "inline_query", "message"} {
+	for _, kind := range []string{"callback_query", "chosen_inline_result", "inline_query", "message", "guest_message"} {
 		if _, ok := update[kind]; ok {
 			return kind
 		}

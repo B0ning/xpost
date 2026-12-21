@@ -59,6 +59,9 @@ func botTarget(payload map[string]any) string {
 	if id := botID(payload["callback_query_id"]); id != "" {
 		return botFingerprint("callback", id, "")
 	}
+	if id := botID(payload["guest_query_id"]); id != "" {
+		return botFingerprint("guest", id, "")
+	}
 	return ""
 }
 
@@ -87,6 +90,11 @@ func (call botCall) finish(status int, result map[string]any, err error) {
 	if event.Action == "send" && event.Outcome == "ok" && call.chat != "" {
 		if id := botID(result["message_id"]); id != "" {
 			event.Target = botFingerprint("message", call.chat, id)
+		}
+	}
+	if event.Outcome == "ok" {
+		if id := botID(result["inline_message_id"]); id != "" {
+			event.Target = botFingerprint("inline", id, "")
 		}
 	}
 	seq := trace.RecordBot(call.ctx, event)
@@ -137,6 +145,16 @@ func botClassification(method string, payload map[string]any) (action, kind stri
 		}
 		result, _ := results[0].(map[string]any)
 		payload, _ = result["input_message_content"].(map[string]any)
+	case "answerGuestQuery":
+		action = "inline_answer"
+		result, _ := payload["result"].(map[string]any)
+		if result == nil {
+			return action, "guest_error", 0
+		}
+		payload, _ = result["input_message_content"].(map[string]any)
+		if payload == nil {
+			return action, "guest_error", 0
+		}
 	case "editMessageMedia":
 		return "edit", "card", 0
 	case "editMessageReplyMarkup":
@@ -156,6 +174,14 @@ func botClassification(method string, payload map[string]any) (action, kind stri
 		plain := text(payload["text"])
 		if action == "inline_answer" {
 			plain = text(payload["message_text"])
+		}
+		if method == "answerGuestQuery" {
+			switch plain {
+			case guestPlaceholderText:
+				return action, "placeholder", 0
+			case unsupportedReplyText:
+				return action, "failure", 0
+			}
 		}
 		if value, ok := botTextPlaceholder(plain); ok {
 			return action, "placeholder", value

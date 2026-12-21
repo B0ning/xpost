@@ -704,7 +704,7 @@ if (botToken) {
       body: JSON.stringify({
         url: `${publicBase}/tg/webhook`,
         secret_token: secret,
-        allowed_updates: ['inline_query', 'callback_query', 'chosen_inline_result', 'message'],
+        allowed_updates: ['inline_query', 'callback_query', 'chosen_inline_result', 'message', 'guest_message'],
         drop_pending_updates: dropPendingUpdates,
       }),
       signal: AbortSignal.timeout(20_000),
@@ -718,6 +718,7 @@ if (botToken) {
       const allowed = data?.result?.allowed_updates ?? [];
       log(`Telegram webhook updates: ${allowed.join(', ')}`);
       if (!allowed.includes('chosen_inline_result')) console.error('[deploy] 警告：chosen_inline_result 未订阅，后台编辑不会执行');
+      if (!allowed.includes('guest_message')) console.error('[deploy] 警告：guest_message 未订阅，Guest Mode 更新不会送达');
     } catch { /* 应用启动时会再次设置 */ }
   } catch (e) {
     log(`Telegram webhook 本地设置跳过（应用启动时会重试）：${e.message}`);
