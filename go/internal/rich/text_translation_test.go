@@ -210,6 +210,7 @@ func TestBuildTextTranslationEqualShowsSingleCopy(t *testing.T) {
 	}{
 		{"你好", "你好", "你好", 1},
 		{" 你好\n世界 ", "你好\n世界", "你好", 1},
+		{"用React开发", "用 React 开发", "用 React 开发", 1},
 		{repeatLines("这是很长的中文原文。", 8), repeatLines("这是很长的中文原文。", 8), "这是很长的中文原文。", 8},
 	} {
 		html := BuildTextTranslation(tc.source, tc.translation)

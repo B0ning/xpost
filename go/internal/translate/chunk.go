@@ -98,7 +98,7 @@ func (e *providerEngine) translate(ctx context.Context, value string) (string, e
 }
 
 func hasChunkProse(chunk string) bool {
-	prose := strings.TrimSpace(metadataPattern.ReplaceAllString(chunk, " "))
+	prose := strings.TrimSpace(stripMetadata(chunk))
 	for _, r := range prose {
 		if unicode.IsLetter(r) {
 			return true
@@ -386,12 +386,18 @@ func isSentenceStop(r rune) bool {
 // boundaries never fall inside them.
 func protectedRuneMask(text string) []bool {
 	mask := make([]bool, utf8.RuneCountInString(text))
-	for _, span := range metadataPattern.FindAllStringIndex(text, -1) {
-		start := utf8.RuneCountInString(text[:span[0]])
-		end := start + utf8.RuneCountInString(text[span[0]:span[1]])
+	protect := func(startByte, endByte int) {
+		start := utf8.RuneCountInString(text[:startByte])
+		end := start + utf8.RuneCountInString(text[startByte:endByte])
 		for i := start; i < end && i < len(mask); i++ {
 			mask[i] = true
 		}
+	}
+	for _, span := range urlSpansIn(text) {
+		protect(span.start, span.end)
+	}
+	for _, span := range metadataPattern.FindAllStringIndex(text, -1) {
+		protect(span[0], span[1])
 	}
 	return mask
 }

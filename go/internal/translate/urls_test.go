@@ -77,8 +77,8 @@ func TestTranslateMasksURLsAndRestoresExact(t *testing.T) {
 func TestTranslateRestoresMultipleRepeatedAndPunctuatedURLs(t *testing.T) {
 	const (
 		first  = "https://example.com/a?x=1#frag"
-		last   = "https://example.com/b?q=2."
-		source = first + " open " + first + " then " + last
+		last   = "https://example.com/b?q=2"
+		source = first + " open " + first + " then " + last + "."
 	)
 	var (
 		mu       sync.Mutex
@@ -89,7 +89,7 @@ func TestTranslateRestoresMultipleRepeatedAndPunctuatedURLs(t *testing.T) {
 		mu.Lock()
 		requests = append(requests, user)
 		mu.Unlock()
-		writeTranslationJSON(w, "[[XPOST_URL_0]] 打开 [[XPOST_URL_1]] 再看 [[ XPOST_URL_2 ]]")
+		writeTranslationJSON(w, "[[XPOST_URL_0]] 打开 [[XPOST_URL_1]] 再看 [[ XPOST_URL_2 ]].")
 	}))
 	defer server.Close()
 
@@ -98,7 +98,7 @@ func TestTranslateRestoresMultipleRepeatedAndPunctuatedURLs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := first + " 打开 " + first + " 再看 " + last
+	want := first + " 打开 " + first + " 再看 " + last + "."
 	if got != want {
 		t.Fatalf("translation = %q, want %q", got, want)
 	}
@@ -111,7 +111,7 @@ func TestTranslateRestoresMultipleRepeatedAndPunctuatedURLs(t *testing.T) {
 	if strings.Contains(request, "https://example.com") {
 		t.Fatalf("provider request leaked url: %q", request)
 	}
-	for _, placeholder := range []string{"[[XPOST_URL_0]]", "[[XPOST_URL_1]]", "[[XPOST_URL_2]]"} {
+	for _, placeholder := range []string{"[[XPOST_URL_0]]", "[[XPOST_URL_1]]", "[[XPOST_URL_2]]."} {
 		if !strings.Contains(request, placeholder) {
 			t.Fatalf("provider request missing %s: %q", placeholder, request)
 		}
@@ -203,17 +203,115 @@ func TestTranslateMissingURLPlaceholderIsRetryableValidationError(t *testing.T) 
 	}
 }
 
-func TestRestoreURLsRejectsOutOfRangePlaceholder(t *testing.T) {
-	_, err := restoreURLs("新版本 "+urlPlaceholder(1), []string{"https://example.com/a"})
-	var validation *outputValidationError
-	if !errors.As(err, &validation) || validation.reason != "missing url placeholder" {
-		t.Fatalf("restore error = %v, want missing url placeholder", err)
+func TestRestoreURLsStrictPlaceholderContract(t *testing.T) {
+	cases := []struct {
+		name   string
+		output string
+		urls   []string
+		reason string
+	}{
+		{"missing", "没有链接", []string{"https://example.com/a"}, "missing url placeholder"},
+		{"duplicate", urlPlaceholder(0) + " " + urlPlaceholder(0), []string{"https://example.com/a", "https://example.com/b"}, "invalid url placeholder"},
+		{"extra", urlPlaceholder(0) + " " + urlPlaceholder(1), []string{"https://example.com/a"}, "missing url placeholder"},
+		{"out of range", urlPlaceholder(1), []string{"https://example.com/a"}, "missing url placeholder"},
+		{"residual without urls", "原文 " + urlPlaceholder(0), nil, "unexpected url placeholder"},
 	}
-	// Placeholders outside the masked range are left untouched when the
-	// request had no URLs to mask.
-	kept, err := restoreURLs("原文 [[XPOST_URL_0]]", nil)
-	if err != nil || kept != "原文 [[XPOST_URL_0]]" {
-		t.Fatalf("out-of-scope placeholder = %q, err=%v", kept, err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := restoreURLs(tc.output, tc.urls)
+			var validation *outputValidationError
+			if !errors.As(err, &validation) || validation.reason != tc.reason {
+				t.Fatalf("restore error = %v, want %q", err, tc.reason)
+			}
+			if !retryableOutput(err) {
+				t.Fatalf("placeholder validation must be retryable: %v", err)
+			}
+		})
+	}
+}
+
+func TestTranslateURLMaskKeepsBoundaryProseAndPunctuation(t *testing.T) {
+	cases := []struct {
+		name   string
+		source string
+		masked string
+		reply  string
+		want   string
+	}{
+		{
+			name:   "cjk punctuation and prose",
+			source: "見て https://example.com/a。続きを読む",
+			masked: "見て [[XPOST_URL_0]]。続きを読む",
+			reply:  "看看 [[XPOST_URL_0]]。继续阅读",
+			want:   "看看 https://example.com/a。继续阅读",
+		},
+		{
+			name:   "english parentheses and comma",
+			source: "See (https://example.com/a?x=1), then continue.",
+			masked: "See ([[XPOST_URL_0]]), then continue.",
+			reply:  "阅读 ([[XPOST_URL_0]]), 然后继续。",
+			want:   "阅读 (https://example.com/a?x=1), 然后继续。",
+		},
+		{
+			name:   "quotes",
+			source: `Read "https://example.com/q", ok`,
+			masked: `Read "[[XPOST_URL_0]]", ok`,
+			reply:  `阅读 "[[XPOST_URL_0]]"，好的`,
+			want:   `阅读 "https://example.com/q"，好的`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var user string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, user = captureTranslationMessages(r)
+				writeTranslationJSON(w, tc.reply)
+			}))
+			defer server.Close()
+			tr := New(Config{Base: server.URL, Key: "secret-key", Model: "m", Timeout: time.Second, Client: server.Client()})
+			got, err := tr.Translate(context.Background(), tc.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if user != tc.masked {
+				t.Fatalf("provider request = %q, want %q", user, tc.masked)
+			}
+			if got != tc.want {
+				t.Fatalf("translation = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTranslateWithoutURLsOmitsPlaceholderPromptAndRejectsResidual(t *testing.T) {
+	var system, user string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		system, user = captureTranslationMessages(r)
+		writeTranslationJSON(w, "新版本已上线。")
+	}))
+	defer server.Close()
+	tr := New(Config{Base: server.URL, Key: "secret-key", Model: "m", Timeout: time.Second, Client: server.Client()})
+	if got, err := tr.chat(context.Background(), "New version is live.", false); err != nil || got != "新版本已上线。" {
+		t.Fatalf("chat = %q, err=%v", got, err)
+	}
+	for _, forbidden := range []string{"占位符", "XPOST_URL"} {
+		if strings.Contains(system, forbidden) || strings.Contains(user, forbidden) {
+			t.Fatalf("no-url prompt mentioned %q: system=%q user=%q", forbidden, system, user)
+		}
+	}
+
+	residual := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTranslationJSON(w, "新版本 "+urlPlaceholder(0)+" 已上线")
+	}))
+	defer residual.Close()
+	tr = New(Config{Base: residual.URL, Key: "secret-key", Model: "m", Timeout: time.Second, Client: residual.Client()})
+	_, err := tr.chat(context.Background(), "New version is live.", false)
+	var validation *outputValidationError
+	if !errors.As(err, &validation) || validation.reason != "unexpected url placeholder" {
+		t.Fatalf("residual placeholder error = %v", err)
+	}
+	if !retryableOutput(err) {
+		t.Fatalf("residual placeholder must be retryable: %v", err)
 	}
 }
 

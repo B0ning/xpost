@@ -870,8 +870,8 @@ const (
 // copy. HTML is escaped and paragraphs follow the same rules as the rest of
 // the rich renderer.
 func BuildTextTranslation(source, translation string) string {
-	source = strings.TrimSpace(source)
-	translation = strings.TrimSpace(translation)
+	source = strings.TrimSpace(textutil.SpaceCJK(source))
+	translation = strings.TrimSpace(textutil.SpaceCJK(translation))
 	if translation == "" {
 		translation = source
 	}

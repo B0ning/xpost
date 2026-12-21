@@ -1362,7 +1362,8 @@ func (r *Renderer) prepareNode(ctx context.Context, node *cardNode, images []ima
 	// URL in the body would duplicate the panel right below it.
 	bodyText = stripArticleURL(bodyText, node.tweet.Article)
 	node.lines = r.wrapParagraphs(bodyText, bodyWidth, node.fontSize, 500)
-	if translated := strings.TrimSpace(node.tweet.Translation); translated != "" && translated != strings.TrimSpace(node.tweet.Text) {
+	if translated := strings.TrimSpace(node.tweet.Translation); translated != "" &&
+		textutil.SpaceCJK(translated) != textutil.SpaceCJK(strings.TrimSpace(node.tweet.Text)) {
 		if link := node.tweet.LinkCard; link != nil {
 			translated = stripMatchingURL(translated, link.URL)
 		}
