@@ -195,6 +195,12 @@ func replyTriggerMessageRejectReason(message map[string]any, chatType string) st
 	if fieldPresent(message, "external_reply") {
 		return "external_reply"
 	}
+	if fieldPresent(message, "via_bot") {
+		return "via_bot"
+	}
+	if fieldPresent(message, "guest_bot_caller_user") || fieldPresent(message, "guest_bot_caller_chat") {
+		return "guest_bot_caller"
+	}
 	if fieldPresent(message, "rich_message") {
 		return "rich_message"
 	}
@@ -218,6 +224,15 @@ func replyTargetRejectReason(target map[string]any) string {
 	}
 	if fieldPresent(target, "external_reply") {
 		return "external_reply"
+	}
+	if fieldPresent(target, "via_bot") {
+		return "via_bot"
+	}
+	if fieldPresent(target, "guest_bot_caller_user") || fieldPresent(target, "guest_bot_caller_chat") {
+		return "guest_bot_caller"
+	}
+	if fieldPresent(target, "guest_query_id") {
+		return "guest_message"
 	}
 	if isBotMessage(target) {
 		return "bot"
@@ -319,22 +334,36 @@ func (h *Handler) classifyMessage(ctx context.Context, message map[string]any) m
 }
 
 func (h *Handler) rejectUnsupportedReply(ctx context.Context, message map[string]any, plan messagePlan) error {
-	key := ""
+	messageKey := ""
+	if plan.chatID != "" && plan.messageID != "" {
+		messageKey = "message:" + plan.chatID + ":" + plan.messageID
+	}
+	groupKey := ""
 	if plan.chatID != "" {
 		if groupID := text(message["media_group_id"]); groupID != "" {
-			key = "reply-group:" + plan.chatID + ":" + groupID
-		} else if plan.messageID != "" {
-			key = "message:" + plan.chatID + ":" + plan.messageID
+			groupKey = "reply-group:" + plan.chatID + ":" + groupID
 		}
 	}
-	if key != "" && !h.begin(key) {
+	if messageKey != "" && !h.begin(messageKey) {
 		logging.Debug(ctx, "unsupported reply suppressed", "reason", plan.reason)
 		return nil
 	}
+	messageHeld := messageKey != ""
+	if groupKey != "" && !h.begin(groupKey) {
+		if messageHeld {
+			h.end(messageKey, true)
+		}
+		logging.Debug(ctx, "unsupported reply suppressed", "reason", plan.reason)
+		return nil
+	}
+	groupHeld := groupKey != ""
 	logging.Debug(ctx, "unsupported reply rejected", "reason", plan.reason)
 	_, err := h.sendMessage(trace.WithoutRecorder(ctx), plan.chatID, plan.messageID, unsupportedReplyText)
-	if key != "" {
-		h.end(key, err == nil)
+	if messageHeld {
+		h.end(messageKey, err == nil)
+	}
+	if groupHeld {
+		h.end(groupKey, err == nil)
 	}
 	if err != nil {
 		logging.Warn(ctx, "unsupported reply send failed")

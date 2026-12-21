@@ -21,6 +21,10 @@ const (
 	fastUpdateQueueLen = 64
 	chosenWorkers      = 2
 	chosenQueueLen     = 32
+	// guestWorkers/QueueLen bound Telegram Guest Mode updates apart from
+	// member messages and inline/chosen traffic.
+	guestWorkers  = 2
+	guestQueueLen = 32
 	// fyTranslateWorkers/QueueLen bound explicit inline text translation apart
 	// from the X chosen lane; app.Config can override both.
 	fyTranslateWorkers  = 2
@@ -142,6 +146,11 @@ func (s *server) metricsHandler(w http.ResponseWriter, _ *http.Request) {
 	write("xpost_webhook_queue_depth", "Updates waiting in the worker queue.", "gauge", int64(s.updates.depth()))
 	write("xpost_inline_queue_depth", "Inline and callback updates waiting in the fast queue.", "gauge", int64(s.fastUpdates.depth()))
 	write("xpost_chosen_queue_depth", "Chosen inline results waiting in their dedicated queue.", "gauge", int64(s.chosen.depth()))
+	guestDepth := int64(0)
+	if s.guestUpdates != nil {
+		guestDepth = int64(s.guestUpdates.depth())
+	}
+	write("xpost_guest_queue_depth", "Guest mode updates waiting in their dedicated queue.", "gauge", guestDepth)
 	if s.fyTranslate != nil {
 		write("xpost_fy_translate_queue_depth", "Inline text translation updates waiting in their dedicated queue.", "gauge", int64(s.fyTranslate.depth()))
 	}
@@ -203,6 +212,11 @@ func (s *server) queueFor(update map[string]any) *updateQueue {
 		// A chosen result is a user-visible delivery, not a background parse;
 		// keep it off the slow lane without letting it block inline popups.
 		return s.chosen
+	case "guest_message":
+		if s.guestUpdates != nil {
+			return s.guestUpdates
+		}
+		return s.updates
 	default:
 		return s.updates
 	}

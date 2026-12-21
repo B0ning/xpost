@@ -1,0 +1,191 @@
+package telegram
+
+import (
+	"context"
+	"strings"
+
+	"xpost/internal/logging"
+	"xpost/internal/trace"
+)
+
+const (
+	guestPlaceholderText = "正在解析…"
+	guestPlaceholderID   = "xpost-guest-placeholder"
+	guestErrorID         = "xpost-guest-error"
+	guestErrorLabel      = "暂不支持该消息"
+)
+
+type guestAction int
+
+const (
+	guestIgnore guestAction = iota
+	guestReject
+	guestParse
+)
+
+type guestPlan struct {
+	action    guestAction
+	chatID    string
+	messageID string
+	chatType  string
+	link      supportedXLink
+	reason    string
+}
+
+func guestArticleResult(id, title, description, messageText string) map[string]any {
+	return map[string]any{
+		"type":        "article",
+		"id":          id,
+		"title":       title,
+		"description": description,
+		"input_message_content": map[string]any{
+			"message_text":         messageText,
+			"link_preview_options": map[string]any{"is_disabled": true},
+		},
+	}
+}
+
+func guestPlaceholderResult() map[string]any {
+	return guestArticleResult(guestPlaceholderID, "XPost", guestPlaceholderText, guestPlaceholderText)
+}
+
+func guestErrorResult() map[string]any {
+	return guestArticleResult(guestErrorID, "XPost", guestErrorLabel, unsupportedReplyText)
+}
+
+// answerGuestQuery answers a guest query exactly once. The caller is
+// responsible for making sure this method is never retried for one query.
+func (h *Handler) answerGuestQuery(ctx context.Context, queryID string, result map[string]any) (string, error) {
+	if strings.TrimSpace(queryID) == "" {
+		return "", nil
+	}
+	response, err := h.requestResult(trace.WithoutRecorder(ctx), "answerGuestQuery", map[string]any{
+		"guest_query_id": queryID,
+		"result":         result,
+	})
+	if err != nil {
+		return "", err
+	}
+	inlineMessageID, _ := response["inline_message_id"].(string)
+	return strings.TrimSpace(inlineMessageID), nil
+}
+
+func guestTriggerKeys(message map[string]any, queryID string) []string {
+	fingerprint := botFingerprint("guest", queryID, "")
+	keys := []string{"guest-query:" + fingerprint}
+	chat := mapField(message["chat"])
+	chatID := botID(chat["id"])
+	messageID := botID(message["message_id"])
+	if chatID != "" && messageID != "" {
+		keys = append(keys, "message:"+chatID+":"+messageID)
+	} else {
+		// Never store the bare guest_query_id in memory keys or logs.
+		keys = append(keys, "guest:"+fingerprint)
+	}
+	if chatID != "" {
+		if groupID := text(message["media_group_id"]); groupID != "" {
+			keys = append(keys, "reply-group:"+chatID+":"+groupID)
+		}
+	}
+	return keys
+}
+
+func (h *Handler) classifyGuestMessage(ctx context.Context, message map[string]any) guestPlan {
+	chat := mapField(message["chat"])
+	plan := guestPlan{
+		chatID:    botID(chat["id"]),
+		messageID: botID(message["message_id"]),
+		chatType:  strings.ToLower(strings.TrimSpace(text(chat["type"]))),
+	}
+	if strings.TrimSpace(text(message["guest_query_id"])) == "" || isBotMessage(message) {
+		plan.action = guestIgnore
+		return plan
+	}
+	plan.action = guestReject
+	if reason := replyTriggerMessageRejectReason(message, plan.chatType); reason != "" {
+		plan.reason = reason
+		return plan
+	}
+	// Guest V1 requires an explicit @BOT even in private chats and groups.
+	if !h.messageMentionsBot(ctx, message) {
+		plan.reason = "mention_required"
+		return plan
+	}
+	reply := classifyReplyTrigger(message, messagePlan{
+		chatID: plan.chatID, messageID: plan.messageID, chatType: plan.chatType,
+	})
+	if reply.action != messageReplyParse {
+		plan.reason = reply.reason
+		return plan
+	}
+	plan.action = guestParse
+	plan.link = reply.link
+	return plan
+}
+
+func (h *Handler) handleGuestUpdate(ctx context.Context, raw, message map[string]any) error {
+	queryID := strings.TrimSpace(text(message["guest_query_id"]))
+	if queryID == "" || isBotMessage(message) {
+		return nil
+	}
+	keys := guestTriggerKeys(message, queryID)
+	acquired := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if !h.begin(key) {
+			for _, prior := range acquired {
+				h.end(prior, true)
+			}
+			logging.Debug(ctx, "guest trigger suppressed")
+			return nil
+		}
+		acquired = append(acquired, key)
+	}
+	defer func() {
+		for _, key := range acquired {
+			h.end(key, true)
+		}
+	}()
+
+	plan := h.classifyGuestMessage(ctx, message)
+	switch plan.action {
+	case guestReject:
+		return h.rejectGuestMessage(ctx, plan, queryID)
+	case guestParse:
+		return h.handleGuestParse(ctx, raw, plan, queryID)
+	default:
+		return nil
+	}
+}
+
+func (h *Handler) rejectGuestMessage(ctx context.Context, plan guestPlan, queryID string) error {
+	logging.Debug(ctx, "guest query rejected", "reason", plan.reason)
+	inlineMessageID, err := h.answerGuestQuery(ctx, queryID, guestErrorResult())
+	if err != nil {
+		logging.Warn(ctx, "guest answer failed", "outcome", botOutcome(0, nil, err))
+		return nil
+	}
+	if inlineMessageID == "" {
+		logging.Warn(ctx, "guest answer failed", "outcome", "missing_inline_message_id")
+	}
+	return nil
+}
+
+func (h *Handler) handleGuestParse(ctx context.Context, raw map[string]any, plan guestPlan, queryID string) error {
+	inlineMessageID, err := h.answerGuestQuery(ctx, queryID, guestPlaceholderResult())
+	if err != nil {
+		logging.Warn(ctx, "guest answer failed", "outcome", botOutcome(0, nil, err))
+		return nil
+	}
+	if inlineMessageID == "" {
+		logging.Warn(ctx, "guest answer failed", "outcome", "missing_inline_message_id")
+		return nil
+	}
+	traceCtx, _ := h.ensureTrace(ctx)
+	logUpdateDetail(traceCtx, raw)
+	return h.deliver(traceCtx, deliveryTarget{
+		inlineMessageID: inlineMessageID,
+		kind:            plan.link.kind,
+		id:              plan.link.id,
+		link:            plan.link.link,
+	})
+}

@@ -33,6 +33,10 @@ type telegramFake struct {
 	// reject makes the fake answer 400 for a payload, so a test can drive the
 	// rich downgrade tiers.
 	reject func(method string, payload map[string]any) bool
+	// answerGuestQuery normally returns a SentGuestMessage with an inline id;
+	// tests can override either field to inject failures or missing ids.
+	guestInlineMessageID string
+	guestResponse        string
 }
 
 func (f *telegramFake) handler(w http.ResponseWriter, r *http.Request) {
@@ -44,10 +48,29 @@ func (f *telegramFake) handler(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.calls = append(f.calls, telegramCall{method: method, payload: payload})
 	reject := f.reject
+	guestInlineID := f.guestInlineMessageID
+	guestResponse := f.guestResponse
 	f.mu.Unlock()
 	w.Header().Set("content-type", "application/json")
 	if reject != nil && reject(method, payload) {
 		_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}`))
+		return
+	}
+	if method == "answerGuestQuery" {
+		if guestResponse != "" {
+			_, _ = w.Write([]byte(guestResponse))
+			return
+		}
+		if guestInlineID == "" {
+			guestInlineID = "guest-ms-1"
+		}
+		response, _ := json.Marshal(map[string]any{
+			"ok": true,
+			"result": map[string]any{
+				"inline_message_id": guestInlineID,
+			},
+		})
+		_, _ = w.Write(response)
 		return
 	}
 	if method == "sendMessage" || method == "sendRichMessage" {
@@ -70,9 +93,11 @@ func (f *telegramFake) find(method string) []telegramCall {
 }
 
 type roundTripFake struct {
-	mu        sync.Mutex
-	calls     []telegramCall
-	messageID int
+	mu            sync.Mutex
+	calls         []telegramCall
+	messageID     int
+	guestInlineID string
+	guestResponse string
 	// handle may return an error or a response. A nil response means the
 	// default success body.
 	handle func(req *http.Request, method string, payload map[string]any) (*http.Response, error)
@@ -89,6 +114,8 @@ func (f *roundTripFake) RoundTrip(req *http.Request) (*http.Response, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, telegramCall{method: method, payload: payload})
 	handle := f.handle
+	guestInlineID := f.guestInlineID
+	guestResponse := f.guestResponse
 	f.mu.Unlock()
 	if handle != nil {
 		resp, err := handle(req, method, payload)
@@ -104,7 +131,22 @@ func (f *roundTripFake) RoundTrip(req *http.Request) (*http.Response, error) {
 	messageID := f.messageID
 	f.mu.Unlock()
 	responseBody := `{"ok":true,"result":true}`
-	if method == "sendMessage" || method == "sendRichMessage" {
+	if method == "answerGuestQuery" {
+		if guestResponse != "" {
+			responseBody = guestResponse
+		} else {
+			if guestInlineID == "" {
+				guestInlineID = "guest-ms-1"
+			}
+			encoded, _ := json.Marshal(map[string]any{
+				"ok": true,
+				"result": map[string]any{
+					"inline_message_id": guestInlineID,
+				},
+			})
+			responseBody = string(encoded)
+		}
+	} else if method == "sendMessage" || method == "sendRichMessage" {
 		responseBody = fmt.Sprintf(`{"ok":true,"result":{"message_id":%d}}`, messageID)
 	}
 	return &http.Response{

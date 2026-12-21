@@ -690,6 +690,26 @@ func TestReplyTriggerRejectedMatrix(t *testing.T) {
 		target["external_reply"] = map[string]any{"chat": map[string]any{"id": "1"}}
 		return groupWithMention(target)
 	})
+	add("target via_bot", func() map[string]any {
+		target := validTarget()
+		target["via_bot"] = map[string]any{"id": "777", "is_bot": true}
+		return groupWithMention(target)
+	})
+	add("target guest caller user", func() map[string]any {
+		target := validTarget()
+		target["guest_bot_caller_user"] = map[string]any{"id": "777"}
+		return groupWithMention(target)
+	})
+	add("target guest caller chat", func() map[string]any {
+		target := validTarget()
+		target["guest_bot_caller_chat"] = map[string]any{"id": "-1001"}
+		return groupWithMention(target)
+	})
+	add("target guest query id", func() map[string]any {
+		target := validTarget()
+		target["guest_query_id"] = "target-guest-query"
+		return groupWithMention(target)
+	})
 	add("target cross chat", func() map[string]any {
 		target := validTarget()
 		target["chat"] = map[string]any{"id": "-2002", "type": "supergroup"}
@@ -735,6 +755,21 @@ func TestReplyTriggerRejectedMatrix(t *testing.T) {
 		trigger := groupMentionMessage("2001", "-1001", "@xpost_bot", replyTestBotUsername)
 		trigger["external_reply"] = map[string]any{"chat": map[string]any{"id": "-1001"}}
 		return trigger
+	})
+	add("trigger via_bot", func() map[string]any {
+		trigger := groupMentionMessage("2001", "-1001", "@xpost_bot", replyTestBotUsername)
+		trigger["via_bot"] = map[string]any{"id": "777", "is_bot": true}
+		return withReply(trigger, validTarget())
+	})
+	add("trigger guest caller user", func() map[string]any {
+		trigger := groupMentionMessage("2001", "-1001", "@xpost_bot", replyTestBotUsername)
+		trigger["guest_bot_caller_user"] = map[string]any{"id": "777"}
+		return withReply(trigger, validTarget())
+	})
+	add("trigger guest caller chat", func() map[string]any {
+		trigger := groupMentionMessage("2001", "-1001", "@xpost_bot", replyTestBotUsername)
+		trigger["guest_bot_caller_chat"] = map[string]any{"id": "-1001"}
+		return withReply(trigger, validTarget())
 	})
 	add("private reply no mention invalid target", func() map[string]any {
 		trigger := replyMessage("2001", "42", "private", "1001", "看看")
