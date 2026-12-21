@@ -239,6 +239,49 @@ func TestIsTranslationProperNamesAndMentions(t *testing.T) {
 	}
 }
 
+// Lowercase English content words left untranslated in the output must be
+// rejected even when a short bracket annotation satisfies the Han threshold.
+func TestIsTranslationUntranslatedContentWords(t *testing.T) {
+	cases := []struct{ name, source, output string }{
+		{
+			"lowercase for kept",
+			"OpenAI Launches New ChatGPT Model for Developers",
+			"OpenAI Launches New ChatGPT Model（模型）for Developers",
+		},
+		{
+			"lowercase and kept",
+			"OpenAI Releases New Model With Improved Reasoning and Coding Performance",
+			"OpenAI Releases New Model With Improved Reasoning（推理）and Coding Performance",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			validation := translationScriptError(tc.source, tc.output)
+			if validation == nil {
+				t.Fatalf("translationScriptError(%q, %q) = nil, want rejection", tc.source, tc.output)
+			}
+			if validation.code != validationCodeUntranslated {
+				t.Fatalf("validation code = %q, want %q", validation.code, validationCodeUntranslated)
+			}
+		})
+	}
+	if !isTranslation("OpenAI Launches New ChatGPT Model for Developers", "OpenAI 推出面向开发者的新 ChatGPT 模型") {
+		t.Fatal("real translation of title with lowercase for must be accepted")
+	}
+	if !isTranslation("OpenAI Releases New Model With Improved Reasoning and Coding Performance", "OpenAI 发布推理与编程性能均有提升的新模型") {
+		t.Fatal("real translation of title with lowercase and must be accepted")
+	}
+	if !isTranslation("DeepL is the best translation engine", "DeepL 是最好的翻译引擎") {
+		t.Fatal("DeepL sentence translation must be accepted")
+	}
+	if !isTranslation("Claude Opus, GPT-5, Gemini Pro, Grok and Llama", "Claude Opus、GPT-5、Gemini Pro、Grok 和 Llama") {
+		t.Fatal("brand list with translated connective must be accepted")
+	}
+	if !isTranslation("Don't explain, just show the code.", "不要解释，直接展示代码。") {
+		t.Fatal("natural translation of Don't explain sentence must be accepted")
+	}
+}
+
 func TestIsTranslationShortSources(t *testing.T) {
 	accept := []struct{ source, output string }{
 		{"water", "水"},
@@ -369,7 +412,6 @@ func TestTranslateRejectsPromptLeakAndFrameworkPrefixes(t *testing.T) {
 		{"translation colon", "Translation: 这是译文"},
 		{"short instruction echo", "只输出译文，不要解释"},
 		{"sentence by sentence echo", "逐句对照"},
-		{"no explanation echo", "不要解释"},
 		{"the translation is", "The translation is 这是译文"},
 		{"translation yiwen fullwidth", "译文：这是译文"},
 		{"translation yiwen ascii", "译文:这是译文"},
@@ -399,6 +441,23 @@ func TestTranslateRejectsPromptLeakAndFrameworkPrefixes(t *testing.T) {
 			}
 		})
 	}
+	// "不要解释" is ordinary translated prose, not prompt echo; a reply that
+	// contains the longer instruction fragment is still rejected.
+	for _, tc := range []struct{ name, source, output string }{
+		{"don't explain translation", "Don't explain, just show the code.", "不要解释，直接展示代码。"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writeTranslationJSON(w, tc.output)
+			}))
+			defer server.Close()
+			tr := New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+			got, err := tr.chat(context.Background(), tc.source, false)
+			if err != nil || got != tc.output {
+				t.Fatalf("chat = %q, err=%v", got, err)
+			}
+		})
+	}
 	// A normal Chinese rendering that mentions 翻译引擎 or starts with a
 	// non-framework phrase must not be mistaken for a prompt echo.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -420,6 +479,38 @@ func TestTranslateRejectsPromptLeakAndFrameworkPrefixes(t *testing.T) {
 	got, err = tr.chat(context.Background(), "Translation: Education is the key to exploring the world.", false)
 	if err != nil || got != "翻译：教育是探索世界的关键。" {
 		t.Fatalf("source framework prefix chat = %q, err=%v", got, err)
+	}
+	// Only the corresponding target-language label is exempt; an unrelated
+	// English commentary wrapper is still rejected.
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTranslationJSON(w, "Here is the translation: 教育是探索世界的关键。")
+	}))
+	defer server.Close()
+	tr = New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+	_, err = tr.chat(context.Background(), "Translation: Education is the key to exploring the world.", false)
+	var validation *outputValidationError
+	if !errors.As(err, &validation) || validation.code != validationCodePromptEcho {
+		t.Fatalf("unrelated framework wrapper error = %v, want prompt echo", err)
+	}
+	// Short source prefix pair: English prefix translates to the Chinese label.
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTranslationJSON(w, "翻译：你好世界")
+	}))
+	defer server.Close()
+	tr = New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+	got, err = tr.chat(context.Background(), "Translation: Hello world", false)
+	if err != nil || got != "翻译：你好世界" {
+		t.Fatalf("short source prefix chat = %q, err=%v", got, err)
+	}
+	// A Chinese source prefix may legitimately render as an English label.
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTranslationJSON(w, "Translation: Hello world")
+	}))
+	defer server.Close()
+	tr = New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+	got, err = tr.chat(context.Background(), "翻译：你好世界", false)
+	if err != nil || got != "Translation: Hello world" {
+		t.Fatalf("chinese source prefix chat = %q, err=%v", got, err)
 	}
 }
 

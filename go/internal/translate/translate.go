@@ -467,45 +467,62 @@ var promptEchoFragments = func() map[string]struct{} {
 var promptEchoShortFragments = []string{
 	"只输出译文",
 	"逐句对照",
-	"不要解释",
 }
 
-var frameworkPrefixes = []string{
-	"here is the translation",
-	"here's the translation",
-	"here is your translation",
-	"translation:",
-	"the translation is",
-	"译文：",
-	"译文:",
-	"翻译：",
-	"翻译:",
-	"以下是翻译",
-	"以下是译文",
-	"中文翻译：",
-	"中文翻译:",
+type frameworkPrefix struct {
+	text string
+	lang string
+}
+
+// frameworkPrefixes classify provider commentary prefixes by the language of
+// the label. "en-label" prefixes are bare translation labels such as
+// "Translation:"; "en-here" prefixes are commentary wrappers such as
+// "Here is the translation:"; "zh" prefixes are their Chinese equivalents.
+var frameworkPrefixes = []frameworkPrefix{
+	{"here is the translation", "en-here"},
+	{"here's the translation", "en-here"},
+	{"here is your translation", "en-here"},
+	{"translation:", "en-label"},
+	{"the translation is", "en-label"},
+	{"译文：", "zh"},
+	{"译文:", "zh"},
+	{"翻译：", "zh"},
+	{"翻译:", "zh"},
+	{"以下是翻译", "zh"},
+	{"以下是译文", "zh"},
+	{"中文翻译：", "zh"},
+	{"中文翻译:", "zh"},
 }
 
 // responseHasFrameworkPrefix rejects provider commentary that wraps the
 // translation in a framework prefix such as "Translation:". When the source
-// itself starts with such a prefix (for example "Translation: ..."), the
-// matching Chinese prefix in the output is part of the translation.
+// itself starts with such a prefix (for example "Translation: ..."), only the
+// corresponding label in the target language is allowed: an English source
+// prefix may become 翻译：/译文：/以下是翻译, and a Chinese source prefix may
+// become Translation:/The translation is. Unrelated wrappers still fail.
 func responseHasFrameworkPrefix(source, output string) bool {
-	lowered := strings.ToLower(strings.TrimSpace(output))
-	if startsWithFrameworkPrefix(source) {
+	outputLang := frameworkPrefixLang(output)
+	if outputLang == "" {
 		return false
 	}
-	return startsWithFrameworkPrefix(lowered)
+	switch frameworkPrefixLang(source) {
+	case "zh":
+		return outputLang != "en-label"
+	case "en-label", "en-here":
+		return outputLang != "zh"
+	default:
+		return true
+	}
 }
 
-func startsWithFrameworkPrefix(value string) bool {
+func frameworkPrefixLang(value string) string {
 	lowered := strings.ToLower(strings.TrimSpace(value))
 	for _, prefix := range frameworkPrefixes {
-		if strings.HasPrefix(lowered, prefix) {
-			return true
+		if strings.HasPrefix(lowered, prefix.text) {
+			return prefix.lang
 		}
 	}
-	return false
+	return ""
 }
 
 // responseLeaksPrompt rejects output that contains a long verbatim fragment of
@@ -580,7 +597,82 @@ func translationScriptError(source, output string) *outputValidationError {
 	if hanCount(output) < need {
 		return &outputValidationError{reason: "translation not in Chinese", code: validationCodeNotChinese}
 	}
+	if untranslatedContentWords(sourceProse, outputProse) {
+		return &outputValidationError{reason: "untranslated output", code: validationCodeUntranslated}
+	}
 	return nil
+}
+
+// untranslatedContentWords rejects an output that leaves most (at least 80%)
+// of the source's ordinary lowercase words verbatim. Capitalized names,
+// all-caps acronyms and tokens with digits are proper-name candidates and are
+// excluded; sources without any content words fall back to the Han-count
+// check in translationNeedHan.
+func untranslatedContentWords(sourceProse, outputProse string) bool {
+	tokens := contentTokenPattern.FindAllString(sourceProse, -1)
+	content := make(map[string]struct{})
+	for _, token := range tokens {
+		if !contentWordToken(token) {
+			continue
+		}
+		content[strings.ToLower(token)] = struct{}{}
+	}
+	if len(content) == 0 {
+		return false
+	}
+	outputWords := make(map[string]struct{})
+	for _, token := range contentTokenPattern.FindAllString(strings.ToLower(outputProse), -1) {
+		if isLatinLetters(token) {
+			outputWords[token] = struct{}{}
+		}
+	}
+	matched := 0
+	for word := range content {
+		if _, ok := outputWords[word]; ok {
+			matched++
+		}
+	}
+	return matched*5 >= len(content)*4
+}
+
+func contentWordToken(token string) bool {
+	hasLetter := false
+	for _, r := range token {
+		if unicode.IsDigit(r) || !unicode.IsLetter(r) {
+			return false
+		}
+		if unicode.Is(unicode.Han, r) {
+			return false
+		}
+		hasLetter = true
+	}
+	if !hasLetter {
+		return false
+	}
+	if properNameToken(token) {
+		return false
+	}
+	if !isLatinLetters(token) {
+		for _, r := range token {
+			if unicode.IsUpper(r) {
+				return false
+			}
+			break
+		}
+	}
+	return true
+}
+
+func isLatinLetters(token string) bool {
+	if token == "" {
+		return false
+	}
+	for _, r := range token {
+		if !unicode.IsLetter(r) || !unicode.Is(unicode.Latin, r) {
+			return false
+		}
+	}
+	return true
 }
 
 func containsHiragana(value string) bool {
