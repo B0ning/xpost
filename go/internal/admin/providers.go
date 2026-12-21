@@ -175,6 +175,12 @@ func (h *Handler) handleProvidersPut(w http.ResponseWriter, r *http.Request, sta
 		}
 		return
 	}
+	logging.Info(r.Context(), "provider config saved",
+		"revision", snapshot.Revision(),
+		"providers", len(snapshot.Providers()),
+		"groups", len(snapshot.Groups()),
+		"duration_ms", elapsedMillis(started),
+	)
 	w.Header().Set("ETag", revisionETag(snapshot.Revision()))
 	writeJSON(w, http.StatusOK, providersPayload(snapshot))
 }
@@ -340,7 +346,7 @@ func (h *Handler) handleProviderTest(w http.ResponseWriter, r *http.Request, sta
 		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "request", started)
 		return
 	}
-	item, ok := h.resolveDraftProvider(w, started, snapshot, id, providerDraft{
+	item, ok := h.resolveDraftProvider(r.Context(), w, started, snapshot, id, providerDraft{
 		BaseURL:   request.BaseURL,
 		APIKey:    request.APIKey,
 		Model:     request.Model,
@@ -354,7 +360,13 @@ func (h *Handler) handleProviderTest(w http.ResponseWriter, r *http.Request, sta
 		return
 	}
 	result := h.runProviderTest(r.Context(), snapshot, item, text)
-	if !result.OK {
+	if result.OK {
+		logging.Info(r.Context(), "provider test succeeded",
+			"provider_id", id,
+			"model", result.Model,
+			"duration_ms", elapsedMillis(started),
+		)
+	} else {
 		logging.Warn(r.Context(), "provider test failed",
 			"provider_id", id,
 			"code", result.Code,
@@ -381,7 +393,7 @@ func (h *Handler) handleProviderModels(w http.ResponseWriter, r *http.Request, s
 	if !h.decodeBody(w, r, &request, true, started) {
 		return
 	}
-	item, ok := h.resolveDraftProvider(w, started, snapshot, id, providerDraft{
+	item, ok := h.resolveDraftProvider(r.Context(), w, started, snapshot, id, providerDraft{
 		BaseURL:   request.BaseURL,
 		APIKey:    request.APIKey,
 		TimeoutMS: request.TimeoutMS,
@@ -408,16 +420,27 @@ func (h *Handler) handleProviderModels(w http.ResponseWriter, r *http.Request, s
 		writeAPIError(w, status, "MODELS_FETCH_FAILED", category, started)
 		return
 	}
+	logging.Info(r.Context(), "provider models fetched",
+		"provider_id", id,
+		"model_count", result.Count,
+		"duration_ms", elapsedMillis(started),
+	)
 	writeJSON(w, http.StatusOK, result)
 }
 
 // resolveDraftProvider merges optional draft fields with the saved provider.
 // An unsaved provider is only usable when a non-empty draft base_url is sent.
-func (h *Handler) resolveDraftProvider(w http.ResponseWriter, started time.Time, snapshot *provider.Snapshot, id string, draft providerDraft, requireModel bool) (provider.Provider, bool) {
+func (h *Handler) resolveDraftProvider(ctx context.Context, w http.ResponseWriter, started time.Time, snapshot *provider.Snapshot, id string, draft providerDraft, requireModel bool) (provider.Provider, bool) {
 	item, found := snapshot.Provider(id)
 	if !found {
 		item = provider.Provider{ID: id}
 		if draft.BaseURL == nil || strings.TrimSpace(*draft.BaseURL) == "" {
+			logging.Warn(ctx, "provider draft rejected",
+				"provider_id", id,
+				"code", "PROVIDER_NOT_FOUND",
+				"category", "not_found",
+				"duration_ms", elapsedMillis(started),
+			)
 			writeAPIError(w, http.StatusNotFound, "PROVIDER_NOT_FOUND", "not_found", started)
 			return provider.Provider{}, false
 		}
@@ -478,6 +501,13 @@ func (h *Handler) resolveDraftProvider(w http.ResponseWriter, started time.Time,
 		for index, problem := range problems {
 			sanitized[index] = sanitizeProviderSecret(snapshot, item.APIKey, problem)
 		}
+		logging.Warn(ctx, "provider draft rejected",
+			"provider_id", id,
+			"code", "INVALID_CONFIG",
+			"category", "validation",
+			"problem_count", len(sanitized),
+			"duration_ms", elapsedMillis(started),
+		)
 		writeAPIError(w, http.StatusBadRequest, "INVALID_CONFIG", "validation", started, sanitized...)
 		return provider.Provider{}, false
 	}

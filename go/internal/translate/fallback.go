@@ -74,11 +74,50 @@ func (e *AllProvidersFailedError) Error() string {
 
 func (e *AllProvidersFailedError) Unwrap() error { return ErrAllProvidersFailed }
 
+const (
+	validationCodeEmptyTranslation = "empty_translation"
+	validationCodePromptEcho       = "prompt_echo"
+	validationCodeTooLong          = "translation_too_long"
+	validationCodeNotChinese       = "not_chinese"
+	validationCodeMissingURL       = "missing_url_placeholder"
+	validationCodeDuplicateURL     = "duplicate_url_placeholder"
+	validationCodeUnexpectedURL    = "unexpected_url_placeholder"
+)
+
 type outputValidationError struct {
 	reason string
+	code   string
 }
 
 func (e *outputValidationError) Error() string { return e.reason }
+
+// safeCode returns the fixed label used in logs and attempt summaries.
+func (e *outputValidationError) safeCode() string {
+	if e == nil {
+		return "validation"
+	}
+	if e.code != "" {
+		return e.code
+	}
+	switch e.reason {
+	case "empty translation":
+		return validationCodeEmptyTranslation
+	case "prompt echo rejected":
+		return validationCodePromptEcho
+	case "translation too long":
+		return validationCodeTooLong
+	case "translation not in Chinese":
+		return validationCodeNotChinese
+	case "missing url placeholder":
+		return validationCodeMissingURL
+	case "invalid url placeholder":
+		return validationCodeDuplicateURL
+	case "unexpected url placeholder":
+		return validationCodeUnexpectedURL
+	default:
+		return "validation"
+	}
+}
 
 type invalidResponseError struct{}
 
@@ -333,6 +372,7 @@ func (e *providerEngine) retryDelay(attempt int) time.Duration {
 
 type attemptFailure struct {
 	class            string
+	detail           string
 	retryable        bool
 	validation       bool
 	retryAfterHeader string
@@ -340,45 +380,51 @@ type attemptFailure struct {
 
 func (e *providerEngine) classifyAttempt(parent context.Context, attemptErr, err error) attemptFailure {
 	if parent.Err() != nil {
-		return attemptFailure{class: errClassCanceled}
+		return attemptFailure{class: errClassCanceled, detail: "canceled"}
 	}
 	if attemptErr != nil {
 		if errors.Is(attemptErr, context.DeadlineExceeded) {
-			return attemptFailure{class: errClassTimeout}
+			return attemptFailure{class: errClassTimeout, detail: "timeout"}
 		}
-		return attemptFailure{class: errClassCanceled}
+		return attemptFailure{class: errClassCanceled, detail: "canceled"}
 	}
 	var statusErr *httpStatusError
 	if errors.As(err, &statusErr) {
 		class, retryable := classifyHTTPStatus(statusErr.status)
 		return attemptFailure{
 			class:            class,
+			detail:           fmt.Sprintf("http_status=%d", statusErr.status),
 			retryable:        retryable,
 			retryAfterHeader: statusErr.retryAfterHeader,
 		}
 	}
 	var validationErr *outputValidationError
 	if errors.As(err, &validationErr) {
-		return attemptFailure{class: errClassInvalidOutput, retryable: true, validation: true}
+		return attemptFailure{
+			class:      errClassInvalidOutput,
+			detail:     "validation=" + validationErr.safeCode(),
+			retryable:  true,
+			validation: true,
+		}
 	}
 	var invalidErr *invalidResponseError
 	if errors.As(err, &invalidErr) {
-		return attemptFailure{class: errClassInvalidResponse, retryable: true}
+		return attemptFailure{class: errClassInvalidResponse, detail: "invalid_response", retryable: true}
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return attemptFailure{class: errClassTimeout}
+		return attemptFailure{class: errClassTimeout, detail: "timeout"}
 	}
 	if errors.Is(err, context.Canceled) {
-		return attemptFailure{class: errClassCanceled}
+		return attemptFailure{class: errClassCanceled, detail: "canceled"}
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
 		if netErr.Timeout() {
-			return attemptFailure{class: errClassTimeout}
+			return attemptFailure{class: errClassTimeout, detail: "timeout"}
 		}
-		return attemptFailure{class: errClassNetwork, retryable: true}
+		return attemptFailure{class: errClassNetwork, detail: "network", retryable: true}
 	}
-	return attemptFailure{class: errClassOther, retryable: true}
+	return attemptFailure{class: errClassOther, detail: "other", retryable: true}
 }
 
 func classifyHTTPStatus(status int) (string, bool) {
@@ -403,6 +449,7 @@ type providerRunSummary struct {
 	providerName string
 	attempts     int
 	lastClass    string
+	lastDetail   string
 }
 
 func providerTimeout(p provider.Provider) time.Duration {
@@ -424,16 +471,17 @@ func providerMaxAttempts(p provider.Provider) int {
 }
 
 func (e *providerEngine) traceAttempt(ctx context.Context, entry chainCandidate, attempt, maxAttempts int,
-	class string, duration time.Duration, outcome string, fallback bool, sanitize func(string) string) {
-	detail := fmt.Sprintf("group_id=%s group_name=%q provider_id=%s provider_name=%q attempt=%d max_attempts=%d error_class=%s duration_ms=%d outcome=%s fallback=%t",
+	class, errorDetail string, duration time.Duration, outcome string, fallback bool, sanitize func(string) string) {
+	detail := fmt.Sprintf("group_id=%s group_name=%q provider_id=%s provider_name=%q attempt=%d max_attempts=%d error_class=%s error_detail=%s duration_ms=%d outcome=%s fallback=%t",
 		entry.groupID, entry.groupName, entry.provider.ID, entry.provider.Name,
-		attempt, maxAttempts, class, duration.Milliseconds(), outcome, fallback)
+		attempt, maxAttempts, class, errorDetail, duration.Milliseconds(), outcome, fallback)
 	groupName := entry.groupName
 	providerName := entry.provider.Name
 	if sanitize != nil {
 		detail = sanitize(detail)
 		groupName = sanitize(groupName)
 		providerName = sanitize(providerName)
+		errorDetail = sanitize(errorDetail)
 	}
 	if e.observe != nil {
 		e.observe(entry, outcome == "success", duration, outcome, class)
@@ -442,12 +490,14 @@ func (e *providerEngine) traceAttempt(ctx context.Context, entry chainCandidate,
 	if outcome == "success" {
 		logging.Debug(ctx, "translate attempt", "group_id", entry.groupID, "group_name", groupName,
 			"provider_id", entry.provider.ID, "provider_name", providerName, "attempt", attempt,
+			"error_class", class, "error_detail", errorDetail,
 			"duration_ms", duration.Milliseconds(), "outcome", outcome, "fallback", fallback)
 		return
 	}
 	logging.Warn(ctx, "translate attempt failed", "group_id", entry.groupID, "group_name", groupName,
 		"provider_id", entry.provider.ID, "provider_name", providerName, "attempt", attempt,
-		"error_class", class, "duration_ms", duration.Milliseconds(), "outcome", outcome, "fallback", fallback)
+		"error_class", class, "error_detail", errorDetail,
+		"duration_ms", duration.Milliseconds(), "outcome", outcome, "fallback", fallback)
 }
 
 func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, value string, fallback, hasNext bool,
@@ -485,7 +535,8 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 			e.metrics.successes.Add(1)
 			e.recordSuccess(entry.provider.ID)
 			summary.lastClass = errClassNone
-			e.traceAttempt(ctx, entry, attempt, maxAttempts, errClassNone, elapsed, "success", fallback, sanitize)
+			summary.lastDetail = ""
+			e.traceAttempt(ctx, entry, attempt, maxAttempts, errClassNone, "", elapsed, "success", fallback, sanitize)
 			return output, summary, nil
 		}
 		if ctx.Err() != nil {
@@ -496,7 +547,8 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 			e.metrics.failures.Add(1)
 			e.metrics.recordFailureClass(class)
 			summary.lastClass = class
-			e.traceAttempt(ctx, entry, attempt, maxAttempts, class, elapsed, "canceled", fallback, sanitize)
+			summary.lastDetail = class
+			e.traceAttempt(ctx, entry, attempt, maxAttempts, class, class, elapsed, "canceled", fallback, sanitize)
 			return "", summary, ctx.Err()
 		}
 		failure := e.classifyAttempt(ctx, attemptErr, err)
@@ -505,6 +557,7 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 		e.metrics.failures.Add(1)
 		e.metrics.recordFailureClass(failure.class)
 		summary.lastClass = failure.class
+		summary.lastDetail = failure.detail
 
 		retryAfter, hasRetryAfter := parseRetryAfter(failure.retryAfterHeader, e.now())
 		if failure.class == errClassRateLimited {
@@ -539,10 +592,11 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 
 		if willRetry {
 			fallbackField := fallback
-			e.traceAttempt(ctx, entry, attempt, maxAttempts, failure.class, elapsed, "failure", fallbackField, sanitize)
+			e.traceAttempt(ctx, entry, attempt, maxAttempts, failure.class, failure.detail, elapsed, "failure", fallbackField, sanitize)
 			if delay > 0 {
 				if sleepErr := e.sleep(ctx, delay); sleepErr != nil {
 					summary.lastClass = errClassCanceled
+					summary.lastDetail = "canceled"
 					return "", summary, ctx.Err()
 				}
 			}
@@ -553,7 +607,7 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 		}
 
 		fallbackField := fallback || hasNext
-		e.traceAttempt(ctx, entry, attempt, maxAttempts, failure.class, elapsed, "failure", fallbackField, sanitize)
+		e.traceAttempt(ctx, entry, attempt, maxAttempts, failure.class, failure.detail, elapsed, "failure", fallbackField, sanitize)
 		if failure.class != errClassRateLimited {
 			e.recordFailure(entry.provider.ID, failure.class, retryAfter, hasRetryAfter)
 		}
@@ -564,6 +618,13 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 		class = errClassOther
 	}
 	summary.lastClass = class
+	if summary.lastDetail == "" {
+		if lastFailure.detail != "" {
+			summary.lastDetail = lastFailure.detail
+		} else {
+			summary.lastDetail = class
+		}
+	}
 	return "", summary, lastErr
 }
 
@@ -575,8 +636,12 @@ func (e *providerEngine) failedSummary(runs []providerRunSummary) string {
 	parts := make([]string, 0, len(runs))
 	for _, run := range runs {
 		totalAttempts += run.attempts
-		parts = append(parts, fmt.Sprintf("group=%s/%s provider=%s/%s attempts=%d error_class=%s",
-			run.groupID, run.groupName, run.providerID, run.providerName, run.attempts, run.lastClass))
+		detail := run.lastDetail
+		if detail == "" {
+			detail = "none"
+		}
+		parts = append(parts, fmt.Sprintf("group=%s/%s provider=%s/%s attempts=%d error_class=%s error_detail=%s",
+			run.groupID, run.groupName, run.providerID, run.providerName, run.attempts, run.lastClass, detail))
 	}
 	return fmt.Sprintf("providers=%d attempts=%d %s", len(runs), totalAttempts, strings.Join(parts, "; "))
 }

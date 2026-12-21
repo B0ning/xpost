@@ -1,15 +1,122 @@
 package translate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"xpost/internal/logging"
+	"xpost/internal/trace"
 )
+
+func TestOutputValidationLogsAndTraceSafeFields(t *testing.T) {
+	const (
+		sourceSecret = "SECRET-SOURCE"
+		outputSecret = "SECRET-OUTPUT"
+		urlSecret    = "https://secret.example/path?token=URLSECRET"
+		keySecret    = "sk-validation-secret-123"
+	)
+	longOutput := outputSecret + strings.Repeat("中文", 2500)
+	cases := []struct {
+		name   string
+		source string
+		reply  string
+		code   string
+		urls   int
+	}{
+		{"empty translation", sourceSecret + " English sentence", "", validationCodeEmptyTranslation, 0},
+		{"prompt echo", sourceSecret + " English sentence", "翻译引擎 " + outputSecret, validationCodePromptEcho, 0},
+		{"translation too long", sourceSecret + " English sentence", longOutput, validationCodeTooLong, 0},
+		{"not chinese", sourceSecret + " English sentence", outputSecret + " still English.", validationCodeNotChinese, 0},
+		{"missing url placeholder", sourceSecret + " Read " + urlSecret, outputSecret + " 新版本已上线。", validationCodeMissingURL, 1},
+		{"duplicate url placeholder", sourceSecret + " Read " + urlSecret + " and https://second.example/b", outputSecret + " 阅读 [[XPOST_URL_0]] [[XPOST_URL_0]] 现在", validationCodeDuplicateURL, 2},
+		{"unexpected url placeholder", sourceSecret + " English sentence", outputSecret + " [[XPOST_URL_0]] 已上线", validationCodeUnexpectedURL, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := tc.reply
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writeTranslationJSON(w, reply)
+			}))
+			defer server.Close()
+			t.Setenv(logging.LevelEnv, "warn")
+			t.Setenv(logging.FormatEnv, "json")
+			var logs bytes.Buffer
+			previous := logging.Default()
+			logging.SetDefault(logging.New(&logs))
+			t.Cleanup(func() { logging.SetDefault(previous) })
+			store := trace.NewStore(4, 16)
+			traceID := store.Start()
+			ctx := store.ToContext(context.Background(), traceID)
+			tr := New(Config{Base: server.URL, Key: keySecret, Model: "m", Timeout: time.Second, Client: server.Client()})
+			_, err := tr.chat(ctx, tc.source, false)
+			var validation *outputValidationError
+			if !errors.As(err, &validation) {
+				t.Fatalf("chat error = %v, want validation error", err)
+			}
+			if validation.code != tc.code {
+				t.Fatalf("validation code = %q, want %q", validation.code, tc.code)
+			}
+			if tc.code == validationCodeDuplicateURL && validation.reason != "invalid url placeholder" {
+				t.Fatalf("duplicate reason = %q", validation.reason)
+			}
+			if tc.code != validationCodeTooLong && !retryableOutput(err) {
+				t.Fatalf("validation %q must stay retryable", tc.code)
+			}
+			output := strings.TrimSpace(reply)
+			sourceRunes := len([]rune(tc.source))
+			outputRunes := len([]rune(output))
+			han := hanCount(output)
+			needHan := translationNeedHan(tc.source)
+			detail := fmt.Sprintf("output_rejected code=%s source_runes=%d output_runes=%d han=%d need_han=%d urls=%d",
+				tc.code, sourceRunes, outputRunes, han, needHan, tc.urls)
+			events, ok := store.Snapshot(traceID)
+			if !ok {
+				t.Fatal("trace not recorded")
+			}
+			found := false
+			for _, event := range events {
+				if strings.Contains(event.Detail, detail) {
+					found = true
+				}
+				for _, forbidden := range []string{sourceSecret, outputSecret, urlSecret, keySecret} {
+					if strings.Contains(event.Detail, forbidden) {
+						t.Fatalf("trace leaked %q: %s", forbidden, event.Detail)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("trace missing %q: %#v", detail, events)
+			}
+			logText := logs.String()
+			for _, want := range []string{
+				`"msg":"translate output rejected"`,
+				`"code":"` + tc.code + `"`,
+				`"source_runes":` + fmt.Sprint(sourceRunes),
+				`"output_runes":` + fmt.Sprint(outputRunes),
+				`"han":` + fmt.Sprint(han),
+				`"need_han":` + fmt.Sprint(needHan),
+				`"urls":` + fmt.Sprint(tc.urls),
+			} {
+				if !strings.Contains(logText, want) {
+					t.Fatalf("log missing %q: %s", want, logText)
+				}
+			}
+			for _, forbidden := range []string{sourceSecret, outputSecret, urlSecret, keySecret} {
+				if strings.Contains(logText, forbidden) {
+					t.Fatalf("log leaked %q: %s", forbidden, logText)
+				}
+			}
+		})
+	}
+}
 
 func TestIsTranslation(t *testing.T) {
 	english := "slop research existed before ai. those pi's would have phd student armies writing papers."

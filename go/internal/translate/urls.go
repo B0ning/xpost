@@ -101,29 +101,29 @@ func restoreURLs(output string, urls []string) (string, error) {
 	matches := urlPlaceholderPattern.FindAllStringSubmatchIndex(output, -1)
 	if len(urls) == 0 {
 		if len(matches) > 0 {
-			return "", &outputValidationError{reason: "unexpected url placeholder"}
+			return "", &outputValidationError{reason: "unexpected url placeholder", code: validationCodeUnexpectedURL}
 		}
 		return output, nil
 	}
 	if len(matches) == 0 || len(matches) != len(urls) {
-		return "", &outputValidationError{reason: "missing url placeholder"}
+		return "", &outputValidationError{reason: "missing url placeholder", code: validationCodeMissingURL}
 	}
 	seen := make([]bool, len(urls))
 	indices := make([]int, len(matches))
 	for i, match := range matches {
 		index, err := strconv.Atoi(output[match[2]:match[3]])
 		if err != nil || index < 0 || index >= len(urls) {
-			return "", &outputValidationError{reason: "missing url placeholder"}
+			return "", &outputValidationError{reason: "missing url placeholder", code: validationCodeMissingURL}
 		}
 		if seen[index] {
-			return "", &outputValidationError{reason: "invalid url placeholder"}
+			return "", &outputValidationError{reason: "invalid url placeholder", code: validationCodeDuplicateURL}
 		}
 		seen[index] = true
 		indices[i] = index
 	}
 	for _, present := range seen {
 		if !present {
-			return "", &outputValidationError{reason: "missing url placeholder"}
+			return "", &outputValidationError{reason: "missing url placeholder", code: validationCodeMissingURL}
 		}
 	}
 	var out strings.Builder

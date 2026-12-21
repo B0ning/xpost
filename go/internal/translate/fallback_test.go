@@ -1,11 +1,13 @@
 package translate
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"xpost/internal/logging"
 	"xpost/internal/provider"
 	"xpost/internal/trace"
 )
@@ -608,6 +611,12 @@ func TestAllProvidersFailedSanitizedAndTraceMetrics(t *testing.T) {
 		[]provider.Group{testGroup("g", true, "a", "b")},
 	)
 	tr := fastFallbackTranslator(store)
+	t.Setenv(logging.LevelEnv, "debug")
+	t.Setenv(logging.FormatEnv, "json")
+	var logs bytes.Buffer
+	previousLogger := logging.Default()
+	logging.SetDefault(logging.New(&logs))
+	t.Cleanup(func() { logging.SetDefault(previousLogger) })
 	traceStore := trace.NewStore(10, 50)
 	traceID := traceStore.Start()
 	ctx := traceStore.ToContext(context.Background(), traceID)
@@ -623,6 +632,14 @@ func TestAllProvidersFailedSanitizedAndTraceMetrics(t *testing.T) {
 	if !strings.Contains(err.Error(), "provider=a") || !strings.Contains(err.Error(), "provider=b") {
 		t.Fatalf("all_providers_failed summary lacks provider ids: %s", err)
 	}
+	for _, want := range []string{
+		"error_class=server_error error_detail=http_status=503",
+		"error_class=auth error_detail=http_status=401",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("all_providers_failed summary missing %q: %s", want, err)
+		}
+	}
 	events, ok := traceStore.Snapshot(traceID)
 	if !ok || len(events) < 4 {
 		t.Fatalf("trace events = %#v ok=%v", events, ok)
@@ -633,10 +650,13 @@ func TestAllProvidersFailedSanitizedAndTraceMetrics(t *testing.T) {
 			continue
 		}
 		attemptEvents++
-		for _, field := range []string{"group_id=", "group_name=", "provider_id=", "provider_name=", "attempt=", "error_class=", "duration_ms=", "outcome=", "fallback="} {
+		for _, field := range []string{"group_id=", "group_name=", "provider_id=", "provider_name=", "attempt=", "error_class=", "error_detail=", "duration_ms=", "outcome=", "fallback="} {
 			if !strings.Contains(event.Detail, field) {
 				t.Fatalf("trace event missing %s: %s", field, event.Detail)
 			}
+		}
+		if !strings.Contains(event.Detail, "error_detail=http_status=503") && !strings.Contains(event.Detail, "error_detail=http_status=401") {
+			t.Fatalf("attempt trace has unexpected error_detail: %s", event.Detail)
 		}
 		for _, forbidden := range []string{keyA, keyB, source, server.URL} {
 			if strings.Contains(event.Detail, forbidden) {
@@ -661,6 +681,145 @@ func TestAllProvidersFailedSanitizedAndTraceMetrics(t *testing.T) {
 	for class := range metrics.FailureClasses {
 		if !allowed[class] {
 			t.Fatalf("unbounded failure class label %q", class)
+		}
+	}
+	logText := logs.String()
+	for _, want := range []string{
+		`"msg":"translate attempt failed"`,
+		`"error_detail":"http_status=503"`,
+		`"error_detail":"http_status=401"`,
+	} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("translate log missing %q: %s", want, logText)
+		}
+	}
+	for _, forbidden := range []string{keyA, keyB, source, server.URL} {
+		if strings.Contains(logText, forbidden) {
+			t.Fatalf("translate log leaked %q: %s", forbidden, logText)
+		}
+	}
+}
+
+func TestClassifyAttemptDetails(t *testing.T) {
+	engine := &providerEngine{}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	cases := []struct {
+		name       string
+		parent     context.Context
+		attemptErr error
+		err        error
+		wantClass  string
+		wantDetail string
+	}{
+		{"parent canceled", canceled, nil, errors.New("SECRET-RAW"), errClassCanceled, "canceled"},
+		{"attempt deadline", context.Background(), context.DeadlineExceeded, nil, errClassTimeout, "timeout"},
+		{"attempt canceled", context.Background(), context.Canceled, nil, errClassCanceled, "canceled"},
+		{"http status", context.Background(), nil, &httpStatusError{status: http.StatusServiceUnavailable}, errClassServer, "http_status=503"},
+		{"http rate limited", context.Background(), nil, &httpStatusError{status: http.StatusTooManyRequests}, errClassRateLimited, "http_status=429"},
+		{"validation code", context.Background(), nil, &outputValidationError{reason: "empty translation"}, errClassInvalidOutput, "validation=empty_translation"},
+		{"validation explicit code", context.Background(), nil, &outputValidationError{reason: "invalid url placeholder", code: validationCodeDuplicateURL}, errClassInvalidOutput, "validation=duplicate_url_placeholder"},
+		{"invalid response", context.Background(), nil, &invalidResponseError{}, errClassInvalidResponse, "invalid_response"},
+		{"deadline", context.Background(), nil, context.DeadlineExceeded, errClassTimeout, "timeout"},
+		{"canceled", context.Background(), nil, context.Canceled, errClassCanceled, "canceled"},
+		{"network timeout", context.Background(), nil, &net.DNSError{IsTimeout: true, Name: "SECRET-NET"}, errClassTimeout, "timeout"},
+		{"network", context.Background(), nil, &net.DNSError{Name: "SECRET-NET"}, errClassNetwork, "network"},
+		{"other", context.Background(), nil, errors.New("SECRET-RAW"), errClassOther, "other"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			failure := engine.classifyAttempt(tc.parent, tc.attemptErr, tc.err)
+			if failure.class != tc.wantClass || failure.detail != tc.wantDetail {
+				t.Fatalf("classifyAttempt = (%q, %q), want (%q, %q)", failure.class, failure.detail, tc.wantClass, tc.wantDetail)
+			}
+			if strings.Contains(failure.detail, "SECRET") {
+				t.Fatalf("detail leaked raw error: %q", failure.detail)
+			}
+		})
+	}
+}
+
+func TestFailedSummaryIncludesErrorDetail(t *testing.T) {
+	engine := &providerEngine{}
+	summary := engine.failedSummary([]providerRunSummary{{
+		groupID: "g", groupName: "Group", providerID: "p", providerName: "Provider",
+		attempts: 2, lastClass: errClassServer, lastDetail: "http_status=503",
+	}})
+	for _, want := range []string{
+		"group=g/Group", "provider=p/Provider", "attempts=2",
+		"error_class=server_error", "error_detail=http_status=503",
+	} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("failedSummary missing %q: %s", want, summary)
+		}
+	}
+}
+
+func TestValidationAttemptDetailLoggedAndTraced(t *testing.T) {
+	const (
+		source = "SECRET-SOURCE English sentence to translate."
+		reply  = "SECRET-OUTPUT English sentence."
+		key    = "sk-validation-detail-secret"
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTranslationJSON(w, reply)
+	}))
+	defer server.Close()
+	base := server.URL + "/v1"
+	store := newProviderStore(t)
+	saveProviderConfig(t, store,
+		[]provider.ProviderInput{testProviderInput("p", "Provider P", "m", base, key, 1, 0)},
+		[]provider.Group{testGroup("g", true, "p")},
+	)
+	tr := fastFallbackTranslator(store)
+	t.Setenv(logging.LevelEnv, "debug")
+	t.Setenv(logging.FormatEnv, "json")
+	var logs bytes.Buffer
+	previousLogger := logging.Default()
+	logging.SetDefault(logging.New(&logs))
+	t.Cleanup(func() { logging.SetDefault(previousLogger) })
+	traceStore := trace.NewStore(10, 50)
+	traceID := traceStore.Start()
+	ctx := traceStore.ToContext(context.Background(), traceID)
+	_, err := tr.Translate(ctx, source)
+	if !errors.Is(err, ErrAllProvidersFailed) {
+		t.Fatalf("Translate err = %v, want all providers failed", err)
+	}
+	for _, want := range []string{"error_class=invalid_output", "error_detail=validation=not_chinese"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error summary missing %q: %s", want, err)
+		}
+	}
+	events, _ := traceStore.Snapshot(traceID)
+	detailFound, rejectedFound := false, false
+	for _, event := range events {
+		if strings.Contains(event.Detail, "error_detail=validation=not_chinese") {
+			detailFound = true
+		}
+		if strings.Contains(event.Detail, "output_rejected code=not_chinese") {
+			rejectedFound = true
+		}
+	}
+	if !detailFound || !rejectedFound {
+		t.Fatalf("trace missing validation detail/rejected event: %#v", events)
+	}
+	logText := logs.String()
+	for _, want := range []string{
+		`"error_detail":"validation=not_chinese"`,
+		`"msg":"translate output rejected"`,
+		`"code":"not_chinese"`,
+	} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("logs missing %q: %s", want, logText)
+		}
+	}
+	for _, forbidden := range []string{source, reply, key, server.URL} {
+		if strings.Contains(logText, forbidden) {
+			t.Fatalf("logs leaked %q: %s", forbidden, logText)
+		}
+		encoded := fmt.Sprint(events)
+		if strings.Contains(encoded, forbidden) {
+			t.Fatalf("trace leaked %q: %s", forbidden, encoded)
 		}
 	}
 }

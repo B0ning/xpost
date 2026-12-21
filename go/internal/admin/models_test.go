@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"xpost/internal/logging"
 	"xpost/internal/provider"
 )
 
@@ -195,6 +196,8 @@ func modelsEndpoint(base, id string) string {
 }
 
 func TestProviderModelsSuccessNormalizationAndNoSideEffects(t *testing.T) {
+	t.Setenv(logging.LevelEnv, "info")
+	t.Setenv(logging.FormatEnv, "json")
 	logs := captureLogs(t)
 	apiKey := "sk-models-secret-one-12345"
 	upstream := newModelsUpstream(t)
@@ -237,6 +240,16 @@ func TestProviderModelsSuccessNormalizationAndNoSideEffects(t *testing.T) {
 	want := []string{"gpt-4o-mini", "deepseek-chat", longID, "safe"}
 	if result.ProviderID != "p1" || result.Count != len(want) || result.LatencyMS < 0 {
 		t.Fatalf("unexpected result: %+v", result)
+	}
+	for _, wantLog := range []string{
+		`"msg":"provider models fetched"`,
+		`"provider_id":"p1"`,
+		`"model_count":4`,
+		`"duration_ms":`,
+	} {
+		if !strings.Contains(logs.String(), wantLog) {
+			t.Fatalf("models success log missing %q: %s", wantLog, logs.String())
+		}
 	}
 	if strings.Join(result.Models, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("models = %#v, want %#v", result.Models, want)

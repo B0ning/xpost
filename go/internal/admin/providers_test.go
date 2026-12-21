@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"xpost/internal/logging"
 	"xpost/internal/provider"
 )
 
@@ -411,6 +412,8 @@ func saveTestProvider(t *testing.T, store *provider.FileStore, baseURL, model, a
 }
 
 func TestProviderTestSuccessFailureClassificationAndRateLimit(t *testing.T) {
+	t.Setenv(logging.LevelEnv, "info")
+	t.Setenv(logging.FormatEnv, "json")
 	logs := captureLogs(t)
 	apiKey := "sk-admin-provider-test-123456"
 	upstream := newTestUpstream(t)
@@ -442,6 +445,15 @@ func TestProviderTestSuccessFailureClassificationAndRateLimit(t *testing.T) {
 	}
 	if strings.Contains(string(success.Body), apiKey) || strings.Contains(string(success.Body), "upstream-secret-body") {
 		t.Fatalf("provider test leaked key/body: %s", success.Body)
+	}
+	for _, want := range []string{
+		`"msg":"provider test succeeded"`,
+		`"provider_id":"p1"`,
+		`"duration_ms":`,
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("provider test success log missing %q: %s", want, logs.String())
+		}
 	}
 	upstream.mu.Lock()
 	if upstream.lastAuth != "Bearer "+apiKey || upstream.lastPath != "/v1/chat/completions" ||
@@ -925,4 +937,104 @@ func TestProvidersValidationFailureLogsSafeProblems(t *testing.T) {
 	if store.Snapshot().Revision() != 0 {
 		t.Fatalf("failed validation changed revision: %d", store.Snapshot().Revision())
 	}
+}
+
+func TestProviderConfigSavedAndDraftRejectionLogs(t *testing.T) {
+	t.Run("saved", func(t *testing.T) {
+		t.Setenv(logging.LevelEnv, "info")
+		t.Setenv(logging.FormatEnv, "json")
+		logs := captureLogs(t)
+		store := newTestStore(t, false)
+		server, _ := startAdmin(t, Config{Password: testAdminPassword, Store: store})
+		client := newJarClient(t)
+		csrf, login := loginAdmin(t, client, server.URL, testAdminPassword)
+		if login.Status != http.StatusOK {
+			t.Fatalf("login = %d", login.Status)
+		}
+		key := "sk-saved-log-secret-123456"
+		baseURL := "https://api.example.com/v1"
+		providers := []map[string]any{providerInputMap("p1", "Provider One", baseURL, "model-1", &key)}
+		groups := []map[string]any{groupMap("g1", "Default", true, "p1")}
+		response := putProviders(t, client, server.URL, csrf, "", providersUpdateBody(new(uint64(0)), providers, groups))
+		if response.Status != http.StatusOK {
+			t.Fatalf("put providers = %d body=%s", response.Status, response.Body)
+		}
+		logText := logs.String()
+		for _, want := range []string{
+			`"msg":"provider config saved"`,
+			`"revision":1`,
+			`"providers":1`,
+			`"groups":1`,
+			`"duration_ms":`,
+		} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("save log missing %q: %s", want, logText)
+			}
+		}
+		for _, forbidden := range []string{key, baseURL, "api.example.com"} {
+			if strings.Contains(logText, forbidden) {
+				t.Fatalf("save log leaked %q: %s", forbidden, logText)
+			}
+		}
+	})
+
+	t.Run("not found", func(t *testing.T) {
+		t.Setenv(logging.LevelEnv, "info")
+		t.Setenv(logging.FormatEnv, "json")
+		logs := captureLogs(t)
+		store := newTestStore(t, true)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+		response := doRequest(t, client, http.MethodPost,
+			server.URL+"/admin/api/providers/missing/test", `{}`, adminHeaders(server.URL, csrf))
+		assertAPIError(t, response, http.StatusNotFound, "PROVIDER_NOT_FOUND", "not_found")
+		logText := logs.String()
+		for _, want := range []string{
+			`"msg":"provider draft rejected"`,
+			`"provider_id":"missing"`,
+			`"code":"PROVIDER_NOT_FOUND"`,
+			`"category":"not_found"`,
+			`"duration_ms":`,
+		} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("draft rejection log missing %q: %s", want, logText)
+			}
+		}
+	})
+
+	t.Run("validation", func(t *testing.T) {
+		t.Setenv(logging.LevelEnv, "info")
+		t.Setenv(logging.FormatEnv, "json")
+		logs := captureLogs(t)
+		store := newTestStore(t, true)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+		draftKey := "sk-draft-secret-123456"
+		baseURL := "https://draft.example.com/v1"
+		body := jsonBody(t, map[string]any{
+			"base_url":   baseURL,
+			"api_key":    draftKey,
+			"model":      "draft-model",
+			"timeout_ms": 999999,
+		})
+		response := doRequest(t, client, http.MethodPost,
+			server.URL+"/admin/api/providers/draft-new/test", body, adminHeaders(server.URL, csrf))
+		assertAPIError(t, response, http.StatusBadRequest, "INVALID_CONFIG", "validation")
+		logText := logs.String()
+		for _, want := range []string{
+			`"msg":"provider draft rejected"`,
+			`"provider_id":"draft-new"`,
+			`"code":"INVALID_CONFIG"`,
+			`"category":"validation"`,
+			`"problem_count":1`,
+			`"duration_ms":`,
+		} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("draft rejection log missing %q: %s", want, logText)
+			}
+		}
+		for _, forbidden := range []string{draftKey, baseURL, "draft.example.com", "Authorization", "Bearer"} {
+			if strings.Contains(logText, forbidden) {
+				t.Fatalf("draft rejection log leaked %q: %s", forbidden, logText)
+			}
+		}
+	})
 }

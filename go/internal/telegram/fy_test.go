@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -852,6 +853,381 @@ func TestTextTranslateLogsExcludeContent(t *testing.T) {
 	}
 }
 
+func captureFyLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	t.Setenv(logging.LevelEnv, "debug")
+	t.Setenv(logging.FormatEnv, "json")
+	var logs bytes.Buffer
+	previous := logging.Default()
+	logging.SetDefault(logging.New(&logs))
+	t.Cleanup(func() { logging.SetDefault(previous) })
+	return &logs
+}
+
+func traceDetails(t *testing.T, store *trace.Store, id string) []string {
+	t.Helper()
+	events, ok := store.Snapshot(id)
+	if !ok {
+		t.Fatalf("trace %q not recorded", id)
+	}
+	details := make([]string, 0, len(events))
+	for _, event := range events {
+		details = append(details, event.Detail)
+	}
+	return details
+}
+
+func assertDetailsContain(t *testing.T, details []string, want string) {
+	t.Helper()
+	for _, detail := range details {
+		if strings.Contains(detail, want) {
+			return
+		}
+	}
+	t.Fatalf("trace missing %q: %#v", want, details)
+}
+
+func TestTranslateFailureFields(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		output     string
+		wantReason string
+		wantClass  string
+	}{
+		{"empty output", nil, "  ", "empty_output", "empty_output"},
+		{"completed", nil, "你好", "completed", "none"},
+		{"deadline", context.DeadlineExceeded, "", "translate_failed", "timeout"},
+		{"canceled", context.Canceled, "", "translate_failed", "canceled"},
+		{"all providers last class", &translate.AllProvidersFailedError{
+			Summary: "providers=2 attempts=3 group=g/g provider=a/A attempts=2 error_class=server_error; group=g/g provider=b/B attempts=1 error_class=auth",
+		}, "", "translate_failed", "auth"},
+		{"all providers timeout", &translate.AllProvidersFailedError{
+			Summary: "providers=1 attempts=1 group=g/g provider=a/A attempts=1 error_class=timeout",
+		}, "", "translate_failed", "timeout"},
+		{"all providers unknown class", &translate.AllProvidersFailedError{
+			Summary: "providers=1 attempts=1 group=g/g provider=a/A attempts=1 error_class=SECRET-RAW",
+		}, "", "translate_failed", "all_providers_failed"},
+		{"other error", errors.New("SECRET-RAW error text"), "", "translate_failed", "other"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, class := translateFailureFields(tc.err, tc.output)
+			if reason != tc.wantReason || class != tc.wantClass {
+				t.Fatalf("translateFailureFields = (%q, %q), want (%q, %q)", reason, class, tc.wantReason, tc.wantClass)
+			}
+			if strings.Contains(reason, "SECRET") || strings.Contains(class, "SECRET") {
+				t.Fatalf("fields leaked raw error: reason=%q class=%q", reason, class)
+			}
+		})
+	}
+}
+
+func TestTextTranslateTranslationFailureLogsAndTrace(t *testing.T) {
+	t.Run("chosen provider error", func(t *testing.T) {
+		logs := captureFyLogs(t)
+		translator, provider := newTextTranslateProvider(t, 0)
+		provider.reply = func(string) (int, string) { return http.StatusInternalServerError, "" }
+		handler, fake := newFYHandler(t, translator, 20)
+		const query = "fy SECRET-CHOSEN-SOURCE"
+		candidate := inlineFY(t, handler, fake, query, "42")
+		if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-fail-log"); err != nil {
+			t.Fatal(err)
+		}
+		html := richHTML(fake.last("editMessageText"))
+		match := traceIDPattern.FindString(html)
+		if match == "" {
+			t.Fatalf("failure missing trace id: %q", html)
+		}
+		details := traceDetails(t, handler.cfg.Traces, strings.TrimPrefix(match, "#"))
+		assertDetailsContain(t, details, "translate failed reason=translate_failed error_class=server_error")
+		logText := logs.String()
+		for _, want := range []string{
+			`"msg":"text translate failed"`,
+			`"lane":"chosen"`,
+			`"reason":"translate_failed"`,
+			`"error_class":"server_error"`,
+		} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("logs missing %q: %s", want, logText)
+			}
+		}
+		for _, forbidden := range []string{"SECRET-CHOSEN-SOURCE", "test-provider-secret"} {
+			if strings.Contains(logText, forbidden) {
+				t.Fatalf("logs leaked %q: %s", forbidden, logText)
+			}
+		}
+	})
+
+	t.Run("chosen rate limited", func(t *testing.T) {
+		logs := captureFyLogs(t)
+		translator, provider := newTextTranslateProvider(t, 0)
+		provider.reply = func(string) (int, string) { return http.StatusOK, "你好" }
+		handler, fake := newFYHandler(t, translator, 1)
+		const query = "fy SECRET-RATE-SOURCE"
+		candidate := inlineFY(t, handler, fake, query, "42")
+		handler.fyLimiter = newTextTranslateLimiter(1)
+		if !handler.fyLimiter.Allow("42") {
+			t.Fatal("failed to consume rate limit slot")
+		}
+		if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-rate-log"); err != nil {
+			t.Fatal(err)
+		}
+		html := richHTML(fake.last("editMessageText"))
+		match := traceIDPattern.FindString(html)
+		if match == "" {
+			t.Fatalf("rate limit missing trace id: %q", html)
+		}
+		details := traceDetails(t, handler.cfg.Traces, strings.TrimPrefix(match, "#"))
+		assertDetailsContain(t, details, "chosen rate limited reason=rate_limited")
+		logText := logs.String()
+		for _, want := range []string{
+			`"msg":"text translate rate limited"`,
+			`"lane":"chosen"`,
+			`"reason":"rate_limited"`,
+		} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("logs missing %q: %s", want, logText)
+			}
+		}
+		if strings.Contains(logText, "SECRET-RATE-SOURCE") {
+			t.Fatalf("logs leaked source: %s", logText)
+		}
+	})
+
+	t.Run("inline rate limited", func(t *testing.T) {
+		logs := captureFyLogs(t)
+		translator, _ := newTextTranslateProvider(t, 0)
+		handler, _ := newFYHandler(t, translator, 1)
+		handler.fyLimiter = newTextTranslateLimiter(1)
+		handler.fyLimiter.Allow("42")
+		store := trace.NewStore(10, 20)
+		traceID := store.Start()
+		ctx := store.ToContext(context.Background(), traceID)
+		if err := handler.answerTextTranslateInline(ctx, map[string]any{
+			"from": map[string]any{"id": "42"},
+		}, "q-rate", "fy SECRET-INLINE-SOURCE", "SECRET-INLINE-SOURCE"); err != nil {
+			t.Fatal(err)
+		}
+		details := traceDetails(t, store, traceID)
+		assertDetailsContain(t, details, "inline rate limited reason=rate_limited")
+		logText := logs.String()
+		for _, want := range []string{
+			`"msg":"text translate rate limited"`,
+			`"lane":"inline"`,
+			`"reason":"rate_limited"`,
+		} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("logs missing %q: %s", want, logText)
+			}
+		}
+		if strings.Contains(logText, "SECRET-INLINE-SOURCE") {
+			t.Fatalf("logs leaked source: %s", logText)
+		}
+	})
+
+	t.Run("chosen translator unavailable", func(t *testing.T) {
+		logs := captureFyLogs(t)
+		translator, provider := newTextTranslateProvider(t, 0)
+		provider.reply = func(string) (int, string) { return http.StatusOK, "你好" }
+		handler, fake := newFYHandler(t, translator, 20)
+		const query = "fy SECRET-UNAVAILABLE-SOURCE"
+		candidate := inlineFY(t, handler, fake, query, "42")
+		handler.svc = service.New(service.Config{})
+		if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-unavailable-log"); err != nil {
+			t.Fatal(err)
+		}
+		html := richHTML(fake.last("editMessageText"))
+		match := traceIDPattern.FindString(html)
+		if match == "" {
+			t.Fatalf("unavailable missing trace id: %q", html)
+		}
+		details := traceDetails(t, handler.cfg.Traces, strings.TrimPrefix(match, "#"))
+		assertDetailsContain(t, details, "translator unavailable reason=translator_unavailable")
+		logText := logs.String()
+		for _, want := range []string{
+			`"msg":"text translate unavailable"`,
+			`"lane":"chosen"`,
+			`"reason":"translator_unavailable"`,
+		} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("logs missing %q: %s", want, logText)
+			}
+		}
+		if strings.Contains(logText, "SECRET-UNAVAILABLE-SOURCE") {
+			t.Fatalf("logs leaked source: %s", logText)
+		}
+	})
+
+	t.Run("chosen edit failed", func(t *testing.T) {
+		logs := captureFyLogs(t)
+		translator, provider := newTextTranslateProvider(t, 0)
+		provider.reply = func(string) (int, string) { return http.StatusOK, "你好，世界" }
+		rt := &roundTripFake{handle: func(req *http.Request, method string, _ map[string]any) (*http.Response, error) {
+			if method != "editMessageText" {
+				return nil, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"content-type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"ok":false,"error_code":400,"description":"Bad Request: SECRET-RAW-API-DESCRIPTION"}`)),
+				Request:    req,
+			}, nil
+		}}
+		handler := newFYHandlerWithClient(t, translator, 20, &http.Client{Transport: rt})
+		store := trace.NewStore(10, 20)
+		traceID := store.Start()
+		ctx := store.ToContext(context.Background(), traceID)
+		const source = "SECRET-EDIT-SOURCE"
+		chosen := map[string]any{
+			"result_id": textTranslateResultID("", textTranslateHash(source)),
+			"query":     "fy " + source,
+			"from":      map[string]any{"id": "42"},
+		}
+		if err := handler.handleChosenTextTranslate(ctx, chosen, "im-fy-edit-fail"); err == nil {
+			t.Fatal("edit failure returned nil")
+		}
+		details := traceDetails(t, store, traceID)
+		assertDetailsContain(t, details, "edit failed reason=edit_failed error_class=bad_request")
+		logText := logs.String()
+		for _, want := range []string{
+			`"msg":"text translate edit failed"`,
+			`"lane":"chosen"`,
+			`"reason":"edit_failed"`,
+			`"error_class":"bad_request"`,
+		} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("logs missing %q: %s", want, logText)
+			}
+		}
+		for _, forbidden := range []string{"SECRET-EDIT-SOURCE", "SECRET-RAW-API-DESCRIPTION", "test-provider-secret"} {
+			if strings.Contains(logText, forbidden) {
+				t.Fatalf("logs leaked %q: %s", forbidden, logText)
+			}
+		}
+	})
+}
+
+func TestTextTranslateChatFailureLogsAndTrace(t *testing.T) {
+	t.Run("chat provider error", func(t *testing.T) {
+		logs := captureFyLogs(t)
+		translator, provider := newTextTranslateProvider(t, 0)
+		provider.reply = func(string) (int, string) { return http.StatusInternalServerError, "" }
+		handler, fake := newFYHandler(t, translator, 20)
+		store := trace.NewStore(10, 20)
+		traceID := store.Start()
+		ctx := store.ToContext(context.Background(), traceID)
+		const source = "SECRET-CHAT-SOURCE"
+		if err := handler.handleMessageTranslate(ctx, "42", "42", "42", source); err != nil {
+			t.Fatal(err)
+		}
+		details := traceDetails(t, store, traceID)
+		assertDetailsContain(t, details, "translate failed reason=translate_failed error_class=server_error")
+		logText := logs.String()
+		for _, want := range []string{
+			`"msg":"text translate failed"`,
+			`"lane":"chat"`,
+			`"reason":"translate_failed"`,
+			`"error_class":"server_error"`,
+		} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("logs missing %q: %s", want, logText)
+			}
+		}
+		if strings.Contains(logText, source) || strings.Contains(logText, "test-provider-secret") {
+			t.Fatalf("logs leaked content/key: %s", logText)
+		}
+		if len(fake.find("sendRichMessage")) == 0 {
+			t.Fatal("chat translation did not attempt placeholder")
+		}
+	})
+
+	t.Run("chat rate limited", func(t *testing.T) {
+		logs := captureFyLogs(t)
+		translator, provider := newTextTranslateProvider(t, 0)
+		provider.reply = func(string) (int, string) { return http.StatusOK, "你好" }
+		handler, _ := newFYHandler(t, translator, 1)
+		handler.fyLimiter.Allow("42")
+		store := trace.NewStore(10, 20)
+		traceID := store.Start()
+		ctx := store.ToContext(context.Background(), traceID)
+		if err := handler.handleMessageTranslate(ctx, "42", "42", "42", "SECRET-CHAT-RATE"); err != nil {
+			t.Fatal(err)
+		}
+		details := traceDetails(t, store, traceID)
+		assertDetailsContain(t, details, "chat rate limited reason=rate_limited")
+		logText := logs.String()
+		for _, want := range []string{
+			`"msg":"text translate rate limited"`,
+			`"lane":"chat"`,
+			`"reason":"rate_limited"`,
+		} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("logs missing %q: %s", want, logText)
+			}
+		}
+		if strings.Contains(logText, "SECRET-CHAT-RATE") {
+			t.Fatalf("logs leaked source: %s", logText)
+		}
+	})
+
+	t.Run("chat translator unavailable", func(t *testing.T) {
+		logs := captureFyLogs(t)
+		translator, provider := newTextTranslateProvider(t, 0)
+		provider.reply = func(string) (int, string) { return http.StatusOK, "你好" }
+		handler, _ := newFYHandler(t, translator, 20)
+		handler.svc = service.New(service.Config{})
+		store := trace.NewStore(10, 20)
+		traceID := store.Start()
+		ctx := store.ToContext(context.Background(), traceID)
+		if err := handler.handleMessageTranslate(ctx, "42", "42", "42", "SECRET-CHAT-UNAVAILABLE"); err != nil {
+			t.Fatal(err)
+		}
+		details := traceDetails(t, store, traceID)
+		assertDetailsContain(t, details, "translator unavailable reason=translator_unavailable")
+		logText := logs.String()
+		for _, want := range []string{
+			`"msg":"text translate unavailable"`,
+			`"lane":"chat"`,
+			`"reason":"translator_unavailable"`,
+		} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("logs missing %q: %s", want, logText)
+			}
+		}
+		if strings.Contains(logText, "SECRET-CHAT-UNAVAILABLE") {
+			t.Fatalf("logs leaked source: %s", logText)
+		}
+	})
+
+	t.Run("chat rich over budget", func(t *testing.T) {
+		logs := captureFyLogs(t)
+		store := trace.NewStore(10, 20)
+		traceID := store.Start()
+		ctx := store.ToContext(context.Background(), traceID)
+		document := "<p>" + strings.Repeat("中", 11000) + " SECRET-DOC</p>"
+		logRichOverBudget(ctx, "chat", document)
+		details := traceDetails(t, store, traceID)
+		assertDetailsContain(t, details, "rich output over budget reason=rich_over_budget lane=chat")
+		logText := logs.String()
+		for _, want := range []string{
+			`"msg":"text translate rich over budget"`,
+			`"lane":"chat"`,
+			`"reason":"rich_over_budget"`,
+			`"bytes":` + fmt.Sprint(len(document)),
+			`"runes":` + fmt.Sprint(len([]rune(document))),
+		} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("logs missing %q: %s", want, logText)
+			}
+		}
+		for _, forbidden := range []string{"SECRET-DOC", "中中中中中中"} {
+			if strings.Contains(logText, forbidden) {
+				t.Fatalf("logs leaked %q: %s", forbidden, logText)
+			}
+		}
+	})
+}
 func TestTranslateSourceFromMessageBoundaries(t *testing.T) {
 	cases := []struct {
 		name   string
