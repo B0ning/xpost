@@ -79,7 +79,7 @@ go/internal/metrics/      固定 label 的 Prometheus 指纹计数器
 public/                   浏览器解析页、样式、浏览器导出与 QR 编码器
 public/admin/             AI Provider 独立管理页（providers.html/.css/.js）
 scripts/                  deploy.mjs / deploy-lib.mjs / verify.mjs / build-card-emoji.py
-test/                     部署脚本单测、mock 上游、Go 导出 E2E、公网页审查 E2E、Admin 管理页 E2E
+test/                     部署脚本单测、mock 上游、Go 导出 E2E、公网解析页审查 E2E、Admin 管理页 E2E
 assets/fonts/             PingFang 与多语言/Emoji 字体
 Dockerfile, docker-compose.yml   Go 部署构建与 /data 持久卷声明
 data/                     本地运行期忽略目录：domains.json、provider-backups/（不是服务缓存）

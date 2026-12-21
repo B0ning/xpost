@@ -329,4 +329,3 @@ test('Go build 标识来自稳定的打包内容哈希', () => {
   assert.notEqual(goBuildId({ ...files, 'public/tweet.js': new TextEncoder().encode('const version = 2;') }, ''), first);
   assert.equal(goBuildId(files, 'custom-build'), 'custom-build');
 });
-
