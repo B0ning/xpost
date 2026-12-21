@@ -63,7 +63,10 @@ func TestCardKeySeparatesTelegramAlbumCardKey(t *testing.T) {
 		view := model.View{
 			NoFather: mask&1 != 0, NoSon: mask&2 != 0, TranslationOnly: mask&4 != 0,
 		}
-		for _, policy := range []cardPolicy{webCard, telegramFold, telegramNoFold} {
+		for _, policy := range []cardPolicy{
+			webCard, telegramFold, telegramNoFold,
+			thumbCard, telegramThumb, telegramNoFoldThumb,
+		} {
 			key := cardKey("123", view, policy)
 			if seen[key] {
 				t.Fatalf("duplicate card cache key %q for %#v policy=%v", key, view, policy)
@@ -76,6 +79,9 @@ func TestCardKeySeparatesTelegramAlbumCardKey(t *testing.T) {
 	if base != "123" || album != "123#tg" {
 		t.Fatalf("card keys = default %q album %q", base, album)
 	}
+	if thumb := cardKey("123", model.View{}, telegramThumb); thumb != "123#tg-thumb" {
+		t.Fatalf("thumb card key = %q", thumb)
+	}
 	if !strings.HasPrefix(album, "123#") {
 		t.Fatalf("Telegram album key must stay under card invalidation prefix: %q", album)
 	}
@@ -83,14 +89,19 @@ func TestCardKeySeparatesTelegramAlbumCardKey(t *testing.T) {
 
 func TestRequestCardPolicy(t *testing.T) {
 	for query, want := range map[string]cardPolicy{
-		"":                         webCard,
-		"?noFold=1":                webCard,
-		"?telegram=album":          telegramFold,
-		"?telegram=album&noFold=1": telegramNoFold,
-		"?telegram=fallback":       webCard,
-		"?telegram=first":          webCard,
-		"?telegram=1":              webCard,
-		"?telegram=unknown":        webCard,
+		"":                                 webCard,
+		"?noFold=1":                        webCard,
+		"?telegram=album":                  telegramFold,
+		"?telegram=album&noFold=1":         telegramNoFold,
+		"?telegram=fallback":               webCard,
+		"?telegram=first":                  webCard,
+		"?telegram=1":                      webCard,
+		"?telegram=unknown":                webCard,
+		"?thumb=1":                         thumbCard,
+		"?telegram=fallback&thumb=1":       thumbCard,
+		"?telegram=album&thumb=1":          telegramThumb,
+		"?telegram=album&noFold=1&thumb=1": telegramNoFoldThumb,
+		"?telegram=album&thumb=0":          telegramFold,
 	} {
 		r := httptest.NewRequest("GET", "/api/card/123"+query, nil)
 		if got := requestCardPolicy(r); got != want {

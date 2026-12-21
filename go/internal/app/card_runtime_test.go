@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -9,10 +10,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"xpost/internal/card"
+	"xpost/internal/model"
 	"xpost/internal/service"
 	"xpost/internal/translate"
 	"xpost/internal/upstream"
@@ -268,5 +271,224 @@ func TestCardTimeoutConfigFromEnv(t *testing.T) {
 		if got := ConfigFromEnv().CardTimeout; got != tc.want {
 			t.Fatalf("CARD_TIMEOUT_MS=%q -> %v, want %v", tc.raw, got, tc.want)
 		}
+	}
+}
+
+func cardEnglishStatus(id string) string {
+	return fmt.Sprintf(`{
+		"id":%q,"url":"https://x.com/alice/status/%s","text":"English source text for the export card","lang":"en",
+		"created_at":"Tue, 26 Nov 2026 18:01:29 GMT","likes":1,"replies":2,"retweets":3,"views":4,
+		"author":{"name":"Alice","screen_name":"alice","avatar_url":""}
+	}`, id, id)
+}
+
+func cardEnglishTweets(t *testing.T, id string, translator *translate.Translator) *service.Service {
+	t.Helper()
+	upstreamFake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"code":200,"status":%s}`, cardEnglishStatus(id))
+	}))
+	t.Cleanup(upstreamFake.Close)
+	return service.New(service.Config{
+		Upstream: upstream.New(upstream.Config{
+			FXBase: upstreamFake.URL, VXBase: upstreamFake.URL, FXFallback: upstreamFake.URL,
+			Timeout: 2 * time.Second, HTTPClient: upstreamFake.Client(),
+		}),
+		Translator: translator,
+		FullBudget: 5 * time.Second,
+	})
+}
+
+func newCardTestServer(t *testing.T, cfg Config) (*server, *httptest.Server) {
+	t.Helper()
+	s := &server{
+		cfg:        cfg,
+		cards:      map[string]*cardEntry{},
+		linkPanels: map[string]*cardEntry{},
+		covers:     map[string]coverEntry{},
+		flights:    map[string]*cardCall{},
+		fails:      map[string]failureEntry{},
+		metrics:    &serverMetrics{},
+		cardSlots:  make(chan struct{}, cardSlots),
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/card/{id}", s.cardGet)
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return s, ts
+}
+
+func fetchCard(t *testing.T, url string) (*http.Response, []byte) {
+	t.Helper()
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, body
+}
+
+func TestThumbCardUsesQuickDataAndIsolatedCacheKey(t *testing.T) {
+	const id = "9101"
+	var translateCalls atomic.Int32
+	translatorFake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		translateCalls.Add(1)
+		w.Header().Set("content-type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"译文内容"}}]}`)
+	}))
+	defer translatorFake.Close()
+	translator := translate.New(translate.Config{
+		Base: translatorFake.URL, Key: "k", Model: "m",
+		Timeout: 2 * time.Second, Client: translatorFake.Client(),
+	})
+	renderer := runtimeCardRenderer(t, &http.Client{Timeout: time.Second})
+	s, ts := newCardTestServer(t, Config{
+		Tweets: cardEnglishTweets(t, id, translator), Cards: renderer,
+		CardTimeout: 5 * time.Second, PublicBase: "https://xpost.test",
+	})
+	view := model.View{}
+	thumbKey := cardKey(id, view, telegramThumb)
+	formalKey := cardKey(id, view, telegramFold)
+
+	started := time.Now()
+	resp, thumbBody := fetchCard(t, ts.URL+"/api/card/"+id+"?telegram=album&thumb=1")
+	if resp.StatusCode != http.StatusOK || len(thumbBody) == 0 {
+		t.Fatalf("thumb card = %d, %d bytes", resp.StatusCode, len(thumbBody))
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("thumb card took %v", elapsed)
+	}
+	if got := translateCalls.Load(); got != 0 {
+		t.Fatalf("thumb card triggered %d translation calls, want 0", got)
+	}
+	s.cardMu.Lock()
+	thumbEntry := s.cards[thumbKey]
+	formalCached := s.cards[formalKey] != nil
+	webCached := s.cards[cardKey(id, view, webCard)] != nil
+	s.cardMu.Unlock()
+	if thumbEntry == nil || formalCached || webCached {
+		t.Fatalf("thumb cache isolation: thumb=%v formal=%v web=%v", thumbEntry != nil, formalCached, webCached)
+	}
+
+	resp, formalBody := fetchCard(t, ts.URL+"/api/card/"+id+"?telegram=album")
+	if resp.StatusCode != http.StatusOK || len(formalBody) == 0 {
+		t.Fatalf("formal card = %d, %d bytes", resp.StatusCode, len(formalBody))
+	}
+	if got := translateCalls.Load(); got == 0 {
+		t.Fatal("formal card skipped translation")
+	}
+	if bytes.Equal(formalBody, thumbBody) {
+		t.Fatal("formal translated card reused the untranslated thumb image")
+	}
+	if got := resp.Header.Get("cache-control"); got != "public, max-age=300" {
+		t.Fatalf("formal card cache-control = %q", got)
+	}
+	if resp.Header.Get("etag") == "" {
+		t.Fatal("formal card has no ETag")
+	}
+	s.cardMu.Lock()
+	formalEntry := s.cards[formalKey]
+	sameThumb := s.cards[thumbKey] == thumbEntry
+	s.cardMu.Unlock()
+	if formalEntry == nil || formalEntry.noStore || !sameThumb {
+		t.Fatalf("formal cache after translation: formal=%v sameThumb=%v", formalEntry != nil, sameThumb)
+	}
+}
+
+func TestFallbackCardIsNoStoreAndNotCached(t *testing.T) {
+	const id = "9102"
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	var translateCalls atomic.Int32
+	translatorFake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		translateCalls.Add(1)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("content-type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"译文内容"}}]}`)
+	}))
+	defer translatorFake.Close()
+	translator := translate.New(translate.Config{
+		Base: translatorFake.URL, Key: "k", Model: "m",
+		Timeout: 5 * time.Second, Client: translatorFake.Client(),
+	})
+	tweets := cardEnglishTweets(t, id, translator)
+	renderer := runtimeCardRenderer(t, &http.Client{Timeout: time.Second})
+	s, ts := newCardTestServer(t, Config{
+		Tweets: tweets, Cards: renderer, CardTimeout: 5 * time.Second, PublicBase: "https://xpost.test",
+	})
+	s.cardFullTimeoutOverride = 200 * time.Millisecond
+	view := model.View{}
+	formalKey := cardKey(id, view, telegramFold)
+
+	resp, quickBody := fetchCard(t, ts.URL+"/api/card/"+id+"?telegram=album")
+	if resp.StatusCode != http.StatusOK || len(quickBody) == 0 {
+		t.Fatalf("fallback card = %d, %d bytes", resp.StatusCode, len(quickBody))
+	}
+	if got := resp.Header.Get("cache-control"); got != "no-store" {
+		t.Fatalf("fallback cache-control = %q, want no-store", got)
+	}
+	if got := resp.Header.Get("etag"); got != "" {
+		t.Fatalf("fallback ETag = %q, want none", got)
+	}
+	s.cardMu.Lock()
+	cachedFallback := s.cards[formalKey] != nil
+	s.cardMu.Unlock()
+	if cachedFallback {
+		t.Fatal("fallback card was written to the formal card cache")
+	}
+
+	resp, coverBody := fetchCard(t, ts.URL+"/api/card/"+id+"?telegram=album&cover=1")
+	if resp.StatusCode != http.StatusOK || len(coverBody) == 0 {
+		t.Fatalf("fallback cover = %d, %d bytes", resp.StatusCode, len(coverBody))
+	}
+	if got := resp.Header.Get("cache-control"); got != "no-store" {
+		t.Fatalf("fallback cover cache-control = %q, want no-store", got)
+	}
+	if got := resp.Header.Get("etag"); got != "" {
+		t.Fatalf("fallback cover ETag = %q, want none", got)
+	}
+	s.cardMu.Lock()
+	_, coverCached := s.covers[formalKey]
+	cachedCover := coverCached || s.cards[formalKey] != nil
+	s.cardMu.Unlock()
+	if cachedCover {
+		t.Fatal("fallback cover or card entered a cache")
+	}
+
+	unblock()
+	translated, err := tweets.Full(context.Background(), id)
+	if err != nil || translated.Translation == "" {
+		t.Fatalf("translated full = %#v, err=%v", translated, err)
+	}
+
+	resp, finalBody := fetchCard(t, ts.URL+"/api/card/"+id+"?telegram=album")
+	if resp.StatusCode != http.StatusOK || len(finalBody) == 0 {
+		t.Fatalf("final card = %d, %d bytes", resp.StatusCode, len(finalBody))
+	}
+	if bytes.Equal(finalBody, quickBody) {
+		t.Fatal("formal card still served the cached quick fallback image")
+	}
+	if got := resp.Header.Get("cache-control"); got != "public, max-age=300" {
+		t.Fatalf("final cache-control = %q", got)
+	}
+	if resp.Header.Get("etag") == "" {
+		t.Fatal("final card has no ETag")
+	}
+	s.cardMu.Lock()
+	finalEntry := s.cards[formalKey]
+	s.cardMu.Unlock()
+	if finalEntry == nil || finalEntry.noStore {
+		t.Fatalf("final cache entry = %#v", finalEntry)
 	}
 }

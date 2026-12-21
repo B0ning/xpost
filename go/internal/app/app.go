@@ -60,7 +60,10 @@ const (
 	// defaultCardTimeout is the total wall-clock budget for one card request,
 	// including waiting for a render slot, parsing, translation and rendering.
 	defaultCardTimeout = 25 * time.Second
-	userAgent          = "XPost-Go/0.1 (+https://xpost.cloady.io)"
+	// defaultCardFullTimeout bounds the Full parse before a normal card falls
+	// back to quick data. Thumb previews always use quick data directly.
+	defaultCardFullTimeout = 10 * time.Second
+	userAgent              = "XPost-Go/0.1 (+https://xpost.cloady.io)"
 	// articleAPIBudget bounds the title/body translation a translation-only
 	// request performs before projecting. The translator caches by source text,
 	// so subsequent readers are cheap.
@@ -353,6 +356,8 @@ type server struct {
 	fyTranslate  *updateQueue
 	metrics      *serverMetrics
 	cardSlots    chan struct{}
+	// cardFullTimeoutOverride shortens the Full parse budget in tests.
+	cardFullTimeoutOverride time.Duration
 
 	tgMu     sync.Mutex
 	tgStatus string
@@ -387,6 +392,9 @@ type cardEntry struct {
 	width     int
 	height    int
 	at        time.Time
+	// noStore marks a degraded fallback card that must not enter any cache or
+	// be served to later requests once the full render succeeds.
+	noStore bool
 }
 
 type failureEntry struct {
@@ -1139,17 +1147,23 @@ func (s *server) cardGet(w http.ResponseWriter, r *http.Request) {
 	if policy != linkPanel && query.Get("cover") == "1" {
 		imageBytes, mediaType = s.cover(cardKey(id, view, policy), entry)
 	}
-	writeCardImage(w, r, imageBytes, mediaType)
+	writeCardImage(w, r, imageBytes, mediaType, entry.noStore)
 }
 
-func writeCardImage(w http.ResponseWriter, r *http.Request, imageBytes []byte, mediaType string) {
-	sum := sha256.Sum256(imageBytes)
-	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
-	w.Header().Set("cache-control", "public, max-age=300")
-	w.Header().Set("etag", etag)
-	if r.Header.Get("if-none-match") == etag {
-		w.WriteHeader(http.StatusNotModified)
-		return
+func writeCardImage(w http.ResponseWriter, r *http.Request, imageBytes []byte, mediaType string, noStore bool) {
+	if noStore {
+		// A fallback card is served once and re-rendered on the next request;
+		// no ETag/304 may let clients keep the degraded image.
+		w.Header().Set("cache-control", "no-store")
+	} else {
+		sum := sha256.Sum256(imageBytes)
+		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+		w.Header().Set("cache-control", "public, max-age=300")
+		w.Header().Set("etag", etag)
+		if r.Header.Get("if-none-match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 	}
 	w.Header().Set("content-type", mediaType)
 	w.Header().Set("content-length", strconv.Itoa(len(imageBytes)))
@@ -1394,7 +1408,7 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 		}
 
 		s.cardMu.Lock()
-		if err == nil {
+		if err == nil && !entry.noStore {
 			if existing, ok := cache[key]; ok && existing.at.After(entry.at) {
 				entry = existing
 			} else {
@@ -1429,6 +1443,13 @@ func (s *server) cardTimeout() time.Duration {
 	return defaultCardTimeout
 }
 
+func (s *server) cardFullTimeout() time.Duration {
+	if s.cardFullTimeoutOverride > 0 {
+		return s.cardFullTimeoutOverride
+	}
+	return defaultCardFullTimeout
+}
+
 func (s *server) invalidateCards(id string) {
 	s.cardMu.Lock()
 	defer s.cardMu.Unlock()
@@ -1452,13 +1473,37 @@ func (s *server) invalidateCards(id string) {
 type cardPolicy string
 
 const (
-	webCard        cardPolicy = ""
-	telegramFold   cardPolicy = "#tg"
-	telegramNoFold cardPolicy = "#tg-nofold"
-	linkPanel      cardPolicy = "#link-panel"
+	webCard             cardPolicy = ""
+	telegramFold        cardPolicy = "#tg"
+	telegramNoFold      cardPolicy = "#tg-nofold"
+	thumbCard           cardPolicy = "#thumb"
+	telegramThumb       cardPolicy = "#tg-thumb"
+	telegramNoFoldThumb cardPolicy = "#tg-nofold-thumb"
+	linkPanel           cardPolicy = "#link-panel"
 )
 
-// Cache keys separate web uploads, Telegram fold/fallback cards and link panels.
+// isThumb reports whether the request previews the quick card without waiting
+// for the Full parse and translation.
+func (p cardPolicy) isThumb() bool {
+	return p == thumbCard || p == telegramThumb || p == telegramNoFoldThumb
+}
+
+// telegramAlbum reports whether the card renders with Telegram's media fold rules.
+func (p cardPolicy) telegramAlbum() bool {
+	switch p {
+	case telegramFold, telegramNoFold, telegramThumb, telegramNoFoldThumb:
+		return true
+	}
+	return false
+}
+
+// noFold reports whether link omissions point at the source instead of a fold.
+func (p cardPolicy) noFold() bool {
+	return p == telegramNoFold || p == telegramNoFoldThumb
+}
+
+// Cache keys separate web uploads, Telegram fold/fallback cards, quick thumb
+// previews and link panels.
 func cardKey(id string, view model.View, policy cardPolicy) string {
 	if policy == linkPanel {
 		// The owner, not the root metadata hint or the view, identifies a panel.
@@ -1472,10 +1517,21 @@ func cardKey(id string, view model.View, policy cardPolicy) string {
 
 func requestCardPolicy(r *http.Request) cardPolicy {
 	query := r.URL.Query()
+	thumb := query.Get("thumb") == "1"
 	if !strings.EqualFold(strings.TrimSpace(query.Get("telegram")), "album") {
+		if thumb {
+			return thumbCard
+		}
 		return webCard
 	}
-	if query.Get("noFold") == "1" {
+	noFold := query.Get("noFold") == "1"
+	if thumb {
+		if noFold {
+			return telegramNoFoldThumb
+		}
+		return telegramThumb
+	}
+	if noFold {
 		return telegramNoFold
 	}
 	return telegramFold
@@ -1529,19 +1585,32 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	fullCtx, fullCancel := context.WithTimeout(ctx, 10*time.Second)
-	tweet, err := s.cfg.Tweets.Full(fullCtx, id)
-	fullCancel()
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			logging.Warn(ctx, "card full parse timed out", "id", id, "err", ctxErr,
-				"duration_ms", time.Since(started).Milliseconds())
-			return nil, ctxErr
+	quickOnly := policy.isThumb()
+	var tweet *model.Tweet
+	var err error
+	fallback := false
+	if quickOnly {
+		// Thumb previews serve quick data directly: translation may take far
+		// longer than Telegram's preview fetch allows.
+		quickCtx, quickCancel := context.WithTimeout(ctx, 5*time.Second)
+		tweet, err = s.cfg.Tweets.Card(quickCtx, id)
+		quickCancel()
+	} else {
+		fullCtx, fullCancel := context.WithTimeout(ctx, s.cardFullTimeout())
+		tweet, err = s.cfg.Tweets.Full(fullCtx, id)
+		fullCancel()
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				logging.Warn(ctx, "card full parse timed out", "id", id, "err", ctxErr,
+					"duration_ms", time.Since(started).Milliseconds())
+				return nil, ctxErr
+			}
+			logging.Warn(ctx, "card full parse failed, falling back", "id", id, "err", err)
+			fallback = true
+			fallbackCtx, fallbackCancel := context.WithTimeout(ctx, 5*time.Second)
+			tweet, err = s.cfg.Tweets.Card(fallbackCtx, id)
+			fallbackCancel()
 		}
-		logging.Warn(ctx, "card full parse failed, falling back", "id", id, "err", err)
-		fallbackCtx, fallbackCancel := context.WithTimeout(ctx, 5*time.Second)
-		tweet, err = s.cfg.Tweets.Card(fallbackCtx, id)
-		fallbackCancel()
 	}
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1556,7 +1625,7 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 			"duration_ms", time.Since(started).Milliseconds())
 		return nil, err
 	}
-	if view.TranslationOnly && tweet.Article != nil {
+	if view.TranslationOnly && tweet.Article != nil && !quickOnly {
 		s.cfg.Tweets.TranslateArticleWithin(ctx, tweet.Article, cardArticleBudget)
 		if err := ctx.Err(); err != nil {
 			logging.Warn(ctx, "card render timed out during article translation", "id", id, "err", err,
@@ -1571,8 +1640,8 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 	}
 	imageBytes, err := s.cfg.Cards.RenderWithOptions(ctx, tweet, qrURL, card.RenderOptions{
 		Standalone:    tweet.Standalone,
-		TelegramAlbum: policy != webCard,
-		NoFold:        policy == telegramNoFold,
+		TelegramAlbum: policy.telegramAlbum(),
+		NoFold:        policy.noFold(),
 	})
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
@@ -1597,6 +1666,7 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 		"duration_ms", time.Since(started).Milliseconds())
 	return &cardEntry{
 		image: imageBytes, mediaType: "image/png", width: config.Width, height: config.Height, at: time.Now(),
+		noStore: fallback,
 	}, nil
 }
 
@@ -1650,6 +1720,14 @@ func (s *server) renderLinkPanel(ctx context.Context, id, root string) (*cardEnt
 }
 
 func (s *server) cover(id string, entry *cardEntry) ([]byte, string) {
+	if entry.noStore {
+		// Fallback-derived covers are as short-lived as the card itself.
+		cover, err := card.CoverPNG(entry.image)
+		if err != nil {
+			return entry.image, entry.mediaType
+		}
+		return cover, "image/png"
+	}
 	now := time.Now()
 	s.cardMu.Lock()
 	if hit, ok := getCoverCacheEntry(s.covers, id, now); ok {

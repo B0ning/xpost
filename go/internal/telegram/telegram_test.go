@@ -340,26 +340,31 @@ func htmlFooter(html string) string {
 	return "<footer>" + body + "</footer>"
 }
 
-// The inline result thumbnail points at the future export card so Telegram
-// fetches and caches its media before the final inline edit. A cold card fetch
-// during that edit can take seconds and leave the client on the placeholder.
+// The inline result thumbnail prewarms a quick thumb card variant so Telegram
+// fetches a lightweight preview, while the final rich message references the
+// formal card URL that carries translation. The two URLs must differ so
+// Telegram's media cache cannot reuse the preview for the final message.
 func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name  string
 		query string
-		want  string
+		thumb string
+		final string
 		photo bool
 	}{
-		{"default", "https://x.com/alice/status/123456", "https://xpost.test/api/card/123456?telegram=album", false},
-		{"father flag", "https://x.com/alice/status/123456 -f", "https://xpost.test/api/card/123456?noFather=1&telegram=album", false},
-		{"son flag", "https://x.com/alice/status/123456 -s", "https://xpost.test/api/card/123456?noSon=1&telegram=album", false},
-		{"translation flag", "https://x.com/alice/status/123456 -t", "https://xpost.test/api/card/123456?translationOnly=1&telegram=album", false},
-		{"refresh flag", "https://x.com/alice/status/123456 -r", "https://xpost.test/api/card/123456?telegram=album", false},
-		{"father and son flags", "https://x.com/alice/status/123456 -fs", "https://xpost.test/api/card/123456?noFather=1&noSon=1&telegram=album", false},
-		{"photo flag", "https://x.com/alice/status/123456 -p", "https://xpost.test/api/card/123456", true},
-		{"photo with view flags", "https://x.com/alice/status/123456 -pfs", "https://xpost.test/api/card/123456?noFather=1&noSon=1", true},
+		{"default", "https://x.com/alice/status/123456", "https://xpost.test/api/card/123456?telegram=album&thumb=1", "https://xpost.test/api/card/123456?telegram=album", false},
+		{"father flag", "https://x.com/alice/status/123456 -f", "https://xpost.test/api/card/123456?noFather=1&telegram=album&thumb=1", "https://xpost.test/api/card/123456?noFather=1&telegram=album", false},
+		{"son flag", "https://x.com/alice/status/123456 -s", "https://xpost.test/api/card/123456?noSon=1&telegram=album&thumb=1", "https://xpost.test/api/card/123456?noSon=1&telegram=album", false},
+		{"translation flag", "https://x.com/alice/status/123456 -t", "https://xpost.test/api/card/123456?translationOnly=1&telegram=album&thumb=1", "https://xpost.test/api/card/123456?translationOnly=1&telegram=album", false},
+		{"refresh flag", "https://x.com/alice/status/123456 -r", "https://xpost.test/api/card/123456?telegram=album&thumb=1", "https://xpost.test/api/card/123456?telegram=album", false},
+		{"father and son flags", "https://x.com/alice/status/123456 -fs", "https://xpost.test/api/card/123456?noFather=1&noSon=1&telegram=album&thumb=1", "https://xpost.test/api/card/123456?noFather=1&noSon=1&telegram=album", false},
+		{"photo flag", "https://x.com/alice/status/123456 -p", "https://xpost.test/api/card/123456?thumb=1", "https://xpost.test/api/card/123456", true},
+		{"photo with view flags", "https://x.com/alice/status/123456 -pfs", "https://xpost.test/api/card/123456?noFather=1&noSon=1&thumb=1", "https://xpost.test/api/card/123456?noFather=1&noSon=1", true},
 	} {
+		if tc.thumb == tc.final {
+			t.Fatalf("%s: thumb URL must differ from the final card URL: %q", tc.name, tc.thumb)
+		}
 		t.Run(tc.name, func(t *testing.T) {
 			rt := &roundTripFake{}
 			handler := newTestHandlerWithClient(t, mediaStatus, &http.Client{Transport: rt})
@@ -374,8 +379,8 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 				t.Fatalf("results = %#v", payload["results"])
 			}
 			result := objectOf(results[0])
-			if got := text(result["thumbnail_url"]); got != tc.want {
-				t.Fatalf("thumbnail_url = %q, want %q", got, tc.want)
+			if got := text(result["thumbnail_url"]); got != tc.thumb {
+				t.Fatalf("thumbnail_url = %q, want %q", got, tc.thumb)
 			}
 			if result["reply_markup"] == nil {
 				t.Fatal("inline result lost its temporary keyboard")
@@ -400,8 +405,8 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 					t.Fatalf("editMessageMedia calls = %d, want 1", len(mediaCalls))
 				}
 				final := mediaCalls[0].payload
-				if got := text(objectOf(final["media"])["media"]); got != tc.want {
-					t.Fatalf("final photo media = %q, want prefetched %q", got, tc.want)
+				if got := text(objectOf(final["media"])["media"]); got != tc.final {
+					t.Fatalf("final photo media = %q, want %q", got, tc.final)
 				}
 				if final["inline_message_id"] != inlineID {
 					t.Fatalf("final photo target = %#v", final)
@@ -422,8 +427,11 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 			}
 			assertEmptyKeyboard(t, final)
 			doc := richHTML(final)
-			if !strings.Contains(html.UnescapeString(doc), `src="`+tc.want+`"`) {
-				t.Fatalf("final rich card does not match prefetched thumbnail %q: %s", tc.want, doc)
+			if !strings.Contains(html.UnescapeString(doc), `src="`+tc.final+`"`) {
+				t.Fatalf("final rich card does not reference the formal card %q: %s", tc.final, doc)
+			}
+			if strings.Contains(html.UnescapeString(doc), `src="`+tc.thumb+`"`) {
+				t.Fatalf("final rich card reused the thumb preview URL %q: %s", tc.thumb, doc)
 			}
 			if htmlFooter(placeholder) != htmlFooter(doc) {
 				t.Fatalf("candidate footer %q changed in final %q", htmlFooter(placeholder), htmlFooter(doc))

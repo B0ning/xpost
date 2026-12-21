@@ -397,18 +397,15 @@ func (h *Handler) handleInline(ctx context.Context, inline map[string]any) error
 		"description":           "发送后自动解析。",
 		"input_message_content": content,
 	}
-	// Warm Telegram's media URL cache with the export card the final edit will
-	// reference. Without this, a cold inline final edit spends seconds fetching
-	// the card image and can leave the client stuck on the placeholder even
-	// though Telegram returned ok. Only status results have an export card:
-	// articles resolve to a different post ID, -p sends the non-album photo
-	// card, and an empty PublicBase cannot build an absolute URL.
+	// Warm Telegram's media URL cache with a quick preview card. The URL keeps
+	// the final card's shape policy plus thumb=1, so the preview renders from
+	// quick data without waiting for translation and lives under its own cache
+	// key. The final edit still references the formal URL, which renders the
+	// translated card once translation is ready. Only status results have an
+	// export card: articles resolve to a different post ID, -p sends the
+	// non-album photo card, and an empty PublicBase cannot build an absolute URL.
 	if target.kind == "status" && h.cfg.PublicBase != "" {
-		if target.photo {
-			result["thumbnail_url"] = h.cardURL(target.id, target.view())
-		} else {
-			result["thumbnail_url"] = h.telegramCardURL(target.id, target.view())
-		}
+		result["thumbnail_url"] = h.telegramThumbURL(target.id, target.view(), target.photo)
 	}
 	if link != "" {
 		result["reply_markup"] = map[string]any{
@@ -497,6 +494,17 @@ func (h *Handler) cardURL(id string, view model.View) string {
 // used without a full media fold add noFold=1 to link omissions to the source.
 func (h *Handler) telegramCardURL(id string, view model.View) string {
 	return withQuery(h.cardURL(id, view), "telegram=album")
+}
+
+// telegramThumbURL points the inline preview at the quick thumb card variant
+// matching the final photo or album shape. Its distinct thumbnail_url keeps
+// Telegram's media cache from reusing the untranslated preview for the final
+// rich message.
+func (h *Handler) telegramThumbURL(id string, view model.View, photo bool) string {
+	if photo {
+		return withQuery(h.cardURL(id, view), "thumb=1")
+	}
+	return withQuery(h.telegramCardURL(id, view), "thumb=1")
 }
 
 // tweetHasMultiAlbumMedia reports whether any card node hides media in the
