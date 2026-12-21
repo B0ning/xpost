@@ -124,7 +124,7 @@ func parseSupportedXLink(raw string) (supportedXLink, bool) {
 }
 
 func trimURLToken(token string) string {
-	return strings.TrimRight(token, ".,;:!?)]}>，。；：！？）】」』\"'")
+	return strings.TrimRight(token, ".,;:!?)]}>，。；：！？）】」』”’…〉］｝〕〗\"'")
 }
 
 func rawURLTokens(text string) []string {

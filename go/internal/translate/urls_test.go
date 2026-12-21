@@ -375,6 +375,32 @@ func TestTranslateSpacesCJKAndCachesNormalizedOutput(t *testing.T) {
 	}
 }
 
+func TestMaskURLsKeepsBoundaryProseVisible(t *testing.T) {
+	cases := []struct {
+		source string
+		masked string
+	}{
+		{"看(https://example.com/a)后续 React", "看([[XPOST_URL_0]])后续 React"},
+		{"他说“https://example.com/a”后续", "他说“[[XPOST_URL_0]]”后续"},
+		{"见「https://example.com/a」后续", "见「[[XPOST_URL_0]]」后续"},
+		{"看https://example.com/a…后续", "看[[XPOST_URL_0]]…后续"},
+		{"[文字](https://example.com/a)后续", "[文字]([[XPOST_URL_0]])后续"},
+	}
+	for _, tc := range cases {
+		masked, urls := maskURLs(tc.source)
+		if masked != tc.masked {
+			t.Fatalf("maskURLs(%q) = %q, want %q", tc.source, masked, tc.masked)
+		}
+		if len(urls) != 1 || !strings.HasPrefix(urls[0], "https://example.com/a") {
+			t.Fatalf("maskURLs(%q) urls = %#v", tc.source, urls)
+		}
+	}
+	if masked, urls := maskURLs("看https://en.wikipedia.org/wiki/Foo_(bar)。后续"); masked != "看[[XPOST_URL_0]]。后续" ||
+		len(urls) != 1 || urls[0] != "https://en.wikipedia.org/wiki/Foo_(bar)" {
+		t.Fatalf("balanced paren url mask = %q, %#v", masked, urls)
+	}
+}
+
 func TestTranslateSpacesCJKAroundRestoredURLWithoutChangingURL(t *testing.T) {
 	const url = "https://example.com/a?x=1#frag"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

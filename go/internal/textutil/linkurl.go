@@ -140,6 +140,9 @@ type urlSpan struct {
 // findURLs lists the http(s) URLs in value, trailing punctuation excluded so
 // "see https://x.com/a." does not swallow the full stop. Japanese posts often
 // put a CJK stop right after the URL with no space, so the scan is rune-based.
+// Closing brackets are matched against openers inside the URL: balanced
+// parentheses or IPv6 brackets stay part of the link, while ")" right after a
+// bare URL ends it even when prose follows with no space.
 func findURLs(value string) []urlSpan {
 	var spans []urlSpan
 	for index := 0; index < len(value); index++ {
@@ -147,10 +150,35 @@ func findURLs(value string) []urlSpan {
 			continue
 		}
 		end := index
+		var parens, brackets, braces int
+	scan:
 		for end < len(value) {
 			r, size := utf8.DecodeRuneInString(value[end:])
 			if isURLStop(r) {
 				break
+			}
+			switch r {
+			case '(':
+				parens++
+			case ')':
+				if parens == 0 {
+					break scan
+				}
+				parens--
+			case '[':
+				brackets++
+			case ']':
+				if brackets == 0 {
+					break scan
+				}
+				brackets--
+			case '{':
+				braces++
+			case '}':
+				if braces == 0 {
+					break scan
+				}
+				braces--
 			}
 			end += size
 		}
@@ -174,17 +202,18 @@ func findURLs(value string) []urlSpan {
 // punctuation that Japanese and Chinese posts put directly after a link.
 func isURLStop(r rune) bool {
 	switch r {
-	case ' ', '\t', '\n', '\r', '<', '>', '"', '\'', '。', '，', '、', '；', '：', '！', '？', '）', '】', '》':
+	case ' ', '\t', '\n', '\r', '<', '>', '"', '\'', '`', '。', '，', '、', '；', '：', '！', '？', '）', '】', '》', '」', '』', '”', '’', '］', '｝', '〉', '〕', '〗', '〙', '〛', '…':
 		return true
 	}
 	return false
 }
 
 // isURLPunctuation reports trailing characters that belong to the sentence, not
-// the URL.
+// the URL. Closing brackets are handled while scanning so balanced pairs inside
+// a URL (for example Wikipedia titles or IPv6 hosts) are kept.
 func isURLPunctuation(r rune) bool {
 	switch r {
-	case '.', ',', ';', ':', '!', '?', ')', ']', '}', '。', '，', '、', '；', '：', '！', '？', '）', '】', '》':
+	case '.', ',', ';', ':', '!', '?', '。', '，', '、', '；', '：', '！', '？', '…':
 		return true
 	}
 	return false

@@ -246,3 +246,130 @@ func TestSplitURLs(t *testing.T) {
 		t.Fatalf("plain text segments = %#v", plain)
 	}
 }
+
+// URLs are often wrapped in sentence punctuation or Markdown syntax and
+// followed by CJK prose without a space. Spacing must never move bytes inside
+// the URL or leave its trailing delimiter protected with the link.
+func TestSpaceCJKURLBoundaries(t *testing.T) {
+	cases := []struct{ input, want string }{
+		{"看https://example.com/a。后续", "看 https://example.com/a。后续"},
+		{"看https://example.com/a，后续", "看 https://example.com/a，后续"},
+		{"看https://example.com/a！后续", "看 https://example.com/a！后续"},
+		{"看（https://example.com/a）后续", "看（https://example.com/a）后续"},
+		{"看(https://example.com/a)后续", "看(https://example.com/a)后续"},
+		{"他说“https://example.com/a”后续", "他说“https://example.com/a”后续"},
+		{"他说'https://example.com/a'后续", "他说'https://example.com/a'后续"},
+		{"见「https://example.com/a」后续", "见「https://example.com/a」后续"},
+		{"見『https://example.com/a』次", "見『https://example.com/a』次"},
+		{"看［https://example.com/a］后续", "看［https://example.com/a］后续"},
+		{"看https://example.com/a…后续", "看 https://example.com/a…后续"},
+		{"看`https://example.com/a`后续", "看`https://example.com/a`后续"},
+		{"[文字](https://example.com/a)后续", "[文字](https://example.com/a)后续"},
+		{"看https://example.com/路径?q=中文1#片段", "看 https://example.com/路径?q=中文1#片段"},
+		{"中文2026用React和https://example.com/路径?q=中文1#片", "中文 2026 用 React 和 https://example.com/路径?q=中文1#片"},
+		{"看https://a.test/一，https://a.test/一，再看https://b.test/二", "看 https://a.test/一，https://a.test/一，再看 https://b.test/二"},
+		{"看https://en.wikipedia.org/wiki/Foo_(bar)。后续", "看 https://en.wikipedia.org/wiki/Foo_(bar)。后续"},
+		{"看http://[::1]:8080/a中文", "看 http://[::1]:8080/a中文"},
+	}
+	for _, tc := range cases {
+		got := SpaceCJK(tc.input)
+		if got != tc.want {
+			t.Fatalf("SpaceCJK(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+		if twice := SpaceCJK(got); twice != got {
+			t.Fatalf("SpaceCJK not idempotent for %q: %q -> %q", tc.input, got, twice)
+		}
+	}
+}
+
+func TestSplitURLsURLBoundaries(t *testing.T) {
+	cases := []struct {
+		input string
+		urls  []string
+	}{
+		{"看https://example.com/a。后续", []string{"https://example.com/a"}},
+		{"看(https://example.com/a)后续", []string{"https://example.com/a"}},
+		{"看(https://example.com/a).", []string{"https://example.com/a"}},
+		{"他说“https://example.com/a”后续", []string{"https://example.com/a"}},
+		{"见「https://example.com/a」后续", []string{"https://example.com/a"}},
+		{"看［https://example.com/a］后续", []string{"https://example.com/a"}},
+		{"看https://example.com/a…后续", []string{"https://example.com/a"}},
+		{"看`https://example.com/a`后续", []string{"https://example.com/a"}},
+		{"[文字](https://example.com/a)后续", []string{"https://example.com/a"}},
+		{"看https://en.wikipedia.org/wiki/Foo_(bar)。后续", []string{"https://en.wikipedia.org/wiki/Foo_(bar)"}},
+		{"看http://[::1]:8080/a 后续", []string{"http://[::1]:8080/a"}},
+		{"https://example.com/路径?q=中文1#片段", []string{"https://example.com/路径?q=中文1#片段"}},
+		{
+			"看https://a.test/一，https://a.test/一，再看https://b.test/二",
+			[]string{"https://a.test/一", "https://a.test/一", "https://b.test/二"},
+		},
+	}
+	for _, tc := range cases {
+		segments := SplitURLs(tc.input)
+		var rebuilt strings.Builder
+		var urls []string
+		for _, segment := range segments {
+			rebuilt.WriteString(segment.Text)
+			if segment.URL {
+				urls = append(urls, segment.Text)
+			}
+		}
+		if rebuilt.String() != tc.input {
+			t.Fatalf("SplitURLs(%q) changed text to %q", tc.input, rebuilt.String())
+		}
+		if strings.Join(urls, "\n") != strings.Join(tc.urls, "\n") {
+			t.Fatalf("SplitURLs(%q) urls = %#v, want %#v", tc.input, urls, tc.urls)
+		}
+	}
+}
+
+func TestURLRewriteWithTrailingDelimiters(t *testing.T) {
+	const cardURL = "https://note.com/x"
+	replacements := []struct{ input, want string }{
+		{"看(https://note.com/x)后续", "看(note.com)后续"},
+		{"他说“https://note.com/x”后续", "他说“note.com”后续"},
+		{"见「https://note.com/x」后续", "见「note.com」后续"},
+		{"看https://note.com/x…后续", "看note.com…后续"},
+		{"看`https://note.com/x`后续", "看`note.com`后续"},
+		{"[文](https://note.com/x)后续", "[文](note.com)后续"},
+	}
+	for _, tc := range replacements {
+		got, ok := ReplaceLinkCardURL(tc.input, cardURL, "note.com")
+		if !ok || got != tc.want {
+			t.Fatalf("ReplaceLinkCardURL(%q) = %q, %v; want %q", tc.input, got, ok, tc.want)
+		}
+	}
+	for _, tc := range []struct{ input, want string }{
+		{"a\nhttps://note.com/x」\nb", "a\nb"},
+		{"a\n“https://note.com/x”\nb", "a\nb"},
+		{"看(https://note.com/x)。后续", "看()。后续"},
+	} {
+		got, ok := StripURL(tc.input, cardURL)
+		if !ok || got != tc.want {
+			t.Fatalf("StripURL(%q) = %q, %v; want %q", tc.input, got, ok, tc.want)
+		}
+	}
+}
+
+// A URL with balanced parentheses stays whole even when it ends a sentence.
+func TestURLBalancedParenthesesStayWhole(t *testing.T) {
+	const url = "https://en.wikipedia.org/wiki/Foo_(bar)"
+	for _, input := range []string{url, "看" + url + "。后续", "看 " + url + "."} {
+		links := SplitURLs(input)
+		found := false
+		for _, segment := range links {
+			if segment.URL {
+				if segment.Text != url {
+					t.Fatalf("SplitURLs(%q) url = %q, want %q", input, segment.Text, url)
+				}
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("SplitURLs(%q) found no url", input)
+		}
+	}
+	if got, ok := StripURL("a "+url+". b", url); !ok || got != "a . b" {
+		t.Fatalf("StripURL balanced = %q, %v", got, ok)
+	}
+}
