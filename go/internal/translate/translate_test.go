@@ -263,6 +263,46 @@ func TestIsTranslationUntranslatedContentWords(t *testing.T) {
 			"OpenAI Launches New ChatGPT Model for Developers",
 			"OpenAI 推出新模型for开发者",
 		},
+		{
+			"for in chinese sentence",
+			"OpenAI Launches New ChatGPT Model for Developers",
+			"OpenAI 推出新模型 for 开发者",
+		},
+		{
+			"for in fullwidth parens",
+			"OpenAI Launches New ChatGPT Model for Developers",
+			"OpenAI 推出新模型（for）开发者",
+		},
+		{
+			"and in chinese sentence",
+			"OpenAI Releases New Model With Improved Reasoning and Coding Performance",
+			"OpenAI 发布新模型 and 提升编程性能",
+		},
+		{
+			"for after parenthetical translation",
+			"OpenAI Launches New ChatGPT Model for Developers",
+			"OpenAI Launches New ChatGPT Model（新模型发布）for Developers",
+		},
+		{
+			"for with short annotation",
+			"OpenAI New Model for Developers",
+			"OpenAI New Model（新模型）for Developers",
+		},
+		{
+			"for with parenthetical source",
+			"OpenAI Launches New ChatGPT Model（新模型发布）for Developers",
+			"OpenAI Launches New ChatGPT Model（新模型发布）for Developers",
+		},
+		{
+			"for with short annotation source",
+			"OpenAI New Model（新模型）for Developers",
+			"OpenAI New Model（新模型）for Developers",
+		},
+		{
+			"for kept with plenty of han",
+			"OpenAI Launches New ChatGPT Model for Developers",
+			"OpenAI 推出新模型for开发者",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -298,6 +338,10 @@ func TestIsTranslationUntranslatedContentWords(t *testing.T) {
 		{"iphone 16 review", "iPhone 16 Review", "iPhone 16 评测"},
 		{"install docker", "Install docker", "安装 docker"},
 		{"use git rebase", "Use git rebase", "使用 git rebase"},
+		{"install docker unspaced", "Install docker", "安装docker"},
+		{"use git rebase unspaced", "Use git rebase", "使用git rebase"},
+		{"install docker unspaced sentence", "Install docker now", "现在安装docker"},
+		{"use git rebase unspaced sentence", "Use git rebase now", "现在使用git rebase"},
 		{"normal title translation", "OpenAI Launches New ChatGPT Model for Developers", "OpenAI 推出新模型"},
 	}
 	for _, tc := range accept {
@@ -451,6 +495,8 @@ func TestTranslateRejectsPromptLeakAndFrameworkPrefixes(t *testing.T) {
 		{"here's the translation", "Here's the translation: 这是译文"},
 		{"here is your translation", "Here is your translation: 这是译文"},
 		{"translation colon", "Translation: 这是译文"},
+		{"markdown translation label", "**Translation:** 这是译文"},
+		{"markdown translation label with closing asterisks", "**Translation:** 这是译文 **"},
 		{"short instruction echo", "只输出译文，不要解释"},
 		{"sentence by sentence echo", "逐句对照"},
 		{"the translation is", "The translation is 这是译文"},
@@ -533,6 +579,16 @@ func TestTranslateRejectsPromptLeakAndFrameworkPrefixes(t *testing.T) {
 	if !errors.As(err, &validation) || validation.code != validationCodePromptEcho {
 		t.Fatalf("unrelated framework wrapper error = %v, want prompt echo", err)
 	}
+	// Markdown/quoted wrappers on the source still count as the framework label.
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTranslationJSON(w, "翻译：你好世界")
+	}))
+	defer server.Close()
+	tr = New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+	got, err = tr.chat(context.Background(), "\"Translation: Hello world\"", false)
+	if err != nil || got != "翻译：你好世界" {
+		t.Fatalf("quoted source prefix chat = %q, err=%v", got, err)
+	}
 	// Short source prefix pair: English prefix translates to the Chinese label.
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeTranslationJSON(w, "翻译：你好世界")
@@ -583,6 +639,18 @@ func TestTranslateRejectsPromptLeakAndFrameworkPrefixes(t *testing.T) {
 		{"unprefixed source en label", "Hello world", "Translation: 你好世界", true},
 		{"unprefixed source zh label", "Hello world", "翻译：你好世界", true},
 		{"plain translation", "DeepL is the best translation engine", "DeepL 是最好的翻译引擎", false},
+		{"markdown bold en label", "Hello world", "**Translation:** 你好世界", true},
+		{"markdown bold zh label", "Hello world", "**翻译：** 你好世界", true},
+		{"markdown italic en label", "Hello world", "*Translation:* 你好世界", true},
+		{"backtick en label", "Hello world", "`Translation:` 你好世界", true},
+		{"quoted en source zh label", "\"Translation: Hello world\"", "翻译：你好世界", false},
+		{"quoted en source en label", "\"Translation: Hello world\"", "Translation: 你好世界", false},
+		{"single quoted en source zh label", "'Translation: Hello world'", "翻译：你好世界", false},
+		{"backtick quoted en source zh label", "`Translation: Hello world`", "翻译：你好世界", false},
+		{"chinese quoted en source zh label", "“Translation: Hello world”", "翻译：你好世界", false},
+		{"markdown source en label translated", "**Translation:** Hello world", "翻译：你好世界", false},
+		{"quoted source markdown output", "\"Translation: Hello world\"", "**Translation:** 你好世界", false},
+		{"quoted unprefixed source en label", "\"Hello world\"", "**Translation:** 你好世界", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := responseHasFrameworkPrefix(tc.source, tc.output); got != tc.reject {

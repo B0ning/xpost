@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"xpost/internal/logging"
 	"xpost/internal/provider"
@@ -518,8 +517,28 @@ func responseHasFrameworkPrefix(source, output string) bool {
 	return sourcePrefix.text != outputPrefix.text
 }
 
+// frameworkPrefixWrappers are Markdown emphasis, code ticks and ASCII/CJK
+// quotation marks that providers sometimes wrap around a commentary label.
+const frameworkPrefixWrappers = "*_`\"'“”‘’「」『』"
+
+// normalizeFrameworkPrefix strips surrounding whitespace and wrapper characters
+// so labels such as "**Translation:**", "`翻译：`" or quoted source text are
+// recognized by lookupFrameworkPrefix.
+func normalizeFrameworkPrefix(value string) string {
+	for {
+		trimmed := strings.TrimSpace(value)
+		trimmed = strings.TrimLeft(trimmed, frameworkPrefixWrappers)
+		trimmed = strings.TrimRight(trimmed, frameworkPrefixWrappers)
+		trimmed = strings.TrimSpace(trimmed)
+		if trimmed == value {
+			return trimmed
+		}
+		value = trimmed
+	}
+}
+
 func lookupFrameworkPrefix(value string) frameworkPrefix {
-	lowered := strings.ToLower(strings.TrimSpace(value))
+	lowered := strings.ToLower(normalizeFrameworkPrefix(value))
 	for _, prefix := range frameworkPrefixes {
 		if strings.HasPrefix(lowered, prefix.text) {
 			return prefix
@@ -593,6 +612,10 @@ func translationScriptError(source, output string) *outputValidationError {
 	if shortUnchangedEcho(source, output) {
 		return nil
 	}
+	// A single-character source has no translation to validate (see below).
+	if len([]rune(sourceProse)) > 1 && untranslatedStopWords(sourceProse, outputProse) {
+		return &outputValidationError{reason: "untranslated output", code: validationCodeUntranslated}
+	}
 	need := translationNeedHan(source)
 	if need == 0 {
 		return nil
@@ -606,40 +629,39 @@ func translationScriptError(source, output string) *outputValidationError {
 	return nil
 }
 
-// untranslatedContentWords rejects an output that leaves most (at least 80%)
-// of the source's ordinary lowercase words verbatim. Capitalized names,
-// camelCase brands (iPhone/macOS/iOS/eBay), all-caps acronyms and tokens with
-// digits are proper-name candidates and are excluded. Such residue only proves
-// the translation is untranslated when the output lacks enough Han characters
-// (fewer than an eighth of the source's letters, floor one) or when a retained
-// English content word is glued directly to Han characters (for example
-// 新模型for开发者). Sources without any content words use the same total-letter
-// fallback for the Han requirement.
+// englishStopWords are English function words whose survival in the output
+// proves the source was not translated, regardless of how many Han characters
+// the output contains.
+var englishStopWords = map[string]struct{}{
+	"and": {}, "for": {}, "with": {}, "of": {}, "to": {}, "in": {}, "on": {},
+	"at": {}, "by": {}, "from": {}, "as": {}, "the": {}, "a": {}, "an": {},
+	"is": {}, "are": {}, "was": {}, "were": {}, "be": {}, "been": {},
+	"that": {}, "this": {}, "these": {}, "those": {}, "or": {}, "but": {},
+	"not": {}, "it": {}, "its": {}, "their": {}, "you": {}, "your": {},
+	"we": {}, "our": {},
+}
+
+// untranslatedContentWords rejects an output that leaves the source's English
+// function words (for example "for" or "and") in place: retaining at least 80%
+// of them is proof of untranslated residue even when the output contains
+// plenty of Han characters. Such words are matched as independent Latin runs
+// so residue glued to Chinese (新模型for开发者) is still seen.
+//
+// Otherwise it rejects only when at least 80% of ordinary lowercase content
+// words survive AND the output has fewer Han characters than an eighth of the
+// source's letters (floor one). Capitalized names, camelCase brands
+// (iPhone/macOS/iOS/eBay), all-caps acronyms and tokens with digits are
+// proper-name candidates and are excluded. Sources without content words use
+// the same total-letter threshold.
 func untranslatedContentWords(sourceProse, outputProse string) bool {
-	tokens := contentTokenPattern.FindAllString(sourceProse, -1)
-	content := make(map[string]struct{})
-	for _, token := range tokens {
-		if !contentWordToken(token) {
-			continue
-		}
-		content[strings.ToLower(token)] = struct{}{}
-	}
 	overallNeed := letterCount(sourceProse) / 8
 	if overallNeed < 1 {
 		overallNeed = 1
 	}
+	outputWords := latinWords(outputProse)
+	content := contentWords(sourceProse)
 	if len(content) == 0 {
 		return hanCount(outputProse) < overallNeed
-	}
-	lowered := strings.ToLower(outputProse)
-	outputWords := make(map[string]struct{})
-	glued := false
-	for _, match := range latinWordPattern.FindAllStringIndex(lowered, -1) {
-		word := lowered[match[0]:match[1]]
-		outputWords[word] = struct{}{}
-		if _, ok := content[word]; ok && adjacentToHan(lowered, match[0], match[1]) {
-			glued = true
-		}
 	}
 	matched := 0
 	for word := range content {
@@ -650,29 +672,57 @@ func untranslatedContentWords(sourceProse, outputProse string) bool {
 	if matched*5 < len(content)*4 {
 		return false
 	}
-	if glued {
-		return true
-	}
 	return hanCount(outputProse) < overallNeed
 }
 
-// adjacentToHan reports whether the byte range [start,end) is directly next to
-// a Han character, so a lowercase English word glued into Chinese text such as
-// 模型for开发者 is still seen as untranslated residue.
-func adjacentToHan(value string, start, end int) bool {
-	if start > 0 {
-		r, _ := utf8.DecodeLastRuneInString(value[:start])
-		if unicode.Is(unicode.Han, r) {
-			return true
+// untranslatedStopWords rejects an output that keeps the source's lowercase
+// English function words (for example "for" or "and"): retaining at least 80%
+// of them is proof of untranslated residue regardless of how many Han
+// characters the output contains. Matching uses independent Latin runs, so
+// residue glued to Chinese (新模型for开发者) is still seen.
+func untranslatedStopWords(sourceProse, outputProse string) bool {
+	stopWords := make(map[string]struct{})
+	for _, token := range contentTokenPattern.FindAllString(sourceProse, -1) {
+		if !contentWordToken(token) {
+			continue
+		}
+		lowered := strings.ToLower(token)
+		if _, ok := englishStopWords[lowered]; ok {
+			stopWords[lowered] = struct{}{}
 		}
 	}
-	if end < len(value) {
-		r, _ := utf8.DecodeRuneInString(value[end:])
-		if unicode.Is(unicode.Han, r) {
-			return true
+	if len(stopWords) == 0 {
+		return false
+	}
+	outputWords := latinWords(outputProse)
+	retained := 0
+	for word := range stopWords {
+		if _, ok := outputWords[word]; ok {
+			retained++
 		}
 	}
-	return false
+	return retained*5 >= len(stopWords)*4
+}
+
+// latinWords collects the contiguous Latin runs of value in lowercase.
+func latinWords(value string) map[string]struct{} {
+	words := make(map[string]struct{})
+	for _, word := range latinWordPattern.FindAllString(strings.ToLower(value), -1) {
+		words[word] = struct{}{}
+	}
+	return words
+}
+
+// contentWords collects the lowercase non-proper-name words of prose.
+func contentWords(prose string) map[string]struct{} {
+	content := make(map[string]struct{})
+	for _, token := range contentTokenPattern.FindAllString(prose, -1) {
+		if !contentWordToken(token) {
+			continue
+		}
+		content[strings.ToLower(token)] = struct{}{}
+	}
+	return content
 }
 
 func contentWordToken(token string) bool {
