@@ -5,3 +5,5 @@ data/
 .cloady-token
 test-results/
 .deploy-notes-sent
+
+.local/
