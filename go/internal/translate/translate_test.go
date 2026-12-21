@@ -31,6 +31,49 @@ func TestIsTranslation(t *testing.T) {
 	}
 }
 
+func TestIsTranslationShortSources(t *testing.T) {
+	accept := []struct{ source, output string }{
+		{"water", "水"},
+		{"cool", "酷"},
+		{"hi", "嗨"},
+		{"I", "我"},
+		{"good", "好"},
+		{"12345", "12345"},
+		{"1", "1"},
+		{"a", "a"},
+		{"😀", "😀"},
+		{"hello", "你好"},
+	}
+	for _, tc := range accept {
+		if !isTranslation(tc.source, tc.output) {
+			t.Errorf("isTranslation(%q, %q) = false, want true", tc.source, tc.output)
+		}
+	}
+	reject := []struct{ source, output string }{
+		{"foo", "foo"},
+		{"hello world", "hello world"},
+	}
+	for _, tc := range reject {
+		if isTranslation(tc.source, tc.output) {
+			t.Errorf("isTranslation(%q, %q) = true, want false", tc.source, tc.output)
+		}
+	}
+}
+
+func TestIsTranslationLongSourceThresholdNotRelaxed(t *testing.T) {
+	// 79 runes of prose need 9 Han characters (79/8).
+	long := strings.Repeat("word ", 16)
+	if got := len([]rune(strings.TrimSpace(long))); got != 79 {
+		t.Fatalf("fixture length = %d, want 79", got)
+	}
+	if isTranslation(long, strings.Repeat("这", 8)) {
+		t.Fatal("a long source with too few Han characters must be rejected")
+	}
+	if !isTranslation(long, strings.Repeat("这", 9)) {
+		t.Fatal("a long source meeting the Han requirement must be accepted")
+	}
+}
+
 // Links dominate short posts and used to inflate the Han-character requirement,
 // so a correct short translation was rejected as an English echo.
 func TestIsTranslationIgnoresLinks(t *testing.T) {

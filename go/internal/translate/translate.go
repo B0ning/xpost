@@ -434,19 +434,39 @@ func isTranslation(source, output string) bool {
 	// prose only.
 	prose := urlPlaceholderPattern.ReplaceAllString(source, " ")
 	prose = stripURLs(prose)
-	sourceLength := len([]rune(strings.TrimSpace(prose)))
+	trimmed := strings.TrimSpace(prose)
+	sourceLength := len([]rune(trimmed))
 	if sourceLength == 0 {
 		return true
 	}
+	// A single character has no translation to validate; the provider may
+	// legitimately return it unchanged.
+	if sourceLength == 1 {
+		return true
+	}
+	// Numbers, emoji, punctuation and symbols translate to themselves.
+	if !containsLetter(trimmed) {
+		return true
+	}
 	// Chinese is far denser than English, so a good translation runs about a
-	// third of the source length. Demand at least an eighth in Han characters:
-	// enough to reject an English echo or a single bracket annotation, loose
-	// enough to accept a short idiomatic rendering.
+	// third of the source length. Demand at least an eighth in Han characters,
+	// with a floor of one so short words like "water" → "水" pass: enough to
+	// reject an English echo or a single bracket annotation, loose enough to
+	// accept a short idiomatic rendering.
 	need := sourceLength / 8
-	if need < 2 {
-		need = 2
+	if need < 1 {
+		need = 1
 	}
 	return hanCount(output) >= need
+}
+
+func containsLetter(value string) bool {
+	for _, r := range value {
+		if unicode.IsLetter(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func hanCount(value string) int {
@@ -496,4 +516,3 @@ func durationEnv(key string, fallback time.Duration) time.Duration {
 	return fallback
 }
 
-var _ = unicode.IsLetter
