@@ -1,3 +1,4 @@
+- 翻译校验加固：输出校验失败（invalid_output）不再触发 Provider 冷却；finish_reason=length 截断输出按 output_truncated 拒绝重试；纯数字/emoji/标点/仅 URL mention 不再请求翻译；移除“翻译引擎”关键词误伤；等值译文在仅译文视图保留原文。
 - 修复短文本翻译报错（invalid_output）：单字译文（water→水）、数字/emoji/单字母原样返回、短专名/品牌（OpenAI、xpost 等）不再误判失败；同时补齐 URL/中文标点/平衡括号边界与 Telegram inline 卡片链接校验。
 - 增强翻译与运维诊断：trace/日志记录输出校验安全原因码与计数、Provider 失败 error_detail、fy 失败 lane/reason/error_class，以及 Admin Provider 保存/测试/模型拉取成功与草稿拒绝日志（不记录正文、URL 或密钥）。
 - 群聊解析免拉群：在群里回复一条包含单个 X 链接的纯文字消息并 @BOT，即使 BOT 不在群里，也能直接返回与现有相同的解析卡片（需开启 Guest Mode；开启内容保护的群不会触发）。
