@@ -114,8 +114,9 @@ func TestChosenInlineFirstPostEditIsFinalOrProgress(t *testing.T) {
 // A successful inline final edit gets one delayed distinct copy. Telegram can
 // acknowledge the first edit while a client still shows the original inline
 // placeholder; an identical retry is rejected as "not modified", so the
-// second copy marks its export card URL with a harmless query parameter.
-func TestChosenInlineFinalReassertsWithDistinctCardURL(t *testing.T) {
+// second copy adds an invisible marker at the start of the footer without
+// changing any media or card URL.
+func TestChosenInlineFinalReassertsWithInvisibleFooterMarker(t *testing.T) {
 	ctx, store := progressDeliveryTrace(t)
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(ctx, 10*progressInterval)
@@ -136,29 +137,41 @@ func TestChosenInlineFinalReassertsWithDistinctCardURL(t *testing.T) {
 		calls := bot.find("editMessageText")
 		first := richHTML(calls[0].payload)
 		second := richHTML(calls[1].payload)
-		if strings.Contains(first, "reassert=1") {
+		const marker = "\u2060"
+		if strings.Contains(first, marker) || strings.Contains(first, "reassert=1") {
 			t.Fatalf("first final edit already carried the reassert marker: %q", first)
 		}
 		if second == first || second != reassertHTML(first) {
-			t.Fatalf("second edit = %q, want distinct card URL after %q", second, first)
+			t.Fatalf("second edit = %q, want footer marker on %q", second, first)
 		}
-		if !strings.Contains(html.UnescapeString(second), `src="/api/card/123456?telegram=album&reassert=1"`) {
+		if strings.Contains(second, "reassert=1") {
+			t.Fatalf("reassert changed a media URL: %q", second)
+		}
+		if !strings.Contains(html.UnescapeString(second), `src="/api/card/123456?telegram=album"`) {
 			t.Fatalf("second edit lost the formal card URL: %q", second)
 		}
-		if strings.ReplaceAll(second, "&amp;reassert=1", "") != first {
-			t.Fatalf("second edit changed more than the card URL: %q vs %q", second, first)
+		if strings.Replace(second, marker, "", 1) != first {
+			t.Fatalf("second edit changed more than the footer marker: %q vs %q", second, first)
 		}
-		if htmlFooter(second) != footer {
+		if strings.Count(second, marker) != 1 {
+			t.Fatalf("reassert marker count = %d: %q", strings.Count(second, marker), second)
+		}
+		if strings.Replace(htmlFooter(second), marker, "", 1) != footer {
 			t.Fatalf("reassert footer = %q, want %q", htmlFooter(second), footer)
 		}
-		for _, marker := range []string{"\u2060", "\u200b", "\u200c", "\u200d", "\ufeff"} {
-			if strings.Contains(second, marker) {
-				t.Fatalf("reassert introduced invisible character %q: %q", marker, second)
-			}
+		footerAt := strings.Index(second, "<footer>")
+		markerAt := strings.Index(second, marker)
+		linkAt := strings.Index(second, `<a href="`+progressDeliveryLink+`"`)
+		if footerAt < 0 || markerAt != footerAt+len("<footer>") {
+			t.Fatalf("reassert marker is not at the start of the footer: %q", second)
 		}
 		match := traceRef.FindStringSubmatch(second)
 		if match == nil {
 			t.Fatalf("reassert rich HTML lost trace ID: %q", second)
+		}
+		traceAt := strings.Index(second, "#"+match[1])
+		if linkAt < 0 || markerAt >= linkAt || markerAt >= traceAt {
+			t.Fatalf("reassert marker is inside the link or trace id: %q", second)
 		}
 		for _, call := range calls {
 			if call.payload["inline_message_id"] != progressDeliveryInline || payloadIsProgress(call.payload) {
@@ -188,34 +201,64 @@ func TestChosenInlineFinalReassertsWithDistinctCardURL(t *testing.T) {
 	})
 }
 
-func TestReassertHTMLMarksOnlyCardURLs(t *testing.T) {
-	const doc = `<figure><img src="https://x.test/api/card/123?telegram=album&amp;noFold=1"/></figure>` +
+func TestReassertHTMLMarksFooterWithoutChangingMediaURLs(t *testing.T) {
+	const marker = "\u2060"
+	const card = `<figure><img src="https://x.test/api/card/123?telegram=album&amp;noFold=1"/></figure>`
+	const doc = card +
 		`<p>final</p><footer>via: <a href="https://x.com/a/status/1">https://x.com/a/status/1</a><br/>#ABCD1234</footer>`
 	got := reassertHTML(doc)
-	if got == doc {
-		t.Fatalf("reassertHTML did not change card URL: %q", got)
+	if got != strings.Replace(doc, "<footer>", "<footer>"+marker, 1) {
+		t.Fatalf("reassertHTML = %q, want marker only at footer start", got)
 	}
-	if strings.ReplaceAll(got, "&amp;reassert=1", "") != doc {
-		t.Fatalf("reassertHTML changed non-card content: %q", got)
+	if strings.Contains(got, "reassert=1") {
+		t.Fatalf("reassertHTML changed a card URL: %q", got)
 	}
-	if htmlFooter(got) != htmlFooter(doc) {
-		t.Fatalf("reassertHTML changed footer: %q -> %q", htmlFooter(doc), htmlFooter(got))
+	if !strings.Contains(got, card) {
+		t.Fatalf("reassertHTML changed the export card: %q", got)
 	}
-	for _, marker := range []string{"\u2060", "\u200b", "\u200c", "\u200d", "\ufeff"} {
-		if strings.Contains(got, marker) {
-			t.Fatalf("reassertHTML introduced invisible character %q: %q", marker, got)
-		}
+	if !strings.Contains(got, `<a href="https://x.com/a/status/1">https://x.com/a/status/1</a><br/>#ABCD1234</footer>`) {
+		t.Fatalf("reassertHTML changed footer link or trace text: %q", got)
+	}
+	if markerAt, footerAt := strings.Index(got, marker), strings.Index(got, "<footer>"); markerAt != footerAt+len("<footer>") {
+		t.Fatalf("reassert marker is not at the start of the footer: %q", got)
+	}
+	if strings.Contains(got, marker+"#ABCD1234") || strings.Contains(got, marker+"<a") || strings.Contains(got, "<a href=\"https://x.com/a/status/1\">"+marker) {
+		t.Fatalf("reassert marker polluted copyable link or trace text: %q", got)
 	}
 	if again := reassertHTML(got); again != got {
 		t.Fatalf("reassertHTML is not idempotent: %q -> %q", got, again)
 	}
-	const plainCard = `<img src="https://x.test/api/card/123"/>`
-	if got := reassertHTML(plainCard); got != `<img src="https://x.test/api/card/123?reassert=1"/>` {
-		t.Fatalf("plain card URL = %q", got)
+	if strings.Count(got, marker) != 1 {
+		t.Fatalf("reassert marker count = %d: %q", strings.Count(got, marker), got)
 	}
-	for _, noCard := range []string{`<p>article</p><footer>via: x</footer>`, `<img src="https://x.test/api/img/a.jpg"/>`, ""} {
-		if got := reassertHTML(noCard); got != noCard {
-			t.Fatalf("reassertHTML changed cardless content %q -> %q", noCard, got)
+
+	const article = `<h2>T</h2><a name="via"></a><footer id="via">via: <a href="https://x.test/a">https://x.test/a</a><br/>#TRACE123</footer><details><summary>x</summary>y</details>`
+	gotArticle := reassertHTML(article)
+	if gotArticle != strings.Replace(article, `<footer id="via">`, `<footer id="via">`+marker, 1) {
+		t.Fatalf("article reassertHTML = %q", gotArticle)
+	}
+	if again := reassertHTML(gotArticle); again != gotArticle {
+		t.Fatalf("article reassertHTML is not idempotent: %q -> %q", gotArticle, again)
+	}
+
+	const multi = `<footer>one <a href="u">u</a></footer><p>x</p>` +
+		`<footer data-x="a>b">two <a href="v">v</a><br/>#ABCD1234</footer>`
+	gotMulti := reassertHTML(multi)
+	if gotMulti != strings.Replace(multi, `<footer data-x="a>b">`, `<footer data-x="a>b">`+marker, 1) {
+		t.Fatalf("multi-footer reassertHTML = %q", gotMulti)
+	}
+	if again := reassertHTML(gotMulti); again != gotMulti {
+		t.Fatalf("multi-footer reassertHTML is not idempotent: %q -> %q", gotMulti, again)
+	}
+
+	for _, unchanged := range []string{
+		`<p>article</p>`,
+		`<img src="https://x.test/api/card/123"/>`,
+		`<p>text</p><footer/>`,
+		"",
+	} {
+		if got := reassertHTML(unchanged); got != unchanged {
+			t.Fatalf("reassertHTML changed footerless content %q -> %q", unchanged, got)
 		}
 	}
 }
@@ -312,7 +355,7 @@ func TestOldInlineReassertDoesNotOverwriteNewDelivery(t *testing.T) {
 		synctest.Wait()
 		checkProgressDeliveryMethods(t, bot, "answerInlineQuery", "editMessageText", "editMessageText")
 		last := richHTML(bot.last("editMessageText"))
-		if !strings.Contains(last, "后续交付") || strings.Contains(last, "reassert=1") {
+		if !strings.Contains(last, "后续交付") || strings.ContainsAny(last, "\u2060") || strings.Contains(last, "reassert=1") {
 			t.Fatalf("stale reassert overwrote the new delivery: %q", last)
 		}
 		events, _ := store.Snapshot(trace.ID(ctx))

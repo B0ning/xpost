@@ -185,7 +185,7 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 
 支持的 update 行为：
 
-- `inline_query`：X 链接解析候选立即返回进度候选（12% 进度条 + `via` 灰色 footer + 追踪码），不等待上游解析；候选临时附带 url 按钮「查看原帖」，用于让 Telegram 在选中后提供 `inline_message_id`。状态类候选的 `thumbnail_url` 使用独立 `thumb=1` quick 卡 URL（与正式 `?telegram=album` 卡 URL/缓存隔离，避免未翻译 quick 卡污染正式卡）；最终 Rich 消息仍引用正式卡 URL，并在成功后约 2 秒触发一次 distinct reassert（卡片 URL 追加 `reassert=1`，不改 footer/可复制文本）以防客户端停在 12% 占位。查询 ≥256 字符时返回「评论过长」提示候选并提示缩短后重发；无效/空查询返回空结果。
+- `inline_query`：X 链接解析候选立即返回进度候选（12% 进度条 + `via` 灰色 footer + 追踪码），不等待上游解析；候选临时附带 url 按钮「查看原帖」，用于让 Telegram 在选中后提供 `inline_message_id`。状态类候选的 `thumbnail_url` 使用独立 `thumb=1` quick 卡 URL（与正式 `?telegram=album` 卡 URL/缓存隔离，避免未翻译 quick 卡污染正式卡）；最终 Rich 消息仍引用正式卡 URL，并在成功后约 2 秒触发一次 distinct reassert 以防客户端停在 12% 占位：只在 `<footer>` 内容开头插入不可见零宽标记（不改任何卡片/媒体 URL，不触发图片重载，footer 的 `via`/追踪码/链接仍可复制；无 footer 不 reassert），`-p` photo 只做最终一次 photo edit、不做延迟 reassert。查询 ≥256 字符时返回「评论过长」提示候选并提示缩短后重发；无效/空查询返回空结果。
 - `inline_query` 的 `fy` 文本翻译（大小写不敏感，边界 `fy` 后需空白或结束）：立即返回固定「翻译为中文」占位候选 + 临时 noop 键盘（`fy:noop`），不调用翻译 Provider、不生成导出卡；空文本返回用法提示，整条 query ≥256 字符返回缩短提示，超过 per-user 限流（默认 6/分钟）返回限流提示候选。
 - `chosen_inline_result`：X 结果自动开始解析并进入 chosen 队列；选中后无需点击按钮。临时「查看原帖」按钮由首次内容编辑携带的空 `reply_markup` 一并清除（不再单独发起清键盘请求）；解析慢时先更新进度，最终写入 Rich Message；快速命中直接写最终结果。`fy` 结果在独立 `fyTranslate` 队列中重新校验 query 边界/hash/长度后调用现有 Translator；成功渲染译文可见 + `<details><summary>点击查看原文</summary>` 原文折叠（原文=译文只显示一份；无导出卡、无 via、成功无 #trace；Rich 被拒降级纯文本），失败/限流为固定错误 + #trace（不泄露原文/key）。重复/过期结果有去重。
 - `callback_query`：先 `answerCallbackQuery`；支持旧消息按钮恢复（含追问评论 token），使用 quiet 模式直接写最终结果；非法或无 `inline_message_id` 忽略。

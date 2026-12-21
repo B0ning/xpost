@@ -403,8 +403,8 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 			time.Sleep(120 * time.Millisecond)
 			if tc.photo {
 				mediaCalls := rt.find("editMessageMedia")
-				if len(mediaCalls) != 2 {
-					t.Fatalf("editMessageMedia calls = %d, want final plus reassert", len(mediaCalls))
+				if len(mediaCalls) != 1 {
+					t.Fatalf("editMessageMedia calls = %d, want the final photo edit only", len(mediaCalls))
 				}
 				final := mediaCalls[0].payload
 				if got := text(objectOf(final["media"])["media"]); got != tc.final {
@@ -414,14 +414,6 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 					t.Fatalf("final photo target = %#v", final)
 				}
 				assertEmptyKeyboard(t, final)
-				reassert := mediaCalls[1].payload
-				if got := text(objectOf(reassert["media"])["media"]); got != reassertCardURL(tc.final) {
-					t.Fatalf("reassert photo media = %q, want %q", got, reassertCardURL(tc.final))
-				}
-				if reassert["inline_message_id"] != inlineID {
-					t.Fatalf("reassert photo target = %#v", reassert)
-				}
-				assertEmptyKeyboard(t, reassert)
 				if edits := rt.find("editMessageText"); len(edits) != 0 {
 					t.Fatalf("photo delivery sent unexpected rich edits: %#v", edits)
 				}
@@ -448,26 +440,39 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 			}
 			reassert := edits[1].payload
 			reassertDoc := richHTML(reassert)
+			const marker = "\u2060"
 			if reassert["inline_message_id"] != inlineID || payloadIsProgress(reassert) {
 				t.Fatalf("reassert edit = %#v", reassert)
 			}
 			assertEmptyKeyboard(t, reassert)
 			if reassertDoc != reassertHTML(doc) {
-				t.Fatalf("reassert rich card = %q, want card URL marker on %q", reassertDoc, doc)
+				t.Fatalf("reassert rich card = %q, want footer marker on %q", reassertDoc, doc)
 			}
-			if !strings.Contains(html.UnescapeString(reassertDoc), `src="`+reassertCardURL(tc.final)+`"`) {
+			if strings.Contains(reassertDoc, "reassert=1") {
+				t.Fatalf("reassert rich card changed a media URL: %s", reassertDoc)
+			}
+			if strings.Replace(reassertDoc, marker, "", 1) != doc {
+				t.Fatalf("reassert rich card changed more than the footer marker: %s vs %s", reassertDoc, doc)
+			}
+			if !strings.Contains(html.UnescapeString(reassertDoc), `src="`+tc.final+`"`) {
 				t.Fatalf("reassert rich card does not reference formal card %q: %s", tc.final, reassertDoc)
 			}
 			if strings.Contains(html.UnescapeString(reassertDoc), `src="`+tc.thumb+`"`) {
 				t.Fatalf("reassert rich card reused the thumb preview URL %q: %s", tc.thumb, reassertDoc)
 			}
-			if htmlFooter(reassertDoc) != htmlFooter(placeholder) {
+			if strings.Replace(htmlFooter(reassertDoc), marker, "", 1) != htmlFooter(placeholder) {
 				t.Fatalf("reassert footer %q changed from candidate %q", htmlFooter(reassertDoc), htmlFooter(placeholder))
 			}
-			for _, marker := range []string{"\u2060", "\u200b", "\u200c", "\u200d", "\ufeff"} {
-				if strings.Contains(reassertDoc, marker) {
-					t.Fatalf("reassert rich HTML carries invisible character %q: %s", marker, reassertDoc)
-				}
+			footerAt := strings.Index(reassertDoc, "<footer>")
+			markerAt := strings.Index(reassertDoc, marker)
+			if footerAt < 0 || markerAt != footerAt+len("<footer>") {
+				t.Fatalf("reassert marker is not at the start of the footer: %s", reassertDoc)
+			}
+			if strings.Contains(reassertDoc, marker+"#") || strings.Contains(reassertDoc, marker+"<a") {
+				t.Fatalf("reassert marker polluted the trace id or link: %s", reassertDoc)
+			}
+			if match := traceRef.FindStringSubmatch(reassertDoc); match == nil {
+				t.Fatalf("reassert rich card lost trace ID: %s", reassertDoc)
 			}
 		})
 	}
@@ -2810,6 +2815,7 @@ func TestArticleLinkFailureNamesThePostLink(t *testing.T) {
 func TestChosenArticleResultRendersArticleOnly(t *testing.T) {
 	handler, fake, _ := newArticleHandler(t,
 		`<a href="https://x.com/alice/status/2129747980282737127">the post</a>`)
+	handler.cfg.InlineReassertDelay = 20 * time.Millisecond
 	err := handler.Handle(context.Background(), map[string]any{
 		"chosen_inline_result": map[string]any{
 			"inline_message_id": "inline-1", "result_id": "xpost-a" + testArticleID,
@@ -2819,13 +2825,36 @@ func TestChosenArticleResultRendersArticleOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	edit := fake.last("editMessageText")
-	if edit == nil || edit["inline_message_id"] != "inline-1" {
-		t.Fatalf("inline article not delivered: %#v", edit)
+	time.Sleep(120 * time.Millisecond)
+	edits := fake.find("editMessageText")
+	if len(edits) != 2 {
+		t.Fatalf("inline article editMessageText calls = %d, want final plus reassert", len(edits))
 	}
-	html := richHTML(edit)
-	if !strings.Contains(html, "<summary>展开阅读文章全文</summary>") || strings.Contains(html, "<figure") {
-		t.Fatalf("inline article is not article-only: %s", html)
+	for _, call := range edits {
+		if call.payload["inline_message_id"] != "inline-1" || payloadIsProgress(call.payload) {
+			t.Fatalf("inline article edit = %#v", call.payload)
+		}
+	}
+	doc := richHTML(edits[0].payload)
+	if !strings.Contains(doc, "<summary>展开阅读文章全文</summary>") || strings.Contains(doc, "<figure") {
+		t.Fatalf("inline article is not article-only: %s", doc)
+	}
+	const marker = "\u2060"
+	reassertDoc := richHTML(edits[1].payload)
+	if reassertDoc != reassertHTML(doc) {
+		t.Fatalf("inline article reassert = %q, want footer marker on %q", reassertDoc, doc)
+	}
+	if strings.Replace(reassertDoc, marker, "", 1) != doc {
+		t.Fatalf("inline article reassert changed content: %q vs %q", reassertDoc, doc)
+	}
+	if !strings.Contains(reassertDoc, `<footer id="via">`+marker+`via: <a href="`) {
+		t.Fatalf("inline article marker is not at the start of the footer: %s", reassertDoc)
+	}
+	if strings.Contains(reassertDoc, marker+"#") || strings.Contains(reassertDoc, marker+"<a") {
+		t.Fatalf("inline article marker polluted trace or link: %s", reassertDoc)
+	}
+	if strings.Count(reassertDoc, marker) != 1 {
+		t.Fatalf("inline article marker count = %d: %s", strings.Count(reassertDoc, marker), reassertDoc)
 	}
 }
 

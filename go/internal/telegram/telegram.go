@@ -91,10 +91,11 @@ type Config struct {
 	// (TELEGRAM_GUEST_QUERIES=0). The zero value keeps guest mode enabled.
 	DisableGuestQueries bool
 	// InlineReassertDelay schedules one delayed edit of a successful inline
-	// final rich/photo message with a distinct, harmless card URL. Telegram
-	// occasionally acknowledges the first edit while the client still shows
-	// the inline placeholder; the distinct second edit forces the client to
-	// apply the final content. Zero disables it (tests).
+	// final rich message with an invisible marker at the start of its footer.
+	// Telegram occasionally acknowledges the first edit while the client still
+	// shows the inline placeholder; the distinct second edit forces the client
+	// to apply the final content without changing any media URL. Zero disables
+	// it (tests).
 	InlineReassertDelay time.Duration
 }
 
@@ -500,12 +501,6 @@ func (h *Handler) cardURL(id string, view model.View) string {
 // used without a full media fold add noFold=1 to link omissions to the source.
 func (h *Handler) telegramCardURL(id string, view model.View) string {
 	return withQuery(h.cardURL(id, view), "telegram=album")
-}
-
-// reassertCardURL builds a distinct URL for the delayed inline reassert. The
-// card handler ignores the parameter and keeps the same cache key and image.
-func reassertCardURL(url string) string {
-	return withQuery(url, "reassert=1")
 }
 
 // telegramThumbURL points the inline preview at the quick thumb card variant
@@ -1128,55 +1123,82 @@ func (h *Handler) editRichForSession(ctx context.Context, session *deliverySessi
 	})
 }
 
-// reassertHTML adds a harmless query parameter to export card image URLs so
-// Telegram sees a distinct edit instead of answering "message is not modified".
-// The card handler ignores the parameter and keeps the same cache key and
-// image, and no invisible character enters copyable text. Documents without an
-// export card (articles and cardless fallbacks) are left unchanged.
+// reassertHTML inserts one invisible word joiner at the start of the message
+// footer so Telegram sees a distinct edit instead of answering "message is not
+// modified". It leaves every media and card URL untouched, so Telegram does
+// not refetch images, and the marker sits before the "via:" line instead of
+// beside the trace id so copied trace codes stay clean. Messages without a
+// footer are left unchanged.
 func reassertHTML(html string) string {
-	if html == "" || !strings.Contains(html, "/api/card/") {
+	if html == "" {
 		return html
 	}
-	const attr = `src="`
-	var out strings.Builder
-	changed := false
-	rest := html
-	for {
-		index := strings.Index(rest, attr)
-		if index < 0 {
-			out.WriteString(rest)
+	const (
+		open   = "<footer"
+		marker = "\u2060"
+	)
+	insertAt := -1
+	for search := 0; search < len(html); {
+		offset := strings.Index(html[search:], open)
+		if offset < 0 {
 			break
 		}
-		start := index + len(attr)
-		end := strings.Index(rest[start:], `"`)
+		index := search + offset
+		after := index + len(open)
+		if after >= len(html) {
+			break
+		}
+		switch html[after] {
+		case '>', '/', ' ', '\t', '\n', '\r':
+		default:
+			search = after
+			continue
+		}
+		end := footerTagEnd(html, after)
 		if end < 0 {
-			out.WriteString(rest)
 			break
 		}
-		end += start
-		out.WriteString(rest[:start])
-		src := rest[start:end]
-		if strings.Contains(src, "/api/card/") && !strings.Contains(src, "reassert=1") {
-			sep := "?"
-			if strings.Contains(src, "?") {
-				sep = "&amp;"
-			}
-			src += sep + "reassert=1"
-			changed = true
+		search = end + 1
+		if end > after && html[end-1] == '/' {
+			continue // self-closing footer has no content
 		}
-		out.WriteString(src)
-		rest = rest[end:]
+		if strings.HasPrefix(html[end+1:], marker) {
+			return html
+		}
+		insertAt = end + 1
 	}
-	if !changed {
+	if insertAt < 0 {
 		return html
 	}
-	return out.String()
+	return html[:insertAt] + marker + html[insertAt:]
+}
+
+// footerTagEnd returns the index of the closing '>' of a footer opening tag,
+// skipping quoted attribute values.
+func footerTagEnd(html string, start int) int {
+	var quote byte
+	for i := start; i < len(html); i++ {
+		c := html[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '>':
+			return i
+		}
+	}
+	return -1
 }
 
 // handoffInlineReassert keeps this delivery session's ownership while one
-// delayed edit re-sends the final inline message with a distinct card URL. A
-// newer delivery for the same inline message gets a newer session generation,
-// so this stale reassert is rejected instead of overwriting it.
+// delayed edit re-sends the final inline message with an invisible footer
+// marker. A newer delivery for the same inline message gets a newer session
+// generation, so this stale reassert is rejected instead of overwriting it.
 func (h *Handler) handoffInlineReassert(ctx context.Context, session *deliverySession, target deliveryTarget, retry func(context.Context) error) bool {
 	if h.cfg.InlineReassertDelay <= 0 || target.quiet || target.inlineMessageID == "" || retry == nil {
 		return false
@@ -1315,7 +1337,6 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 	started := time.Now()
 	variant, size := -1, 0
 	finalHTML := ""
-	finalPhotoURL := ""
 	logging.Info(ctx, "deliver started", "kind", target.kind, "mode", deliveryMode(target),
 		"flags", targetFlagSuffix(target), "photo", target.photo, "refresh", target.refresh,
 		"quiet", target.quiet, "comment_runes", len([]rune(target.comment)))
@@ -1475,12 +1496,6 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 			success = true
 			variant, size = 0, len(photoURL)
 			trace.Log(ctx, "photo", "card sent")
-			if inlineID := target.inlineMessageID; inlineID != "" {
-				retryURL := reassertCardURL(photoURL)
-				handedOff = h.handoffInlineReassert(ctx, session, target, func(callCtx context.Context) error {
-					return h.editPhoto(callCtx, target, retryURL)
-				})
-			}
 			return nil
 		} else {
 			// A cold card endpoint can miss Telegram's fetch deadline. Keep the
@@ -1607,7 +1622,6 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 				if cardErr == nil || isNotModified(cardErr) {
 					sent = true
 					variant, size = -1, len(noFoldURL)
-					finalPhotoURL = noFoldURL
 					trace.Log(ctx, "rich", "card recovery sent after variant %d timeout", index)
 					break
 				}
@@ -1665,13 +1679,6 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		handedOff = h.handoffInlineReassert(ctx, session, target, func(callCtx context.Context) error {
 			return h.editInlineRich(callCtx, inlineID, variantHTML)
 		})
-	} else if finalPhotoURL != "" {
-		if inlineID := target.inlineMessageID; inlineID != "" {
-			retryURL := reassertCardURL(finalPhotoURL)
-			handedOff = h.handoffInlineReassert(ctx, session, target, func(callCtx context.Context) error {
-				return h.editPhoto(callCtx, target, retryURL)
-			})
-		}
 	}
 	return nil
 }

@@ -86,6 +86,6 @@ Telegram Guest Mode 已实现并纳入常规测试：`cd go && go test -count=1 
 - 默认不访问外网；上游用 `httptest` 或注入 `HTTPClient`/transport，翻译用假服务器，Telegram 用假 `request`/Bot API 替身，不要调用真实 Bot API。
 - 需要临时文件/Store 的测试用 `t.TempDir()`，结束时由测试框架清理，不把临时产物写入仓库；admin-providers E2E 的临时目录、mock 服务同样自动清理，截图目录被 `.gitignore` 忽略。
 - Admin 测试注入可控时钟并直接使用 `httptest` harness；Provider 测试使用临时加密存储和假上游，断言响应/日志/页面不含 API key、管理员密码、上游原始正文；Go 回归同时覆盖管理页外壳在管理员未配置时的 200/API 404 行为以及部署日志中的完整管理页地址。
-- 新增行为要捕获用户可见回归：例如 quick/full 与后台补齐、卡片超时/单飞/取消分类、上传同源与尺寸限制、媒体代理重试/超时/无占位、webhook 队列满 503、health `degradedReasons`、trace attempts 计数、Admin CSRF/Origin/限流与 key 脱敏、管理页冲突重载/退出失效/移动端布局、模型拉取/测试的未保存草稿与连接字段失效/旧响应丢弃/无 key 泄漏、Provider 分组回退/冷却/重试/errorClass、revision 热更新隔离旧翻译/Full 结果、整链测试与脱敏、inline reassert 防闪回。
+- 新增行为要捕获用户可见回归：例如 quick/full 与后台补齐、卡片超时/单飞/取消分类、上传同源与尺寸限制、媒体代理重试/超时/无占位、webhook 队列满 503、health `degradedReasons`、trace attempts 计数、Admin CSRF/Origin/限流与 key 脱敏、管理页冲突重载/退出失效/移动端布局、模型拉取/测试的未保存草稿与连接字段失效/旧响应丢弃/无 key 泄漏、Provider 分组回退/冷却/重试/errorClass、revision 热更新隔离旧翻译/Full 结果、整链测试与脱敏、inline reassert 防闪回（不改卡片/媒体 URL、footer 开头不可见标记不污染追踪码、photo 不延迟 reassert）。
 - 队列/并发测试用容量 1 的通道、同步信号或假 handler 验证拒绝与计数，尽量避免依赖睡眠；涉及随机时序的测试用 channel 显式同步。
 - 卡片测试使用小型合成 PNG/JPEG 或 mock transport，避免下载真实媒体；浏览器 E2E 使用本地 mock 上游并清理临时目录。

@@ -100,7 +100,7 @@ Tweet 数据要求：
 
 ### 交互与队列
 
-- `inline_query` 立即返回 12% 进度候选（24 字符进度条、5 种样式、灰色 footer + 追踪码），不等待上游解析；候选临时带「查看原帖」URL 按钮仅为获取 `inline_message_id`，选中后自动开始解析，无需点击按钮。
+- `inline_query` 立即返回 12% 进度候选（24 字符进度条、5 种样式、灰色 footer + 追踪码），不等待上游解析；候选临时带「查看原帖」URL 按钮仅为获取 `inline_message_id`，选中后自动开始解析，无需点击按钮。Inline 最终 Rich 成功后约 2 秒触发一次 distinct reassert：仅在 `<footer>` 内容开头插入不可见零宽标记使 Telegram 接受为不同编辑，不改变任何卡片/媒体 URL（图片不会重载），footer 的 `via`/追踪码/链接仍可正常复制；`-p` photo 只做最终一次 photo edit，不做延迟 reassert；无 footer 的消息不 reassert。
 - `chosen_inline_result` 进入独立队列（2 worker/32 队列），首次内容编辑携带空 `reply_markup` 一并清除临时按钮，不单独发送清键盘请求；慢解析更新进度，停止进度后才写最终 Rich Message；快速解析直接写结果。
 - `inline_query`/`callback_query` 走快速队列（4/64），`message` 等走普通队列（4/64），`chosen_inline_result` 走 2/32，`guest_message` 走独立 `guest` 队列（2/32）；显式 `fy` 的 `chosen_inline_result` 走独立 `fyTranslate` 队列（默认 2/32，环境变量可调），队列满 503；单条 240s 截止并捕获 panic；同 `update_id`、同用户消息与 guest/member 共享触发键去重。
 - Inline 文本翻译：`@bot fy <待翻译文本>` 大小写不敏感，立即返回固定占位候选 + noop 键盘，不调用 Provider；chosen 后重新校验 query 边界/hash/长度，在 `fyTranslate` 队列异步调用现有 Translator；成功为译文可见 + `<details><summary>点击查看原文</summary>` 原文折叠（原文=译文只显示一份；无导出卡、无 via、成功无 #trace），Rich 被拒降级纯文本，失败/限流为固定错误 + `#trace` 且不泄露原文/key；按 Telegram 用户限流，默认 6 次/分钟（`TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN`）。
