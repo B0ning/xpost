@@ -131,7 +131,7 @@ func TestTextTranslateInlineXQueriesBeatTranslation(t *testing.T) {
 
 func TestTextTranslateInlineExplicitFyStillTranslatesFlagsLink(t *testing.T) {
 	translator, provider := newTextTranslateProvider(t, 0)
-	provider.reply = func(string) (int, string) { return http.StatusOK, "链接文本" }
+	provider.reply = func(string) (int, string) { return http.StatusOK, "链接文本 [[XPOST_URL_0]]" }
 	handler, fake := newFYHandler(t, translator, 20)
 	const query = "fy -T https://x.com/alice/status/123456"
 	candidate := inlineFY(t, handler, fake, query, "42")
@@ -145,8 +145,19 @@ func TestTextTranslateInlineExplicitFyStillTranslatesFlagsLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	sources := provider.sourceSnapshot()
-	if len(sources) != 1 || sources[0] != "-T https://x.com/alice/status/123456" {
+	if len(sources) != 1 || sources[0] != "-T [[XPOST_URL_0]]" {
 		t.Fatalf("provider sources = %#v", sources)
+	}
+	final := fake.last("editMessageText")
+	if final == nil || payloadIsProgress(final) {
+		t.Fatalf("explicit fy link did not finish: %#v", final)
+	}
+	html := richHTML(final)
+	if !strings.Contains(html, "链接文本") || !strings.Contains(html, "https://x.com/alice/status/123456") {
+		t.Fatalf("final translation did not restore the original link: %q", html)
+	}
+	if strings.Contains(html, "XPOST_URL") {
+		t.Fatalf("final translation leaked URL placeholder: %q", html)
 	}
 }
 
@@ -436,10 +447,11 @@ func TestPrivateTranslationDedup(t *testing.T) {
 
 func TestGroupFyReplyTranslatesTarget(t *testing.T) {
 	cases := []struct {
-		name     string
-		command  string
-		target   func() map[string]any
-		expected string
+		name      string
+		command   string
+		target    func() map[string]any
+		expected  string
+		expectURL string
 	}{
 		{
 			name:     "text",
@@ -465,16 +477,22 @@ func TestGroupFyReplyTranslatesTarget(t *testing.T) {
 			expected: "Caption in group",
 		},
 		{
-			name:     "X link is translated as text",
-			command:  "/fy",
-			target:   func() map[string]any { return replyTarget("1001", "-1001", "https://x.com/alice/status/123456") },
-			expected: "https://x.com/alice/status/123456",
+			name:      "X link is translated as text",
+			command:   "/fy",
+			target:    func() map[string]any { return replyTarget("1001", "-1001", "https://x.com/alice/status/123456") },
+			expected:  "[[XPOST_URL_0]]",
+			expectURL: "https://x.com/alice/status/123456",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newReplyTestEnv(t)
-			env.translatorProvider.reply = func(string) (int, string) { return http.StatusOK, "群组译文" }
+			env.translatorProvider.reply = func(source string) (int, string) {
+				if strings.Contains(source, "[[XPOST_URL_0]]") {
+					return http.StatusOK, "群组译文 [[XPOST_URL_0]]"
+				}
+				return http.StatusOK, "群组译文"
+			}
 			trigger := replyMessage("2001", "-1001", "supergroup", "1001", tc.command)
 			withReply(trigger, tc.target())
 			if err := env.handler.Handle(context.Background(), map[string]any{"update_id": "200", "message": trigger}); err != nil {
@@ -495,8 +513,18 @@ func TestGroupFyReplyTranslatesTarget(t *testing.T) {
 				t.Fatalf("group /fy reply hit upstream card parse: %d", env.upstreamHits.Load())
 			}
 			final := env.fake.last("editMessageText")
-			if final == nil || !strings.Contains(richHTML(final), "群组译文") {
+			if final == nil || payloadIsProgress(final) {
 				t.Fatalf("group final translation = %#v", final)
+			}
+			html := richHTML(final)
+			if !strings.Contains(html, "群组译文") {
+				t.Fatalf("group final translation = %#v", final)
+			}
+			if tc.expectURL != "" && !strings.Contains(html, tc.expectURL) {
+				t.Fatalf("group final translation did not restore %q: %q", tc.expectURL, html)
+			}
+			if strings.Contains(html, "XPOST_URL") {
+				t.Fatalf("group final translation leaked URL placeholder: %q", html)
 			}
 			assertEmptyKeyboard(t, final)
 		})
