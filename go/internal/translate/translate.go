@@ -474,8 +474,8 @@ func isTranslation(source, output string) bool {
 	return hanCount(output) >= need
 }
 
-// shortUnchangedEcho accepts an exact provider echo for short brand/proper-noun
-// snippets only; long English posts still need Han characters.
+// shortUnchangedEcho accepts a normalized provider echo for short
+// brand/proper-noun snippets only; long English posts still need Han characters.
 func shortUnchangedEcho(source, output string) bool {
 	if hanCount(source) > 0 {
 		return false
@@ -487,7 +487,27 @@ func shortUnchangedEcho(source, output string) bool {
 	if sourceLength < 2 || sourceLength > 32 || !containsLetter(trimmed) {
 		return false
 	}
-	return strings.TrimSpace(output) == strings.TrimSpace(source)
+	normalizedSource := normalizeEchoKey(trimmed)
+	outputProse := stripURLs(urlPlaceholderPattern.ReplaceAllString(output, " "))
+	normalizedOutput := normalizeEchoKey(outputProse)
+	return normalizedSource != "" && normalizedSource == normalizedOutput
+}
+
+// normalizeEchoKey folds case and full-width ASCII, then keeps only Unicode
+// letters and digits so punctuation/space/quote-style differences between the
+// source and a provider echo ("Claude Code!" → "Claude Code！") still match.
+func normalizeEchoKey(value string) string {
+	var b strings.Builder
+	for _, r := range value {
+		if r >= 0xFF01 && r <= 0xFF5E {
+			r -= 0xFEE0
+		}
+		r = unicode.ToLower(r)
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // translationNeedHan returns the Han characters a translation must contain, or
