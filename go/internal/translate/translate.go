@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"xpost/internal/logging"
 	"xpost/internal/provider"
@@ -495,34 +496,36 @@ var frameworkPrefixes = []frameworkPrefix{
 }
 
 // responseHasFrameworkPrefix rejects provider commentary that wraps the
-// translation in a framework prefix such as "Translation:". When the source
-// itself starts with such a prefix (for example "Translation: ..."), only the
-// corresponding label in the target language is allowed: an English source
-// prefix may become 翻译：/译文：/以下是翻译, and a Chinese source prefix may
-// become Translation:/The translation is. Unrelated wrappers still fail.
+// translation in a framework prefix such as "Translation:". The translator's
+// target language is always Chinese, so:
+//   - a Chinese label group (翻译：/译文：/以下是翻译) is allowed only when the
+//     source itself starts with any framework prefix (the prefix is part of
+//     the source text being translated);
+//   - an English label group (Translation:/The translation is/Here is the
+//     translation) is allowed only when the source starts with the exact same
+//     English prefix.
+//
+// Unrelated wrappers still fail.
 func responseHasFrameworkPrefix(source, output string) bool {
-	outputLang := frameworkPrefixLang(output)
-	if outputLang == "" {
+	outputPrefix := lookupFrameworkPrefix(output)
+	if outputPrefix.lang == "" {
 		return false
 	}
-	switch frameworkPrefixLang(source) {
-	case "zh":
-		return outputLang != "en-label"
-	case "en-label", "en-here":
-		return outputLang != "zh"
-	default:
-		return true
+	sourcePrefix := lookupFrameworkPrefix(source)
+	if outputPrefix.lang == "zh" {
+		return sourcePrefix.lang == ""
 	}
+	return sourcePrefix.text != outputPrefix.text
 }
 
-func frameworkPrefixLang(value string) string {
+func lookupFrameworkPrefix(value string) frameworkPrefix {
 	lowered := strings.ToLower(strings.TrimSpace(value))
 	for _, prefix := range frameworkPrefixes {
 		if strings.HasPrefix(lowered, prefix.text) {
-			return prefix.lang
+			return prefix
 		}
 	}
-	return ""
+	return frameworkPrefix{}
 }
 
 // responseLeaksPrompt rejects output that contains a long verbatim fragment of
@@ -605,9 +608,13 @@ func translationScriptError(source, output string) *outputValidationError {
 
 // untranslatedContentWords rejects an output that leaves most (at least 80%)
 // of the source's ordinary lowercase words verbatim. Capitalized names,
-// all-caps acronyms and tokens with digits are proper-name candidates and are
-// excluded; sources without any content words fall back to the Han-count
-// check in translationNeedHan.
+// camelCase brands (iPhone/macOS/iOS/eBay), all-caps acronyms and tokens with
+// digits are proper-name candidates and are excluded. Such residue only proves
+// the translation is untranslated when the output lacks enough Han characters
+// (fewer than an eighth of the source's letters, floor one) or when a retained
+// English content word is glued directly to Han characters (for example
+// 新模型for开发者). Sources without any content words use the same total-letter
+// fallback for the Han requirement.
 func untranslatedContentWords(sourceProse, outputProse string) bool {
 	tokens := contentTokenPattern.FindAllString(sourceProse, -1)
 	content := make(map[string]struct{})
@@ -617,13 +624,21 @@ func untranslatedContentWords(sourceProse, outputProse string) bool {
 		}
 		content[strings.ToLower(token)] = struct{}{}
 	}
-	if len(content) == 0 {
-		return false
+	overallNeed := letterCount(sourceProse) / 8
+	if overallNeed < 1 {
+		overallNeed = 1
 	}
+	if len(content) == 0 {
+		return hanCount(outputProse) < overallNeed
+	}
+	lowered := strings.ToLower(outputProse)
 	outputWords := make(map[string]struct{})
-	for _, token := range contentTokenPattern.FindAllString(strings.ToLower(outputProse), -1) {
-		if isLatinLetters(token) {
-			outputWords[token] = struct{}{}
+	glued := false
+	for _, match := range latinWordPattern.FindAllStringIndex(lowered, -1) {
+		word := lowered[match[0]:match[1]]
+		outputWords[word] = struct{}{}
+		if _, ok := content[word]; ok && adjacentToHan(lowered, match[0], match[1]) {
+			glued = true
 		}
 	}
 	matched := 0
@@ -632,7 +647,32 @@ func untranslatedContentWords(sourceProse, outputProse string) bool {
 			matched++
 		}
 	}
-	return matched*5 >= len(content)*4
+	if matched*5 < len(content)*4 {
+		return false
+	}
+	if glued {
+		return true
+	}
+	return hanCount(outputProse) < overallNeed
+}
+
+// adjacentToHan reports whether the byte range [start,end) is directly next to
+// a Han character, so a lowercase English word glued into Chinese text such as
+// 模型for开发者 is still seen as untranslated residue.
+func adjacentToHan(value string, start, end int) bool {
+	if start > 0 {
+		r, _ := utf8.DecodeLastRuneInString(value[:start])
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	if end < len(value) {
+		r, _ := utf8.DecodeRuneInString(value[end:])
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
 }
 
 func contentWordToken(token string) bool {
@@ -750,6 +790,10 @@ func translationNeedHan(source string) int {
 
 var contentTokenPattern = regexp.MustCompile(`[\p{L}\p{N}]+`)
 
+// latinWordPattern extracts contiguous Latin letter runs from the output so a
+// word touching Han characters (模型for开发者) is still collected.
+var latinWordPattern = regexp.MustCompile(`\p{Latin}+`)
+
 // translatableContentLength counts the prose runes left after removing
 // obvious proper-name tokens, so brand lists like "Claude Opus, GPT-5, Gemini
 // Pro, Grok and Llama" only need Han for the connective words.
@@ -794,17 +838,22 @@ func letterCount(value string) int {
 }
 
 // properNameToken reports whether a Latin token is an obvious proper name:
-// capitalized, all uppercase, or containing digits (for example GPT-5).
+// capitalized, camelCase with an internal capital (iPhone, macOS, iOS, eBay),
+// all uppercase, or containing digits (for example GPT-5).
 func properNameToken(token string) bool {
 	hasLatin := false
 	hasDigit := false
 	allUpper := true
+	hasInnerUpper := false
 	for _, r := range token {
 		if unicode.IsDigit(r) {
 			hasDigit = true
 		}
 		if unicode.IsLetter(r) {
 			if unicode.Is(unicode.Latin, r) {
+				if hasLatin && unicode.IsUpper(r) {
+					hasInnerUpper = true
+				}
 				hasLatin = true
 			}
 			if !unicode.IsUpper(r) {
@@ -815,7 +864,7 @@ func properNameToken(token string) bool {
 	if !hasLatin {
 		return false
 	}
-	if hasDigit || allUpper {
+	if hasDigit || allUpper || hasInnerUpper {
 		return true
 	}
 	for _, r := range token {

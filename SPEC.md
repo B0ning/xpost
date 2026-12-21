@@ -76,7 +76,7 @@ Tweet 数据要求：
 ## 4. 翻译规格
 
 - 翻译提示词要求中文母语译者、自然口语化、保留产品名/数字/事实，不解释/不点评/不复述指令，只输出译文；`temperature=0.4`。
-- Provider 存储启用时，翻译按启用 Group 顺序及组内启用 Provider 顺序执行回退链（重复 Provider 只在首次出现时尝试；禁用项跳过）。每 Provider 最多 `max_attempts` 次（默认 2、上限 5），单次超时受 `timeout_ms` 与请求预算限制；按 `error_class`（`timeout|canceled|network|rate_limited|auth|client_error|server_error|invalid_output|invalid_response|other`）决定重试/回退，普通重试约 200/500ms + 0–100ms 抖动，429 优先按 `Retry-After`。失败 Provider 进入冷却（默认 60s；429 按 Retry-After 限 30–300s），成功清除；健康 Provider 优先于冷却中的 Provider；全链失败返回 `all_providers_failed` 摘要，不含 key/URL/原文。
+- Provider 存储启用时，翻译按启用 Group 顺序及组内启用 Provider 顺序执行回退链（重复 Provider 只在首次出现时尝试；禁用项跳过）。每 Provider 最多 `max_attempts` 次（默认 2、上限 5），单次超时受 `timeout_ms` 与请求预算限制；按 `error_class`（`timeout|canceled|network|rate_limited|auth|client_error|server_error|invalid_output|invalid_response|other`）决定重试/回退，普通重试约 200/500ms + 0–100ms 抖动，429 优先按 `Retry-After`。传输/上游失败的 Provider 进入冷却（默认 60s；429 按 Retry-After 限 30–300s），成功清除；输出校验失败（`invalid_output`）不进入冷却；健康 Provider 优先于冷却中的 Provider；全链失败返回 `all_providers_failed` 摘要，不含 key/URL/原文。
 - Provider revision 变化时翻译缓存/冷却重置：`Translator` 清空翻译缓存与挂起翻译并取消旧翻译 flight；`Service` 清空 Full 与文章翻译缓存、取消旧 revision 的 Full flight；旧文章翻译 goroutine 无存储取消，仅靠 revision 校验丢弃结果且不写缓存；旧结果不返回不缓存，调用方自动在新 revision 重试。
 - 未启用 Provider 存储（管理员口令未配置或 store 打开失败）时保留 `TRANSLATE_BASE/KEY/MODEL/TIMEOUT` 单 Provider 兼容路径（`legacy-translate`，仅输出校验失败重试一次）；Provider 文件不存在时可用 `TRANSLATE_*` 引导初始 Provider/Group，之后以存储为准。
 - 翻译校验保持空译文/提示词回显/非中文拒绝并重试一次；翻译结果缓存最多 500 条，失败不缓存；长文章按块并发（最多 3 路）在预算内翻译标题与正文；`-T` 投影只显示译文，缺失时显示“译文暂不可用”，不泄露外文原文。

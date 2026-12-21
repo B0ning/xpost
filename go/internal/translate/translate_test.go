@@ -253,6 +253,16 @@ func TestIsTranslationUntranslatedContentWords(t *testing.T) {
 			"OpenAI Releases New Model With Improved Reasoning and Coding Performance",
 			"OpenAI Releases New Model With Improved Reasoning（推理）and Coding Performance",
 		},
+		{
+			"glued for after han",
+			"OpenAI Launches New ChatGPT Model for Developers",
+			"OpenAI Launches New ChatGPT Model模型for Developers",
+		},
+		{
+			"glued for inside chinese",
+			"OpenAI Launches New ChatGPT Model for Developers",
+			"OpenAI 推出新模型for开发者",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -279,6 +289,37 @@ func TestIsTranslationUntranslatedContentWords(t *testing.T) {
 	}
 	if !isTranslation("Don't explain, just show the code.", "不要解释，直接展示代码。") {
 		t.Fatal("natural translation of Don't explain sentence must be accepted")
+	}
+	// CamelCase brands and tool names kept in a translated sentence must not
+	// be mistaken for untranslated lowercase residue.
+	accept := []struct{ name, source, output string }{
+		{"new iphone", "New iPhone", "新 iPhone"},
+		{"new iphone 16 pro", "New iPhone 16 Pro", "新款 iPhone 16 Pro"},
+		{"iphone 16 review", "iPhone 16 Review", "iPhone 16 评测"},
+		{"install docker", "Install docker", "安装 docker"},
+		{"use git rebase", "Use git rebase", "使用 git rebase"},
+		{"normal title translation", "OpenAI Launches New ChatGPT Model for Developers", "OpenAI 推出新模型"},
+	}
+	for _, tc := range accept {
+		t.Run(tc.name, func(t *testing.T) {
+			if !isTranslation(tc.source, tc.output) {
+				t.Fatalf("isTranslation(%q, %q) = false, want true", tc.source, tc.output)
+			}
+		})
+	}
+	if isTranslation("Apple Announces New iPhone With Better Battery Life", "Apple Announces New iPhone With Better Battery（电池）Life") {
+		t.Fatal("title with a single bracketed annotation must be rejected")
+	}
+	// CamelCase brands with internal capitals are proper names.
+	for _, token := range []string{"iPhone", "macOS", "iOS", "eBay"} {
+		if !properNameToken(token) {
+			t.Errorf("properNameToken(%q) = false, want true", token)
+		}
+	}
+	for _, token := range []string{"docker", "git", "rebase", "for"} {
+		if properNameToken(token) {
+			t.Errorf("properNameToken(%q) = true, want false", token)
+		}
 	}
 }
 
@@ -502,15 +543,52 @@ func TestTranslateRejectsPromptLeakAndFrameworkPrefixes(t *testing.T) {
 	if err != nil || got != "翻译：你好世界" {
 		t.Fatalf("short source prefix chat = %q, err=%v", got, err)
 	}
-	// A Chinese source prefix may legitimately render as an English label.
+	// A Chinese source prefix keeps its Chinese label in the Chinese output.
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTranslationJSON(w, "翻译：你好世界")
+	}))
+	defer server.Close()
+	tr = New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+	got, err = tr.chat(context.Background(), "翻译：Hello world", false)
+	if err != nil || got != "翻译：你好世界" {
+		t.Fatalf("chinese source prefix chat = %q, err=%v", got, err)
+	}
+	// A Chinese source translated into an English commentary wrapper is still
+	// rejected: the target language is Chinese.
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeTranslationJSON(w, "Translation: Hello world")
 	}))
 	defer server.Close()
 	tr = New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
-	got, err = tr.chat(context.Background(), "翻译：你好世界", false)
-	if err != nil || got != "Translation: Hello world" {
-		t.Fatalf("chinese source prefix chat = %q, err=%v", got, err)
+	_, err = tr.chat(context.Background(), "翻译：Hello world", false)
+	if !errors.As(err, &validation) || validation.code != validationCodePromptEcho {
+		t.Fatalf("chinese source english wrapper error = %v, want prompt echo", err)
+	}
+	// Framework prefix pairs: Chinese labels pass when the source starts with
+	// any framework prefix; English labels pass only for the exact same
+	// English prefix.
+	for _, tc := range []struct {
+		name, source, output string
+		reject               bool
+	}{
+		{"zh source zh label", "翻译：Hello world", "翻译：你好世界", false},
+		{"zh source other zh label", "翻译：Hello world", "译文：你好世界", false},
+		{"zh source en translation label", "翻译：Hello world", "Translation: Hello world", true},
+		{"zh source here is the translation", "翻译：Hello world", "Here is the translation: Hello world", true},
+		{"en source zh label", "Translation: Hello world", "翻译：你好世界", false},
+		{"en source same label", "Translation: Hello world", "Translation: 你好世界", false},
+		{"en source different label", "Translation: Hello world", "Here is the translation: 你好世界", true},
+		{"en here source same prefix", "Here is the translation: Hello world", "Here is the translation: 你好世界", false},
+		{"en here source different label", "Here is the translation: Hello world", "Translation: 你好世界", true},
+		{"unprefixed source en label", "Hello world", "Translation: 你好世界", true},
+		{"unprefixed source zh label", "Hello world", "翻译：你好世界", true},
+		{"plain translation", "DeepL is the best translation engine", "DeepL 是最好的翻译引擎", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := responseHasFrameworkPrefix(tc.source, tc.output); got != tc.reject {
+				t.Fatalf("responseHasFrameworkPrefix(%q, %q) = %v, want %v", tc.source, tc.output, got, tc.reject)
+			}
+		})
 	}
 }
 
