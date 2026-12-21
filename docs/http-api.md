@@ -168,7 +168,8 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 - `events` 按 `seq` 升序；字段：`seq`、`at`、`stage`、`detail`，Telegram 事件带 `bot`（`bot_start`/`bot_finish`）。`bot` 字段含 `call`（起始事件 `seq`）、`method`、`action`、`kind`、`target`、`percent`（可选）、`status`、`duration_ms`、`outcome`。`private` 事件在公开查询时清空 `detail`。
 - `summary` 分组：`inline_answer`、`send`、`edit`、`ack`、`other`；每组含 `attempts`、`success`、`failed`、`not_modified`。每次重试都算一次 `attempts`；超时后无法确定 Telegram 是否应用了操作。
 - 常见 stage：`web-parse`、`refresh`、`base`、`language`、`translate`、`full`、`background-full`、`lookup`、`parse`、`send`、`progress`、`rich`、`reassert`、`bot_start`/`bot_finish`，以及上游 `upstream-request`/`upstream-hedge`/`upstream-fallback`/`upstream-status`/`upstream-article`。上游 trace 不记录 URL、查询串、key、正文或文章 id；`attempts` 在每次实际 `HTTPClient.Do` 前累加，包含 hedge/备用域/重试及 quote 补全。
-- Provider 翻译的 `translate` 事件按每次尝试格式化为 `group_id/group_name/provider_id/provider_name/attempt/max_attempts/error_class/duration_ms/outcome/fallback`（通过/失败与是否已回退）；全链失败追加 `outcome=all_providers_failed` 摘要。事件不包含翻译原文、API key、URL 查询串或上游响应正文；Provider 名与摘要经快照密钥脱敏。
+- Provider 翻译的 `translate` 事件按每次尝试格式化为 `group_id/group_name/provider_id/provider_name/attempt/max_attempts/error_class/error_detail/duration_ms/outcome/fallback`（通过/失败与是否已回退）；`error_detail` 为安全摘要（如 `http_status=503`、`validation=not_chinese`、`invalid_response`、`timeout`、`canceled`、`network`）；全链失败追加 `outcome=all_providers_failed` 摘要。事件不包含翻译原文、API key、URL 查询串或上游响应正文；Provider 名与摘要经快照密钥脱敏。
+- 翻译输出校验诊断（#84）：拒绝时另记 `translate` 事件 `output_rejected code=<安全原因码> source_runes=… output_runes=… han=… need_han=… urls=…`；原因码为固定标签（`empty_translation`、`prompt_echo`、`translation_too_long`、`not_chinese`、`missing_url_placeholder`、`duplicate_url_placeholder`、`unexpected_url_placeholder`、`output_truncated` 等）。只包含原因码与计数，不记录译文/原文正文、URL 或密钥。
 - 排查进度回退：找 `kind=final_rich` 或 `card` 的成功响应，再看同目标是否有更晚的 edit/placeholder/progress；接口无法得知客户端呈现顺序。
 
 ## `/tg/webhook`

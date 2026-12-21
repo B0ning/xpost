@@ -31,7 +31,7 @@
 | `TELEGRAM_TEXT_TRANSLATE_WORKERS` | `2` | `fy` chosen 专用 `fyTranslate` 队列 worker 数 |
 | `TELEGRAM_TEXT_TRANSLATE_QUEUE_LEN` | `32` | `fyTranslate` 队列容量；满时 `POST /tg/webhook` 返回 `503 BUSY`，不阻塞 inline/普通/chosen 队列 |
 | `DEPLOY_LOG_CHAT` | 空 | 部署更新日志发送到的 Telegram chat ID；部署脚本设为 `946019147` |
-| `DEPLOY_NOTES` | 空 | 本次部署更新说明；由部署脚本从 `DEPLOY_NOTES.md` 生成 |
+| `DEPLOY_NOTES` | 空 | 本次部署更新说明；由部署脚本从 `CHANGELOG.md` 顶部 `## Unreleased` 段生成（超长按完整条目截断） |
 
 Go 服务不读取 `HOST`/`NODE_ENV`，端口由 `PORT` 控制。
 
@@ -124,7 +124,7 @@ Go 服务不读取 `HOST`/`NODE_ENV`，端口由 `PORT` 控制。
 | `CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP` | 未设置 | `1` 或 `true` 时允许旧卷没有 Provider 文件并继续首次部署；默认 fail closed |
 | `CLOADY_DROP_PENDING_UPDATES` | 未设置 | `1` 或 `true` 时设置 webhook 会丢弃待处理更新；默认 `false`，不丢更新 |
 | `CLOADY_TG_LOG_CHAT` | `946019147` | 部署脚本发送负责人部署日志的 chat ID |
-| `CLOADY_CHANGELOG` | 空 | `DEPLOY_NOTES.md` 没有未发送条目时的内联更新说明后备 |
+| `CLOADY_CHANGELOG` | 空 | `CHANGELOG.md` 顶部 `## Unreleased` 段为空时的内联更新说明后备 |
 | `BUILD_ID` | 空 | 覆盖 Go 打包内容哈希构建号 |
 
 ## Token 与密钥

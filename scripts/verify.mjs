@@ -1,7 +1,7 @@
 // Unified local/CI verification gate for XPost.
 // Default (full): gofmt, go test ./..., key race tests, Linux build, deploy-lib tests,
 // browser E2E. --quick skips race/Linux build/browser E2E for fast loops.
-// SKIP_E2E=1 skips both browser E2E suites and prints why.
+// SKIP_E2E=1 skips all three browser E2E suites and prints why.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -106,18 +106,8 @@ if (!quick) {
     console.log('[verify] SKIP_E2E=1：跳过 Browser export E2E、Browser web-review E2E 与 Browser admin-providers E2E');
   } else {
     run('Browser export E2E', process.execPath, ['test/export.e2e.mjs']);
-    const webReview = path.join(repo, 'test', 'web-review.e2e.mjs');
-    if (fs.existsSync(webReview)) {
-      run('Browser web-review E2E', process.execPath, ['test/web-review.e2e.mjs']);
-    } else {
-      console.log('[verify] 跳过 test/web-review.e2e.mjs（文件尚未合入，依赖 #11）');
-    }
-    const adminProviders = path.join(repo, 'test', 'admin-providers.e2e.mjs');
-    if (fs.existsSync(adminProviders)) {
-      run('Browser admin-providers E2E', process.execPath, ['test/admin-providers.e2e.mjs']);
-    } else {
-      console.log('[verify] 跳过 test/admin-providers.e2e.mjs（文件尚未合入，依赖 #27）');
-    }
+    run('Browser web-review E2E', process.execPath, ['test/web-review.e2e.mjs']);
+    run('Browser admin-providers E2E', process.execPath, ['test/admin-providers.e2e.mjs']);
   }
 }
 

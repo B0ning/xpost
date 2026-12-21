@@ -48,23 +48,6 @@ FONT_FILE_SEMIBOLD=../assets/fonts/PingFangSC-Semibold.ttf \
 - 模型拉取 UI/API：模型字段旁“拉取模型”按钮调用 `POST /admin/api/providers/{id}/models`，可直接使用表单当前填写的 BaseURL、未保存 API Key 与超时（缺省字段回退已保存值；新增 Provider 未保存也可拉取），在服务端请求 OpenAI-compatible `<base_url>/models`，返回规范化、去重、保序的模型 ID 列表（空列表也返回 200）；单 Provider 测试同样可使用表单当前草稿值，用户可先拉取/测试再保存。UI 覆盖 idle/loading/error+重试/empty/success 可搜索列表选择与手动输入，切换 Provider/重载/退出/连接字段变更丢弃旧响应，本地 429 按 `Retry-After` 提示。草稿 BaseURL 走同一 SSRF 校验，超时取草稿/Provider `timeout_ms` 与 8s 较小值，响应上限 1 MiB，密钥不出服务端；不写 ProviderStore/revision/翻译缓存，与 Admin 测试共享 10/IP/分钟、30 全局/分钟限流。
 - 媒体代理仅允许配置的 HTTPS 主机（`IMAGE_PROXY_HOSTS`），重定向受限且必须保持 HTTPS/白名单主机；图片类型白名单、单图上限 8MB；图片失败返回 502/504 且不缓存，不再返回暗色占位图；无图片代理内存缓存。
 
-## 结构
-
-- `go/cmd/xpostd` — HTTP 入口与优雅退出
-- `go/internal/app` — 路由、卡片缓存/上传/封面、媒体代理、OG 页、webhook、Admin 管理页静态壳
-- `go/internal/admin` — `/admin` 会话认证、CSRF/Origin、限流、Provider CRUD/测试/模型拉取 API
-- `go/internal/provider` — 加密 Provider 存储、校验与快照
-- `go/internal/card` — Canvas 导出卡、字体、SVG 图标、二维码
-- `go/internal/service` — Base/Full/Card 缓存、引用链、父帖链
-- `go/internal/telegram` — inline/callback/chosen/私聊、回复 @BOT 触发、Guest Mode、严格消息分类、Rich Message、进度动画
-- `go/internal/textutil` — CJK/Latin 空格与 UAX #14 断行（卡片、富文本、网页共用）
-- `go/internal/rich` — Telegram Rich HTML
-- `public/` — 解析页客户端、样式、浏览器导出
-- `public/admin/` — AI Provider 独立管理页（`providers.html`/`.css`/`.js`）
-- `scripts/deploy.mjs` — Cloady 打包、部署、webhook/build 校验和负责人日志
-- `scripts/deploy-lib.mjs` — 打包清单、Provider 备份/迁移与 S3 签名等纯函数；`scripts/verify.mjs` — 统一验证门禁
-- `test/` — 部署脚本单测与浏览器 E2E
-
 ## 部署
 
 ```bash
@@ -73,7 +56,7 @@ CLOADY_APP=xpost CLOADY_PORT=3000 CLOADY_REGION=usw1 \
 node scripts/deploy.mjs --replace
 ```
 
-- 部署脚本首次使用前需在仓库根执行 `npm install`（用于 `fflate` 等 Node 依赖；Node 仅用于部署脚本、部署脚本单测与浏览器 E2E，生产运行时是 Go）；`DEPLOY_NOTES.md` 只写**本次**部署的更新、修复和移除项，部署脚本把它作为 `DEPLOY_NOTES` 注入应用，并把已发送的条目记到 `.deploy-notes-sent`，发送前剔除重复条目，因此更新日志不会跨版本重复。应用启动后向 UID `946019147` 发送一次本次更新与部署信息（地址、AI Provider 管理页完整地址、build），并通过 `/api/health` 的 `deployLog` 暴露发送状态。
+- 部署脚本首次使用前需在仓库根执行 `npm install`（用于 `fflate` 等 Node 依赖；Node 仅用于部署脚本、部署脚本单测与浏览器 E2E，生产运行时是 Go）；`CHANGELOG.md` 顶部 `## Unreleased` 段只写**本次**部署的更新、修复和移除项，部署脚本读取该段条目作为 `DEPLOY_NOTES` 注入应用并用于 Telegram 部署日志（超长时按完整条目截断并提示），已发布版本归入 `## go-<build> - <date>` 段，因此更新日志不会跨版本重复；空段回退 `CLOADY_CHANGELOG`。应用启动后向 UID `946019147` 发送一次本次更新与部署信息（地址、AI Provider 管理页完整地址、build），并通过 `/api/health` 的 `deployLog` 暴露发送状态。
 - AI Provider 独立管理页：`<PUBLIC_BASE>/admin/providers`（不挂公开入口、`noindex,nofollow`、暗色 PC 双栏/手机单列）；需要设置管理员环境变量 `ADMIN_PASSWORD`、`PROVIDER_CONFIG_KEY` 与持久卷内的 `PROVIDER_STORE_PATH`。未配置管理员口令时页面只显示未启用登录壳，`/admin/api/*` 返回 404。部署完成消息中的管理页地址始终使用完整 URL，未配置口令时注明返回 404。
 - 部署脚本修复了旧 `BUILD` 变量覆盖新构建号的问题，并注入 `PORT`、`BUILD`、`PUBLIC_DIR`、`FONT_FILE`、`FONT_FILE_SEMIBOLD`、`FONT_FILE_EMOJI`、`FONT_FILE_FALLBACKS`、`DEPLOY_LOG_CHAT`、`DEPLOY_NOTES`，不恢复已废弃的 Telegraph 变量或 `HOST`/`NODE_ENV`。
 - `--replace` 会删除并重建同名应用，保留 Bot token、自定义域名、管理员密码等既有变量和加密 provider 配置，但不重新申请证书；新端点先作为 `PUBLIC_ASSET_BASE`/`TELEGRAM_PUBLIC_BASE`，重启后生效。
@@ -85,13 +68,10 @@ node scripts/deploy.mjs --replace
 - Go 部署的 `build` 是打包内容（`go/`、`public/`、字体等）的稳定 sha256 前 12 位（`go-...`），可用 `BUILD_ID` 覆盖。
 - 部署后校验 `/api/version` 的 `build`；`fixx.cc.cd` 的 TLS 证书仍需单独恢复。
 
-## Admin UI 设计
-
-- [#47 Admin UI](docs/design/ui-read-frog-alignment.md) 已实现：Admin 管理页采用 Read Frog 风格 only-dark 语义 token/分区编辑与连接/模型内联反馈，并接入模型拉取/搜索选择状态机（clean-room 参考，GPL-3.0 不复制代码/CSS/图标/品牌资产）。
-
 ## 文档与验证
 
-- 当前 Go 环境变量、Provider 持久卷迁移和运维见 [docs/configuration.md](docs/configuration.md)；HTTP/Admin API 见 [docs/http-api.md](docs/http-api.md)；模块与缓存架构见 [docs/architecture.md](docs/architecture.md)；测试与门禁见 [docs/testing.md](docs/testing.md)。
+- 文档索引、完整目录结构与设计原则见 [docs/README.md](docs/README.md)；更新日志见 [CHANGELOG.md](CHANGELOG.md)。
+- 当前 Go 环境变量、Provider 持久卷迁移和运维见 [docs/configuration.md](docs/configuration.md)；HTTP/Admin API 见 [docs/http-api.md](docs/http-api.md)；模块与缓存架构见 [docs/architecture.md](docs/architecture.md)；测试与门禁见 [docs/testing.md](docs/testing.md)；已实现设计文档见 [docs/design/](docs/design/)。
 - 完整门禁：`npm run verify`；快速门禁：`npm run verify -- --quick`；Go 单测：`cd go && go test -count=1 ./...`。
 - Provider 分组回退链、整链测试与 `/admin/providers` 管理页由 Go 服务提供，部署日志附带完整管理页 URL。
 

@@ -4,6 +4,5 @@ data/
 .DS_Store
 .cloady-token
 test-results/
-.deploy-notes-sent
 
 .local/

@@ -1,14 +1,15 @@
 // 部署脚本工具测试：打包清单、Provider 迁移/S3 签名、build 标识与 webhook 开关。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  collectPackageFiles, createS3VolumeClient, DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled,
-  findProviderVolume, goBuildId, hashPackageFiles, normalizeContainerPath, packageInclude,
-  planProviderMigration, providerBackupEntries, providerStoreWithinMount, providerVolumeObjectKey,
-  readProviderBackup, requireProviderBackupFiles, resolveProviderMigrationPaths, resolveProviderStorePath,
-  restoreProviderBackup, sha256Hex, signS3Request, verifyProviderBackup,
+  changelogUnreleased, clipReleaseNotes, collectPackageFiles, createS3VolumeClient,
+  DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled, findProviderVolume, goBuildId, hashPackageFiles,
+  normalizeContainerPath, packageInclude, planProviderMigration, providerBackupEntries, providerStoreWithinMount,
+  providerVolumeObjectKey, readProviderBackup, requireProviderBackupFiles, resolveProviderMigrationPaths,
+  resolveProviderStorePath, restoreProviderBackup, sha256Hex, signS3Request, verifyProviderBackup,
 } from '../scripts/deploy-lib.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -33,6 +34,7 @@ test('部署 include 打包断言包含运行时、字体与 compose 持久卷�
   assert.match(new TextDecoder().decode(files['docker-compose.yml']), /xpost-provider-data:\/data/);
   assert.ok(!('server.js' in files), '部署包不应包含 server.js');
   assert.ok(!Object.keys(files).some((name) => name.startsWith('lib/')), '部署包不应包含 lib/');
+  assert.ok(!('CHANGELOG.md' in files), 'CHANGELOG.md 不应进入部署包（build 号不受文档影响）');
 });
 
 test('provider 持久卷路径、挂载映射与卷选择规则', () => {
@@ -328,4 +330,59 @@ test('Go build 标识来自稳定的打包内容哈希', () => {
   assert.notEqual(goBuildId({ ...files, 'go/main.go': new TextEncoder().encode('package main ') }, ''), first);
   assert.notEqual(goBuildId({ ...files, 'public/tweet.js': new TextEncoder().encode('const version = 2;') }, ''), first);
   assert.equal(goBuildId(files, 'custom-build'), 'custom-build');
+});
+
+test('更新日志只解析顶部 Unreleased 段并支持多条与畸形输入', () => {
+  const markdown = [
+    '# XPost 更新日志',
+    '',
+    '## Unreleased',
+    '',
+    '- 第一条更新',
+    '- 第二条更新',
+    '',
+    '## go-abc - 2026-12-22',
+    '',
+    '- 历史版本条目',
+  ].join('\n');
+  assert.equal(changelogUnreleased(markdown), '- 第一条更新\n- 第二条更新');
+  assert.equal(changelogUnreleased(markdown.replace(/\n/g, '\r\n')), '- 第一条更新\n- 第二条更新');
+  assert.equal(changelogUnreleased('## go-abc - 2026-12-22\n\n- 历史版本条目'), '');
+  assert.equal(changelogUnreleased('## Unreleased\n\n## go-abc - 2026-12-22\n\n- 历史版本条目'), '');
+  assert.equal(changelogUnreleased('## Unreleased\n\n- 只有一条\n'), '- 只有一条');
+  assert.equal(changelogUnreleased('## Unreleased\n\n普通说明文字\n'), '');
+  assert.equal(changelogUnreleased(''), '');
+  assert.equal(changelogUnreleased(null), '');
+  assert.equal(changelogUnreleased(undefined), '');
+  assert.equal(changelogUnreleased('不是更新日志'), '');
+});
+
+test('更新说明超长时按完整条目截断并附提示', () => {
+  const first = `- 第一条：${'甲'.repeat(40)}`;
+  const second = `- 第二条：${'乙'.repeat(40)}`;
+  const third = `- 第三条：${'丙'.repeat(40)}`;
+  const text = [first, second, third].join('\n');
+  assert.equal(clipReleaseNotes(text, [...text].length), text);
+  assert.equal(clipReleaseNotes('', 3500), '');
+  assert.equal(clipReleaseNotes(null, 3500), '');
+
+  const notice = '\n…（更新说明过长，已按完整条目截断；完整内容见 CHANGELOG.md）';
+  const limit = [...first].length + 1 + [...notice].length + 5;
+  const clipped = clipReleaseNotes(text, limit);
+  assert.equal(clipped, first + notice);
+  assert.ok([...clipped].length <= limit);
+  assert.ok(!clipped.includes(second));
+  assert.ok(!clipped.includes(third));
+
+  const tiny = clipReleaseNotes(text, 10);
+  assert.ok([...tiny].length <= 10);
+  assert.ok(!tiny.includes(first));
+});
+
+test('部署脚本从 CHANGELOG.md 读取更新说明且不再回读 .deploy-notes-sent', () => {
+  const source = fs.readFileSync(path.join(ROOT, 'scripts', 'deploy.mjs'), 'utf8');
+  assert.doesNotMatch(source, /\.deploy-notes-sent/);
+  assert.match(source, /CHANGELOG\.md/);
+  assert.match(source, /changelogUnreleased\(/);
+  assert.match(source, /clipReleaseNotes\(/);
 });

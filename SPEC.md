@@ -80,6 +80,7 @@ Tweet 数据要求：
 - Provider revision 变化时翻译缓存/冷却重置：`Translator` 清空翻译缓存与挂起翻译并取消旧翻译 flight；`Service` 清空 Full 与文章翻译缓存、取消旧 revision 的 Full flight；旧文章翻译 goroutine 无存储取消，仅靠 revision 校验丢弃结果且不写缓存；旧结果不返回不缓存，调用方自动在新 revision 重试。
 - 未启用 Provider 存储（管理员口令未配置或 store 打开失败）时保留 `TRANSLATE_BASE/KEY/MODEL/TIMEOUT` 单 Provider 兼容路径（`legacy-translate`，仅输出校验失败重试一次）；Provider 文件不存在时可用 `TRANSLATE_*` 引导初始 Provider/Group，之后以存储为准。
 - 翻译校验保持空译文/提示词回显/非中文拒绝并重试一次；翻译结果缓存最多 500 条，失败不缓存；长文章按块并发（最多 3 路）在预算内翻译标题与正文；`-T` 投影只显示译文，缺失时显示“译文暂不可用”，不泄露外文原文。
+- 当前校验行为（#89/#92）：输出校验失败 `invalid_output` 不触发 Provider 冷却；`finish_reason=length` 截断输出按 `output_truncated` 拒绝并重试；纯数字/emoji/标点/仅 URL mention 等非散文跳过翻译直接返回原文；短文本等价回显容忍大小写、空白与全半角标点差异，单字译文与短专名/品牌不再误判失败；等值译文在仅译文视图保留原文。校验拒绝只记录固定安全原因码与计数，不含正文/URL/密钥。
 
 ## 5. 导出卡规格
 

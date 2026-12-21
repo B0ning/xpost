@@ -6,10 +6,10 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { zipSync } from 'fflate';
 import {
-  collectPackageFiles, DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled, findProviderVolume,
-  goBuildId, MAX_PROVIDER_BACKUP_BYTES, packageInclude, planProviderMigration, PROVIDER_VOLUME_MOUNT,
-  providerStoreWithinMount, readProviderBackup, requireProviderBackupFiles, resolveProviderMigrationPaths,
-  restoreProviderBackup, sha256Hex, verifyProviderBackup,
+  changelogUnreleased, clipReleaseNotes, collectPackageFiles, DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled,
+  findProviderVolume, goBuildId, MAX_PROVIDER_BACKUP_BYTES, packageInclude, planProviderMigration,
+  PROVIDER_VOLUME_MOUNT, providerStoreWithinMount, readProviderBackup, requireProviderBackupFiles,
+  resolveProviderMigrationPaths, restoreProviderBackup, sha256Hex, verifyProviderBackup,
 } from './deploy-lib.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -32,63 +32,26 @@ let providerBackup = null;
 let resolvedBotToken = String(process.env.TELEGRAM_BOT_TOKEN ?? '');
 const TG_LOG_CHAT = String(process.env.CLOADY_TG_LOG_CHAT ?? '946019147');
 
-// 版本间去重：DEPLOY_NOTES.md 只写本次改动，但旧条目常被顺手留下。
-// 已发送过的条目记录在 .deploy-notes-sent（一行一条），发送前剔除，
-// 保证每版更新日志只包含该版新增的内容。
-const NOTES_HISTORY = path.join(repo, '.deploy-notes-sent');
+// 版本增量：CHANGELOG.md 顶部 ## Unreleased 段就是要发送的本次更新说明，
+// 已发布版本段不会再次读取；没有 CHANGELOG.md 时回退 CLOADY_CHANGELOG。
+const CHANGELOG_FILE = path.join(repo, 'CHANGELOG.md');
+const RELEASE_NOTES_MAX_RUNES = 3500;
 
-function sentNotes() {
-  try {
-    return new Set(
-      fs.readFileSync(NOTES_HISTORY, 'utf8')
-        .split('\n')
-        .map((line) => line.trim())
-        .filter(Boolean),
-    );
-  } catch {
-    return new Set();
-  }
-}
-
-function rememberNotes(entries) {
-  if (!entries.length) return;
-  try {
-    fs.appendFileSync(NOTES_HISTORY, entries.join('\n') + '\n');
-  } catch (error) {
-    log(`更新日志去重记录写入失败：${error.message}`);
-  }
-}
-
-/** 本次更新条目：去掉与上一版重复的发过的条目。 */
-function newNoteEntries(raw) {
-  const seen = sentNotes();
-  return raw
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line && !seen.has(line));
-}
-
-// 本次要发送的条目只计算一次：注入应用的 DEPLOY_NOTES、脚本自己发的日志、
-// 以及去重记录都用同一份，避免应用已发送而脚本没有记账。
+// 本次要发送的条目只计算一次：注入应用的 DEPLOY_NOTES 与脚本自己发的日志
+// 都使用同一份内容。
 let pendingNotes = null;
-let pendingEntries = [];
 
 function releaseNotes() {
   if (pendingNotes !== null) return pendingNotes;
-  // DEPLOY_NOTES.md is the repo's release source. The workspace-level
-  // CLOADY_CHANGELOG can be stale, so the file wins whenever it has unsent
-  // entries; the env value stays as a fallback for repos without the file.
-  const fileEntries = newNoteEntries(readNotesFile());
+  const fromFile = changelogUnreleased(readChangelog());
   const inline = String(process.env.CLOADY_CHANGELOG ?? '').trim();
-  const entries = fileEntries.length ? fileEntries : newNoteEntries(inline);
-  pendingNotes = entries.length ? entries.join('\n') : '';
-  pendingEntries = entries;
+  pendingNotes = clipReleaseNotes(fromFile || inline, RELEASE_NOTES_MAX_RUNES);
   return pendingNotes;
 }
 
-function readNotesFile() {
+function readChangelog() {
   try {
-    return fs.readFileSync(path.join(repo, 'DEPLOY_NOTES.md'), 'utf8').trim();
+    return fs.readFileSync(CHANGELOG_FILE, 'utf8');
   } catch {
     return '';
   }
@@ -484,7 +447,6 @@ if (existing?.source?.type === 'git' && !replace) {
   const url = await waitForRunning(appName);
   await verifyVersion(url);
   await sendTelegramLog(url, 'git redeploy');
-  rememberNotes(pendingEntries);
   log('部署完成 ✅');
   process.exit(0);
 }
@@ -735,6 +697,4 @@ for (let attempt = 0; attempt < 8; attempt++) {
 if (!deployLogStatus.startsWith('sent') && deployLogStatus !== 'skipped: already sent' && deployLogStatus !== 'sending') {
   await sendTelegramLog(url, webhookStatus);
 }
-// 应用自己发送更新日志也走这里记账，否则同一批条目会在下一版被再发一次。
-rememberNotes(pendingEntries);
 log('部署完成 ✅');

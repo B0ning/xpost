@@ -1,19 +1,50 @@
+# XPost 更新日志
+
+按版本增量记录。部署脚本读取顶部 `## Unreleased` 段的条目作为本次部署的 `DEPLOY_NOTES`；发布后将条目归入对应的 `## go-<build> - <date>` 版本段，历史版本不会被再次发送。
+
+## Unreleased
+
+- 删除历史 Node 时期文档（审计报告、Go 迁移需求，以及渲染/布局引擎旧设计稿），文档仅保留当前 Go 实现与已落地设计说明。
+- 删除重复且过时的 `go/Dockerfile`（根 `Dockerfile` 是唯一构建），以及未被引用的历史字体文件。
+- 移除无调用的 Go 死代码（`firstNonEmptyStr`、`logging.FromContext`），并清理验证脚本中过时的 `#11`/`#27` 分支文案与注释。
+- 更新说明迁移为根 `CHANGELOG.md` 按版本增量组织：部署脚本只读取顶部 `## Unreleased` 段，移除 `.deploy-notes-sent` 逐条去重台账，超长时按完整条目截断并在末尾提示。
+- 文档同步：README 与 `docs/README.md` 去重，SPEC 补充当前翻译校验行为，`docs/http-api.md` 补充 `/api/trace/{id}` 诊断字段与安全原因码说明。
+
+## go-b33329b3f054 - 2026-12-22
+
 - 短文本等价回显（如 `Claude Code!` → `Claude Code！`/`ClaudeCode`、`OpenAI GPT-5`）大小写、全半角标点与空白差异不再误报 `not_chinese`。
+
+## go-b08857230a8f - 2026-12-22
+
 - 翻译校验加固：输出校验失败（invalid_output）不再触发 Provider 冷却；finish_reason=length 截断输出按 output_truncated 拒绝重试；纯数字/emoji/标点/仅 URL mention 不再请求翻译；移除“翻译引擎”关键词误伤；等值译文在仅译文视图保留原文。
+
+## go-7fb596c7cb20 - 2026-12-22
+
 - 修复短文本翻译报错（invalid_output）：单字译文（water→水）、数字/emoji/单字母原样返回、短专名/品牌（OpenAI、xpost 等）不再误判失败；同时补齐 URL/中文标点/平衡括号边界与 Telegram inline 卡片链接校验。
 - 增强翻译与运维诊断：trace/日志记录输出校验安全原因码与计数、Provider 失败 error_detail、fy 失败 lane/reason/error_class，以及 Admin Provider 保存/测试/模型拉取成功与草稿拒绝日志（不记录正文、URL 或密钥）。
+
+## 2026-12-21 (35b16f2 Guest Mode 能力与文档同步)
+
 - 群聊解析免拉群：在群里回复一条包含单个 X 链接的纯文字消息并 @BOT，即使 BOT 不在群里，也能直接返回与现有相同的解析卡片（需开启 Guest Mode；开启内容保护的群不会触发）。
 - 群内回复 @BOT 可直接使用中文等普通纯文本消息作为被回复目标；不支持的消息（直接 @BOT 发链接、无回复、多链接、媒体/转发/机器人等）仍只返回固定提示，不做任何处理。
+
+## 2026-12-21 (f82adef #44–#48 文档同步)
 
 - 新增 inline 文本翻译：`@bot fy <待翻译文本>` 立即返回占位候选，选中后经独立队列异步翻译为简体中文；结果仅展示译文，原文折叠在「点击查看原文」，不带导出卡；按 Telegram 用户限流（默认 6 次/分钟），失败时返回固定提示并保留可诊断 `#trace`。
 - 回复 @BOT 解析 X 链接：群/超级群必须显式 @BOT，私聊可省略；仅当被回复消息为同一聊天的纯文字且恰好包含一个受支持的 X 链接时才进入现有解析流程。媒体、空消息、非 X、多链接、转发及机器人/富文本消息统一回复一条固定错误且不做任何处理；移除旧的“回复机器人消息补评论”路径，并修复 `/start@bot`、`/help@bot` 命令识别。
 - Admin Provider 管理页升级为 Read Frog 风格暗色界面（保留 XPost 蓝），新增一键拉取并搜索模型列表：服务端使用已保存的 Provider 配置代理请求，API Key 不离开服务端，有未保存改动时提示先保存，拉取触发 429 时按 `Retry-After` 提示；接口为 `POST /admin/api/providers/{id}/models`。
 - 公网解析页改为 Read Frog 风格仅暗色界面，保留二维码、PC 双栏/手机布局、媒体展示与导出功能；浏览器 E2E 改为运行在 Go 版 `xpostd` 上。
+
+## 2026-12-20 (d2c3162 Go 实现与发布说明同步 #42)
+
 - 新增独立 AI Provider 管理页 `<PUBLIC_BASE>/admin/providers`：支持多 Provider/分组配置与上下排序、启停/复制/删除、密钥只写不读（留空保留、明确清除）、单 Provider 与整链测试，以及 PC 双栏/手机单列布局；未配置管理员口令时页面提示未启用、管理 API 返回 404；部署完成日志会自动附带该管理页完整地址。
 - 翻译接入 Provider 分组回退链：按分组与 Provider 顺序自动回退，失败 Provider 进入冷却（429 遵循 Retry-After），按错误类型决定重试或回退；配置更新后旧版本的缓存与挂起结果不会串入新版本；未启用 Provider 存储时保留原环境变量翻译兼容路径。
 - 新增管理 API 与安全保护：管理员口令登录、会话 Cookie、CSRF/同源校验与登录/测试限流；Provider 配置使用 AES-256-GCM 加密持久化到 `/data` 持久卷，支持版本冲突保护、加密备份与恢复。
 - 观测与运维增强：`/api/health` 提供就绪/降级原因、webhook 与部署日志状态；`/metrics` 增加队列、卡片、上游与翻译回退指标；`/api/trace` 记录上游 attempts、耗时与错误分类并脱敏；Telegram webhook 健康检查与重试更可靠。
 - 文档整体同步为当前 Go 实现：更新配置、HTTP API、架构、测试与 SPEC 等说明，修正旧 Node 参数、缓存和流程描述。
+
+## 2026-12-20 (45ab9c5 累积修复快照)
+
 - 独立图片帖在 Telegram 卡片和网页导出图中最多横排 3 张原图，不裁切、不补边；纯图超过 3 张时仅保留查看提示，折叠回复仍保留原图。独立图文帖可把正文和原图放进同一张卡。
 - Telegram 多图帖的原图按原帖顺序放在折叠回复中，导出卡不再重复展示这些照片。
 - 网页预览和导出图片统一「译文」「原文」标题与各自正文的间距。

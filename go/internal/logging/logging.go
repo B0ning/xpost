@@ -86,12 +86,6 @@ func SetDefault(l *slog.Logger) {
 	setMu.Unlock()
 }
 
-// FromContext returns the process logger. The parse id is read from the context
-// of the logging call itself, so emit records with logger.Log(ctx, …) or the
-// package helpers below to have trace_id stamped; the returned logger carries
-// no context of its own.
-func FromContext(context.Context) *slog.Logger { return Default() }
-
 // Enabled reports whether the process logger would emit a record at level. Hot
 // paths use it to skip building fields that would be discarded.
 func Enabled(ctx context.Context, level slog.Level) bool { return Default().Enabled(ctx, level) }

@@ -166,7 +166,7 @@ sequenceDiagram
 - **allowed_updates**：Go 应用启动的 `SetWebhook` 默认包含 `guest_message`，opt-out 时省略；`scripts/deploy.mjs` 当前始终包含 `guest_message`（不按 `TELEGRAM_GUEST_QUERIES` 省略），且部署脚本在 app 重启后也会 `setWebhook`，因此 opt-out 时最终订阅以 `getWebhookInfo` 为准（可能仍含 `guest_message`，但 `Handle` 会忽略 guest 更新）。保留 `drop_pending_updates=false` 语义，部署后核对 `getWebhookInfo.allowed_updates`。
 - **部署与灰度**：handler/队列与能力开启在同一构建中，启动顺序固定为先 `SetWebhook` 成功，再独立 `getMe` 预检并按需 `setMySettings`，因此旧版本不会提前收到 `guest_message`。如需灰度，先设置 `TELEGRAM_GUEST_QUERIES=0` 部署关闭态（Go 应用启动会跳过启用；即使部署脚本仍写入 `guest_message`，`Handle` 也会忽略），确认 handler 可用后再移除该变量重启启用。
 - **health/metrics**：`/api/health` 暴露 `telegramGuest`、`guestQueue` 与降级原因 `telegram_guest_failed`/`telegram_guest_disabled`；`ready` 仍只由卡片渲染器决定；`/metrics` 暴露 `xpost_guest_queue_depth`（固定 gauge）。
-- **帮助/文档**：`helpText` 已说明群内回复纯文字单 X 链接消息并 @BOT（Guest Mode 需已开启且 Bot 已绑定 Fragment 用户名，开启时 Bot 无需入群）与固定错误，保留 member 私聊/群说明和 inline `fy` 帮助；README、SPEC、http-api、configuration、architecture、testing、docs/README 与本设计文档同步记录 Fragment 用户名前提、未绑定失败与替代方案、无需入群、content protection 限制、单次 answer 后编辑、固定错误、no-chat-send 与 `DEPLOY_NOTES.md` 用户更新说明。
+- **帮助/文档**：`helpText` 已说明群内回复纯文字单 X 链接消息并 @BOT（Guest Mode 需已开启且 Bot 已绑定 Fragment 用户名，开启时 Bot 无需入群）与固定错误，保留 member 私聊/群说明和 inline `fy` 帮助；README、SPEC、http-api、configuration、architecture、testing、docs/README 与本设计文档同步记录 Fragment 用户名前提、未绑定失败与替代方案、无需入群、content protection 限制、单次 answer 后编辑、固定错误、no-chat-send 与 `CHANGELOG.md` 用户更新说明。
 
 ## 7. ParseHubot 参考与不照搬项
 
@@ -211,6 +211,6 @@ fake 需扩展 `telegram_test.go:30-58`（或 `roundTripFake`）对 `answerGuest
 
 - 契约与索引：本文档（行为契约/运维/验收）、[telegram-reply-trigger.md](./telegram-reply-trigger.md) 的 Guest Mode 交叉引用、`docs/README.md` 设计索引。
 - handler 与队列：`go/internal/telegram/guest.go`（分类/单次 `answerGuestQuery`/能力方法）、`telegram.go`（`Handle`/`SetWebhook`/`helpText`）、`reply_trigger.go`/`mention.go`/`link.go`、`bot_audit.go`；`go/internal/app/workers.go`/`app.go`（独立 guest 队列、更新路由、health/config）。
-- 能力与运维：`go/internal/telegram/guest.go` 的 `EnableGuestQueries`/`GuestQueriesSupported`、`go/internal/app/app.go` 的 `configureTelegram`/`health`、`scripts/deploy.mjs` 的 `allowed_updates`、`README.md`/`SPEC.md`/`docs/{http-api,configuration,testing,architecture,README}.md` 同步与 `DEPLOY_NOTES.md`。
+- 能力与运维：`go/internal/telegram/guest.go` 的 `EnableGuestQueries`/`GuestQueriesSupported`、`go/internal/app/app.go` 的 `configureTelegram`/`health`、`scripts/deploy.mjs` 的 `allowed_updates`、`README.md`/`SPEC.md`/`docs/{http-api,configuration,testing,architecture,README}.md` 同步与 `CHANGELOG.md`。
 - 与 #44/#45 的关系：只复用 #45 的 mention/链接/目标分类与固定文案，不改 member 路径；队列/health/metrics 模式参考 #44，但 guest 独立队列，不复用 `fyTranslate`/`chosen`/默认 `updates`。
 - 与 #46–#48 无代码依赖。

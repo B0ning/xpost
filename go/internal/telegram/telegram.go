@@ -965,15 +965,6 @@ func shortErr(err error) string {
 	return message
 }
 
-func firstNonEmptyStr(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return value
-		}
-	}
-	return ""
-}
-
 // errSessionClosed means a newer delivery owns this message, or the final edit
 // has already replaced it. Progress callers must treat it as "drop".
 var errSessionClosed = errors.New("delivery session closed")
