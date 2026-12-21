@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,7 +33,7 @@ func TestOutputValidationLogsAndTraceSafeFields(t *testing.T) {
 		urls   int
 	}{
 		{"empty translation", sourceSecret + " English sentence", "", validationCodeEmptyTranslation, 0},
-		{"prompt echo", sourceSecret + " English sentence", "翻译引擎 " + outputSecret, validationCodePromptEcho, 0},
+		{"prompt echo", sourceSecret + " English sentence", "只输出译文 " + outputSecret, validationCodePromptEcho, 0},
 		{"translation too long", sourceSecret + " English sentence", longOutput, validationCodeTooLong, 0},
 		{"not chinese", sourceSecret + " English sentence", outputSecret + " still English.", validationCodeNotChinese, 0},
 		{"missing url placeholder", sourceSecret + " Read " + urlSecret, outputSecret + " 新版本已上线。", validationCodeMissingURL, 1},
@@ -115,6 +116,146 @@ func TestOutputValidationLogsAndTraceSafeFields(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTranslateRejectsLengthFinishReason(t *testing.T) {
+	const (
+		sourceSecret = "SECRET-SOURCE should be translated"
+		outputSecret = "SECRET-OUTPUT truncated Chinese"
+		keySecret    = "sk-truncated-secret"
+	)
+	for _, finish := range []string{"length", " Length ", "LENGTH"} {
+		t.Run(finish, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("content-type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"message":       map[string]string{"content": outputSecret},
+						"finish_reason": finish,
+					}},
+				})
+			}))
+			defer server.Close()
+			t.Setenv(logging.LevelEnv, "warn")
+			t.Setenv(logging.FormatEnv, "json")
+			var logs bytes.Buffer
+			previous := logging.Default()
+			logging.SetDefault(logging.New(&logs))
+			t.Cleanup(func() { logging.SetDefault(previous) })
+			store := trace.NewStore(4, 16)
+			traceID := store.Start()
+			ctx := store.ToContext(context.Background(), traceID)
+			tr := New(Config{Base: server.URL, Key: keySecret, Model: "m", Timeout: time.Second, Client: server.Client()})
+			_, err := tr.chat(ctx, sourceSecret, false)
+			var validation *outputValidationError
+			if !errors.As(err, &validation) {
+				t.Fatalf("chat error = %v, want validation error", err)
+			}
+			if validation.code != validationCodeOutputTruncated || validation.reason != "translation truncated" {
+				t.Fatalf("validation = %+v, want truncated", validation)
+			}
+			if validation.safeCode() != validationCodeOutputTruncated {
+				t.Fatalf("safeCode = %q", validation.safeCode())
+			}
+			if !retryableOutput(err) {
+				t.Fatal("truncated output must stay retryable")
+			}
+			logText := logs.String()
+			for _, want := range []string{`"msg":"translate output rejected"`, `"code":"output_truncated"`} {
+				if !strings.Contains(logText, want) {
+					t.Fatalf("logs missing %q: %s", want, logText)
+				}
+			}
+			events, ok := store.Snapshot(traceID)
+			if !ok {
+				t.Fatal("trace not recorded")
+			}
+			found := false
+			for _, event := range events {
+				if strings.Contains(event.Detail, "output_rejected code=output_truncated") {
+					found = true
+				}
+				for _, forbidden := range []string{sourceSecret, outputSecret, keySecret} {
+					if strings.Contains(event.Detail, forbidden) {
+						t.Fatalf("trace leaked %q: %s", forbidden, event.Detail)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("trace missing output_truncated rejection: %#v", events)
+			}
+			for _, forbidden := range []string{sourceSecret, outputSecret, keySecret} {
+				if strings.Contains(logText, forbidden) {
+					t.Fatalf("logs leaked %q: %s", forbidden, logText)
+				}
+			}
+		})
+	}
+	// A normal stop finish reason is still accepted.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"正常中文译文。"},"finish_reason":"stop"}]}`))
+	}))
+	defer server.Close()
+	tr := New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+	got, err := tr.chat(context.Background(), "Hello world", false)
+	if err != nil || got != "正常中文译文。" {
+		t.Fatalf("stop finish chat = %q, err=%v", got, err)
+	}
+}
+
+func TestTranslateSkipsNonProseWithoutProvider(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		writeTranslationJSON(w, "不应调用的中文译文。")
+	}))
+	defer server.Close()
+	tr := New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+	cases := []struct{ text, want string }{
+		{"12345", "12345"},
+		{"😀", "😀"},
+		{"@user https://example.com/status/1", "@user https://example.com/status/1"},
+		{"!!!???", "!!!???"},
+		{"", ""},
+		{"  \n\t ", ""},
+	}
+	for _, tc := range cases {
+		got, err := tr.Translate(context.Background(), tc.text)
+		if err != nil {
+			t.Fatalf("Translate(%q) err = %v", tc.text, err)
+		}
+		if got != tc.want {
+			t.Fatalf("Translate(%q) = %q, want %q", tc.text, got, tc.want)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("provider calls = %d, want 0", calls.Load())
+	}
+	tr.mu.Lock()
+	cached, pending := len(tr.cache), len(tr.pending)
+	tr.mu.Unlock()
+	if cached != 0 || pending != 0 {
+		t.Fatalf("non-prose cached=%d pending=%d, want 0/0", cached, pending)
+	}
+	if attempts := tr.Metrics().Attempts; attempts != 0 {
+		t.Fatalf("provider attempts = %d, want 0", attempts)
+	}
+}
+
+func TestTranslateAcceptsTranslationEngineTerm(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTranslationJSON(w, "DeepL 是最好的翻译引擎")
+	}))
+	defer server.Close()
+	tr := New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+	got, err := tr.Translate(context.Background(), "DeepL is the best translation engine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "DeepL 是最好的翻译引擎" {
+		t.Fatalf("translation = %q", got)
 	}
 }
 
@@ -249,6 +390,9 @@ func TestRetryableOutput(t *testing.T) {
 	if !retryableOutput(errors.New("translation not in Chinese")) {
 		t.Fatal("validation failure must retry")
 	}
+	if !retryableOutput(errors.New("translation truncated")) {
+		t.Fatal("truncated output must retry")
+	}
 	if retryableOutput(errors.New("translate HTTP 500")) {
 		t.Fatal("http failure must not retry")
 	}
@@ -271,6 +415,30 @@ func TestShouldTranslateChineseEvenWhenUpstreamSaysJapanese(t *testing.T) {
 	for _, tc := range cases {
 		if got := ShouldTranslate(tc.text, tc.lang); got != tc.want {
 			t.Errorf("ShouldTranslate(%q, %q) = %v, want %v", tc.text, tc.lang, got, tc.want)
+		}
+	}
+}
+
+func TestShouldTranslateSkipsNonProse(t *testing.T) {
+	cases := []struct {
+		text string
+		want bool
+	}{
+		{"12345", false},
+		{"😀", false},
+		{"😀😀", false},
+		{"!!!???", false},
+		{"-1 2 3", false},
+		{"@user https://example.com/status/1", false},
+		{"https://example.com/status/1", false},
+		{"@user #tag $TSLA", false},
+		{"hello", true},
+		{"今日はとても暑いですね", true},
+		{"안녕하세요", true},
+	}
+	for _, tc := range cases {
+		if got := ShouldTranslate(tc.text, "en"); got != tc.want {
+			t.Errorf("ShouldTranslate(%q, %q) = %v, want %v", tc.text, "en", got, tc.want)
 		}
 	}
 }

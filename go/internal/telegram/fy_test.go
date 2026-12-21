@@ -316,14 +316,27 @@ func TestTextTranslateExplicitFyWinsOverFlagsAndLinks(t *testing.T) {
 			t.Fatalf("%q chosen: %v", query, err)
 		}
 	}
+	// The URL-only query is non-prose: it returns the original URL without
+	// calling a provider, while the flag-like text still translates.
 	sources := provider.sourceSnapshot()
-	if len(sources) != 2 || sources[0] != "-f 123456" || sources[1] != "[[XPOST_URL_0]]" {
+	if len(sources) != 1 || sources[0] != "-f 123456" {
 		t.Fatalf("provider sources = %#v", sources)
 	}
+	foundURL := false
 	for _, call := range fake.find("editMessageText") {
-		if strings.Contains(text(objectOf(call.payload["rich_message"])["html"]), "/api/card") {
+		html := text(objectOf(call.payload["rich_message"])["html"])
+		if strings.Contains(html, "/api/card") {
 			t.Fatalf("fy edit invoked the export card: %#v", call.payload)
 		}
+		if strings.Contains(html, "XPOST_URL") {
+			t.Fatalf("fy edit leaked URL placeholder: %#v", call.payload)
+		}
+		if strings.Contains(html, "https://x.com/alice/status/123456") {
+			foundURL = true
+		}
+	}
+	if !foundURL {
+		t.Fatalf("URL-only fy query did not display the original URL: %#v", fake.find("editMessageText"))
 	}
 }
 

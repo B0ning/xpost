@@ -82,6 +82,7 @@ const (
 	validationCodeMissingURL       = "missing_url_placeholder"
 	validationCodeDuplicateURL     = "duplicate_url_placeholder"
 	validationCodeUnexpectedURL    = "unexpected_url_placeholder"
+	validationCodeOutputTruncated  = "output_truncated"
 )
 
 type outputValidationError struct {
@@ -114,6 +115,8 @@ func (e *outputValidationError) safeCode() string {
 		return validationCodeDuplicateURL
 	case "unexpected url placeholder":
 		return validationCodeUnexpectedURL
+	case "translation truncated":
+		return validationCodeOutputTruncated
 	default:
 		return "validation"
 	}
@@ -608,7 +611,10 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 
 		fallbackField := fallback || hasNext
 		e.traceAttempt(ctx, entry, attempt, maxAttempts, failure.class, failure.detail, elapsed, "failure", fallbackField, sanitize)
-		if failure.class != errClassRateLimited {
+		// Output validation failures are content problems, not provider health
+		// problems: keep the provider eligible so the next request tries it
+		// immediately.
+		if failure.class != errClassRateLimited && failure.class != errClassInvalidOutput {
 			e.recordFailure(entry.provider.ID, failure.class, retryAfter, hasRetryAfter)
 		}
 		return "", summary, lastErr
