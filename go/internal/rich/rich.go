@@ -878,7 +878,7 @@ func BuildTextTranslation(source, translation string) string {
 	same := translation == source
 	expanded := estimatedDisplayLines(source) <= textTranslationExpandMaxLines
 	summary := TextTranslationFoldSummary
-	if !expanded {
+	if !expanded && !same {
 		if label := sourceLanguageLabel(source); label != "" {
 			summary += "（" + html.EscapeString(label) + "）"
 		}
@@ -1040,27 +1040,60 @@ func sourceLanguageLabel(source string) string {
 }
 
 // cyrillicLanguage recognizes languages with distinctive Cyrillic letters
-// before falling back to whatlanggo.
+// before falling back to whatlanggo. It only acts when Cyrillic letters make
+// up the majority of the sample's letters, so a Latin sentence quoting a
+// Cyrillic word keeps its Latin language.
 func cyrillicLanguage(sample string) (string, bool) {
-	hasCyrillic := false
+	cyrillicLetters, totalLetters := 0, 0
+	var ukrainian, belarusian, serbian, sharedI, russianSignal, nonRussian bool
 	for _, r := range sample {
-		if unicode.Is(unicode.Cyrillic, r) {
-			hasCyrillic = true
+		if !unicode.IsLetter(r) {
+			continue
 		}
-		switch r {
-		case 'ї', 'Ї', 'є', 'Є', 'ґ', 'Ґ':
-			return "Українська", true
-		case 'ў', 'Ў':
-			return "Беларуская", true
-		case 'ђ', 'Ђ', 'ћ', 'Ћ', 'џ', 'Џ', 'љ', 'Љ', 'њ', 'Њ':
-			return "Српски", true
-		case 'ы', 'Ы', 'э', 'Э', 'ё', 'Ё':
-			if hasCyrillic {
-				return "Русский", true
-			}
+		totalLetters++
+		if !unicode.Is(unicode.Cyrillic, r) {
+			continue
+		}
+		cyrillicLetters++
+		switch unicode.ToLower(r) {
+		case 'ї', 'є', 'ґ':
+			ukrainian = true
+		case 'ў':
+			belarusian = true
+		case 'ђ', 'ћ', 'џ', 'љ', 'њ':
+			serbian = true
+		case 'і':
+			// Shared by Ukrainian and Belarusian; never evidence of Russian.
+			sharedI = true
+		case 'ы', 'э', 'ё':
+			russianSignal = true
+		case 'ә', 'ғ', 'қ', 'ң', 'ө', 'ү', 'һ', 'җ', 'ѓ', 'ќ', 'ѕ', 'ұ':
+			// Turkic/Macedonian Cyrillic letters rule out a Russian override.
+			nonRussian = true
 		}
 	}
-	return "", false
+	if totalLetters == 0 || cyrillicLetters*2 <= totalLetters {
+		return "", false
+	}
+	switch {
+	case ukrainian:
+		return "Українська", true
+	case belarusian:
+		return "Беларуская", true
+	case serbian:
+		return "Српски", true
+	case sharedI && russianSignal:
+		// Belarusian uses both і and ы; Ukrainian uses і without ы.
+		return "Беларуская", true
+	case sharedI || nonRussian:
+		// Hand Ukrainian without distinctive letters and Turkic Cyrillic to
+		// whatlanggo instead of guessing Russian.
+		return "", false
+	case russianSignal:
+		return "Русский", true
+	default:
+		return "", false
+	}
 }
 
 type latinLanguageProfile struct {
