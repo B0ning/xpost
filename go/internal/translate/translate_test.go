@@ -322,6 +322,61 @@ func TestIsTranslationShortSources(t *testing.T) {
 	}
 }
 
+// Short brand/proper-noun echoes are accepted after case, full-width and
+// punctuation normalization; long prose still needs a Chinese rendering.
+func TestTranslateNormalizedShortEcho(t *testing.T) {
+	accept := []struct{ source, reply, want string }{
+		{"Claude Code!", "Claude Code！", "Claude Code！"},
+		{"Claude Code!", "ClaudeCode", "ClaudeCode"},
+		{"Claude Code!", "claude code", "claude code"},
+		{"OpenAI GPT-5", "OpenAI GPT-5", "OpenAI GPT-5"},
+		{"water", "水", "水"},
+		{"Claude Code!", "Claude Code 是一款编程助手", "Claude Code 是一款编程助手"},
+	}
+	for _, tc := range accept {
+		t.Run(tc.source+" -> "+tc.reply, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writeTranslationJSON(w, tc.reply)
+			}))
+			defer server.Close()
+			tr := New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+			got, err := tr.Translate(context.Background(), tc.source)
+			if err != nil {
+				t.Fatalf("Translate(%q) err = %v", tc.source, err)
+			}
+			if got != tc.want {
+				t.Fatalf("Translate(%q) = %q, want %q", tc.source, got, tc.want)
+			}
+		})
+	}
+
+	long := strings.Repeat("word ", 7)
+	if len([]rune(strings.TrimSpace(long))) <= 32 {
+		t.Fatalf("fixture length = %d, want >32", len([]rune(strings.TrimSpace(long))))
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTranslationJSON(w, long)
+	}))
+	defer server.Close()
+	tr := New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+	_, err := tr.chat(context.Background(), long, false)
+	var validation *outputValidationError
+	if !errors.As(err, &validation) || validation.code != validationCodeNotChinese {
+		t.Fatalf("long echo error = %v, want code %q", err, validationCodeNotChinese)
+	}
+
+	punctServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("provider must not be called for punctuation-only input")
+		writeTranslationJSON(w, "不应调用")
+	}))
+	defer punctServer.Close()
+	punct := New(Config{Base: punctServer.URL, Key: "test", Model: "m", Timeout: time.Second, Client: punctServer.Client()})
+	got, err := punct.Translate(context.Background(), "!!!???----")
+	if err != nil || got != "!!!???----" {
+		t.Fatalf("punctuation-only Translate = %q, err = %v", got, err)
+	}
+}
+
 func TestIsTranslationLongSourceThresholdNotRelaxed(t *testing.T) {
 	// 79 runes of prose need 9 Han characters (79/8).
 	long := strings.Repeat("word ", 16)
