@@ -156,7 +156,7 @@ func ShouldTranslate(text, lang string) bool {
 	// Chinese post that opens with an @handle must not look English, and a
 	// post made only of metadata has nothing to translate.
 	prose := strings.TrimSpace(stripMetadata(value))
-	if prose == "" {
+	if !containsLetter(prose) {
 		return false
 	}
 	han, kana, hangul, latin := scriptCounts(prose)
@@ -200,6 +200,11 @@ func (t *Translator) Translate(ctx context.Context, text string) (string, error)
 	value := strings.TrimSpace(text)
 	if value == "" {
 		return "", nil
+	}
+	if !hasChunkProse(value) {
+		// Numbers, emoji, punctuation, mentions and links translate to
+		// themselves: display the source without calling a provider or caching.
+		return value, nil
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -291,6 +296,7 @@ func retryableOutput(err error) bool {
 	return strings.Contains(message, "not in Chinese") ||
 		strings.Contains(message, "empty translation") ||
 		strings.Contains(message, "prompt echo") ||
+		strings.Contains(message, "translation truncated") ||
 		strings.Contains(message, "url placeholder")
 }
 
@@ -387,6 +393,7 @@ func (t *Translator) chatProvider(ctx context.Context, entry chainCandidate, tex
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(raw, &result); err != nil {
@@ -395,11 +402,15 @@ func (t *Translator) chatProvider(ctx context.Context, entry chainCandidate, tex
 	if len(result.Choices) == 0 {
 		return "", rejectTranslationOutput(ctx, validationCodeEmptyTranslation, "empty translation", text, "", len(urls))
 	}
-	output := strings.TrimSpace(result.Choices[0].Message.Content)
+	choice := result.Choices[0]
+	output := strings.TrimSpace(choice.Message.Content)
+	if strings.EqualFold(strings.TrimSpace(choice.FinishReason), "length") {
+		return "", rejectTranslationOutput(ctx, validationCodeOutputTruncated, "translation truncated", text, output, len(urls))
+	}
 	if output == "" {
 		return "", rejectTranslationOutput(ctx, validationCodeEmptyTranslation, "empty translation", text, "", len(urls))
 	}
-	if strings.Contains(output, "翻译引擎") || strings.Contains(output, "只输出译文") || strings.Contains(output, "逐句对照") {
+	if strings.Contains(output, "只输出译文") || strings.Contains(output, "逐句对照") {
 		return "", rejectTranslationOutput(ctx, validationCodePromptEcho, "prompt echo rejected", text, output, len(urls))
 	}
 	restored, err := restoreURLs(output, urls)

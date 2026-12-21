@@ -357,6 +357,43 @@ func TestTransientErrorsRetryOnSameProvider(t *testing.T) {
 	})
 }
 
+func TestInvalidOutputFailureDoesNotCooldownProvider(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		// Echo the English source: a validation failure (not_chinese), which is
+		// a content problem and must not put the provider into cooldown.
+		_, user := decodeTranslationRequest(r)
+		writeTranslationJSON(w, user)
+	}))
+	defer server.Close()
+	base := server.URL + "/v1"
+	store := newProviderStore(t)
+	saveProviderConfig(t, store,
+		[]provider.ProviderInput{testProviderInput("p", "Provider P", "m", base, "key-p", 1, 0)},
+		[]provider.Group{testGroup("g", true, "p")},
+	)
+	tr := fastFallbackTranslator(store)
+	const source = "This English sentence is long enough that echoing it back must be rejected."
+	for attempt := 1; attempt <= 2; attempt++ {
+		if _, err := tr.Translate(context.Background(), source); !errors.Is(err, ErrAllProvidersFailed) {
+			t.Fatalf("attempt %d Translate err = %v, want all_providers_failed", attempt, err)
+		}
+		if until, ok := tr.engine.cooldownUntil("p"); ok {
+			t.Fatalf("attempt %d wrote cooldown until %v after invalid_output", attempt, until)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("provider calls = %d, want 2 (second request must retry immediately)", calls.Load())
+	}
+	if skips := tr.Metrics().CooldownSkips; skips != 0 {
+		t.Fatalf("cooldown skips = %d, want 0", skips)
+	}
+	if classes := tr.Metrics().FailureClasses; classes[errClassInvalidOutput] != 2 {
+		t.Fatalf("invalid_output failures = %d, want 2 (%v)", classes[errClassInvalidOutput], classes)
+	}
+}
+
 func TestRateLimitRetryAfterCooldownSkipAndRecovery(t *testing.T) {
 	t.Run("retry after honors header and success clears cooldown", func(t *testing.T) {
 		var calls atomic.Int32
