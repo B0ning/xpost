@@ -69,14 +69,14 @@
 ### 4.2 模型拉取 UX（依赖 #46）
 - 模型字段旁增加 `拉取模型` 按钮（已实现）：
   - idle → loading（禁用 + `拉取中…`）→ error（红色内联提示 + `重试`）→ empty（`未返回模型` + 重试）→ success（可搜索 Combobox/可访问列表，选中写回 `provider.model` 并标记 dirty）。
-  - 当前 Provider（含新 Provider、密钥草稿/清除）有未保存改动时禁用拉取并提示“先保存再拉取：模型拉取使用已保存的 Provider 配置。”；请求使用已保存配置，key 不出服务端。
+  - 当前 Provider（含新 Provider、密钥草稿/清除）可直接用表单草稿 Base URL、未保存 API Key、超时拉取/测试，不要求先保存；测试通过后再保存。连接字段变更后旧模型/测试结果失效，key 不出服务端。
   - 切换 Provider、丢弃/重载、保存、退出登录时清空模型列表并递增请求 token；响应按 token/Provider/会话 CSRF 校验，旧响应不得覆盖新 Provider。
   - 保留手动输入/自定义模型模式；不因拉取失败阻止保存已有模型；本地 Admin `429 RATE_LIMITED` 按 `Retry-After` 显示等待秒数，上游 429 展示“上游限流”，不展示上游 body/key。
 - 单 Provider 测试展示连接测试的 pending/成功/失败内联状态，连接字段变更会清除旧结果；保持现有 `/providers/{id}/test` 语义与旧 E2E 兼容；错误只展示分类/错误码，不展示上游 body/key。
 
 ### 4.3 验收（#47，已实现）
 - `go test` 回归（Admin/Provider/App）；`node --check scripts/deploy.mjs scripts/deploy-lib.mjs scripts/verify.mjs`。
-- `test/admin-providers.e2e.mjs` 已扩展 mock `GET /v1/models`：成功/空/401/429/5xx/畸形/超时、loading/重试/搜索选择/手动输入/未保存禁用/本地 429 Retry-After/旧响应丢弃/无 key 或上游正文泄漏；现有 CRUD/ETag/冲突/链测/布局/手机触控全部保持。
+- `test/admin-providers.e2e.mjs` 已扩展 mock `GET /v1/models`：成功/空/401/429/5xx/畸形/超时、未保存草稿直接拉取/测试/再保存、loading/重试/搜索选择/手动输入/连接字段失效/本地 429 Retry-After/旧响应丢弃/无 key 或上游正文泄漏；现有 CRUD/ETag/冲突/链测/布局/手机触控全部保持。
 - 截图更新：`test-results/admin-providers/desktop-1440.png`、`mobile-390.png`（PC 含展开的模型选择器）；检查 PC 1440 双栏无横向溢出、手机 390 单列/44px 触控/底部固定保存条。
 - 文档同步：`docs/http-api.md`、`docs/configuration.md`、`docs/testing.md`、`docs/architecture.md`、`README.md`、`SPEC.md`。
 

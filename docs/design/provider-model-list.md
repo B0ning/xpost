@@ -7,7 +7,7 @@
 ## 1. 目标与非目标
 
 ### 1.1 目标
-- 管理页点击“拉取模型”时，由 Go 服务端使用**已保存 Provider 配置**请求其 OpenAI-compatible `GET <base_url>/models`，返回模型 ID 列表供 UI 选择。
+- 管理页点击“拉取模型”时，由 Go 服务端使用表单当前草稿（`base_url`/未保存 `api_key`/`timeout_ms`；缺省回退已保存配置）请求其 OpenAI-compatible `GET <base_url>/models`，返回模型 ID 列表供 UI 选择；未保存的新 Provider 也可直接拉取并测试，确认后再保存。
 - API Key 只保留在服务端；浏览器/响应/日志不返回 key 或上游原始响应体。
 - 复用 Admin 认证/会话/CSRF/Origin/限流、Provider 的 SSRF/重定向策略、错误分类与脱敏。
 - 不改变 ProviderStore schema/revision；模型列表不落库，不写翻译缓存/冷却状态。
@@ -34,7 +34,7 @@
 - Admin 路由/限流：`go/internal/admin/handler.go:62-82`（会话/限流器初始化）、`:110-174`（现有路由与 `/providers/{id}/test` 解析）；`config.go:24-45`（测试限流 10/IP/min + 30 全局/min、测试超时 8s、响应文本上限 4000 等）。
 - 单 Provider 测试实现：`go/internal/admin/providers.go:244-278`（认证/CSRF/Origin、已保存快照、限流）、`:280-346`（向 `<base>/chat/completions` 发 POST、1 MiB body、Provider timeout 与 8s 取小、无重试）、`:348-376`（状态/错误分类：auth/rate_limited/http_error/timeout/canceled/network）。
 - Admin 响应/错误契约：`go/internal/admin/handler.go:185-225`（`writeJSON`、`writeAPIError`、`writeRateLimited`）；`docs/http-api.md` 当前 Admin 接口章节（`:251-345`）。
-- UI 模型字段：`public/admin/providers.js` 的 `renderModelField`/`fetchProviderModels`（拉取按钮、loading/error+重试/empty/success 可搜索列表、手动输入、未保存禁用“先保存再拉取”提示、旧响应丢弃）；Admin 页面响应 CSP `connect-src 'self'`（`docs/http-api.md`）禁止浏览器直连 Provider。
+- UI 模型字段：`public/admin/providers.js` 的 `renderModelField`/`fetchProviderModels`（拉取按钮、loading/error+重试/empty/success 可搜索列表、手动输入、直接使用当前表单草稿、连接字段变更失效旧结果、旧响应丢弃）；Admin 页面响应 CSP `connect-src 'self'`（`docs/http-api.md`）禁止浏览器直连 Provider。
 - E2E mock：`test/admin-providers.e2e.mjs` 已扩展 `GET /v1/models`（成功/空/401/429/5xx/畸形/超时）并覆盖模型拉取 UI 状态与无泄漏断言。
 
 ## 3. 接口契约
@@ -45,15 +45,15 @@
 - 仅接受 POST；其它方法 `405 Method Not Allowed` + `Allow: POST`。
 - 认证：必须有效管理员会话（Cookie），与现有 `/admin/api/*` 一致；未登录 401。
 - CSRF/Origin：必须 `Content-Type: application/json`（允许 charset）、`X-CSRF-Token` 有效、Origin/Referer 属于允许集；否则 403。
-- 请求体：可空或 `{}`；未知字段拒绝；上限沿用 Admin 64 KiB（`admin.MaxRequestBodyBytes`）。
-- Provider 必须已保存：按当前 `ProviderStore` 快照查找 `id`；不存在 404 `PROVIDER_NOT_FOUND`；ProviderStore 不可用/损坏返回现有持久化 503 错误（`STORE_*`）。
+- 请求体：可空、`{}` 或草稿对象 `{"base_url":"...","api_key":"...","timeout_ms":15000}`；未知字段拒绝；上限沿用 Admin 64 KiB（`admin.MaxRequestBodyBytes`）。
+- 已保存 Provider 的缺省字段回退当前 `ProviderStore` 快照；未保存的新 Provider 只要提供非空草稿 `base_url` 即可拉取，否则 404 `PROVIDER_NOT_FOUND`；草稿 `base_url` 走同一 SSRF/私有地址校验，非法返回 `400 INVALID_CONFIG` 且不发上游；ProviderStore 不可用/损坏返回现有持久化 503 错误（`STORE_*`）。
 - 限流：复用 `testLimiter`（10/IP/分钟 + 30 全局/分钟）；超限返回 `429 RATE_LIMITED`（`category:"rate_limit"`）+ `Retry-After`（复用 `writeRateLimited`），并与单 Provider 测试共享配额。
 
 ### 3.2 上游请求
 - 目标：`strings.TrimRight(provider.BaseURL, "/") + "/models"`（Provider 仅支持 OpenAI-compatible；不支持 Read Frog Open Responses 的 replace-last-path 规则）。
-- 方法：`GET`；头：`Accept: application/json`；仅当已保存 `APIKey != ""` 时加 `Authorization: Bearer <key>`；不发送 key 到日志/响应。允许无 key 的本地/私网 Provider（如 Ollama/LM Studio，受 `ALLOW_PRIVATE_AI_BASE` 限制）。
+- 方法：`GET`；头：`Accept: application/json`；仅当解析后的 `APIKey`（草稿优先、否则已保存）非空时加 `Authorization: Bearer <key>`；不发送 key 到日志/响应，上游回显的草稿 key 也会被过滤。允许无 key 的本地/私网 Provider（如 Ollama/LM Studio，受 `ALLOW_PRIVATE_AI_BASE` 限制）。
 - HTTP 客户端：`provider.NewHTTPClient(snapshot.AllowPrivateBase(), timeout)`（继承同源重定向策略、私网/链路本地限制、TLS/拨号超时）。
-- 超时：`min(provider.TimeoutMS, DefaultProviderModelsTimeout=8s)`；同时受请求 context 约束；**不重试**（一次用户点击一次请求，失败由用户点击重试）。
+- 超时：`min(草稿 timeout_ms 或已保存 provider.TimeoutMS, DefaultProviderModelsTimeout=8s)`；草稿 timeout_ms 非法范围返回 400；同时受请求 context 约束；**不重试**（一次用户点击一次请求，失败由用户点击重试）。
 - 响应读取：最多 1 MiB（`io.LimitReader(..., 1<<20+1)`）；超过按 `invalid_response`/`MODELS_FETCH_FAILED` 处理；不读取/转发原始响应正文。
 
 ### 3.3 成功响应
@@ -105,7 +105,7 @@ stateDiagram-v2
   empty --> loading: 点击重试
 ```
 
-- 按钮使用已保存配置；当前 Provider（含新 Provider、密钥草稿/清除）有未保存改动时禁用并显示“先保存再拉取：模型拉取使用已保存的 Provider 配置。”。
+- 按钮使用当前表单的 Base URL、未保存 API Key、超时（已保存 Provider 缺省字段回退已保存值；新 Provider 未保存也可用）；测试通过后再保存，不再因未保存禁用。
 - 请求期间切换 Provider/丢弃/重载/保存/退出：沿用 `runProviderTest` 的 token + 选中项校验，旧响应不得覆盖新 Provider；本地 Admin `429 RATE_LIMITED` 展示按 `Retry-After` 计算的等待时间。
 - 状态：
   - idle：`拉取模型` 按钮（可带列表/搜索图标，不使用 Read Frog 品牌图标）；
@@ -137,7 +137,7 @@ stateDiagram-v2
 - `cd go && go test -count=1 ./internal/admin ./internal/provider ./internal/app`
 - `go test -race -count=1 ./internal/admin ./internal/provider`
 - `node --check scripts/deploy.mjs scripts/deploy-lib.mjs scripts/verify.mjs`
-- 全量门禁 `npm run verify`；UI E2E 位于 `test/admin-providers.e2e.mjs`，已覆盖 `GET /v1/models` mock 的 success/empty/401/429/5xx/malformed/timeout、loading/error+retry/搜索选择/手动输入/未保存禁用/本地 429 Retry-After/旧响应丢弃/无 key 或上游正文泄漏，并更新 `test-results/admin-providers/desktop-1440.png`、`mobile-390.png`。
+- 全量门禁 `npm run verify`；UI E2E 位于 `test/admin-providers.e2e.mjs`，已覆盖 `GET /v1/models` mock 的 success/empty/401/429/5xx/malformed/timeout、未保存草稿直接拉取/测试/再保存、loading/error+retry/搜索选择/手动输入/连接字段失效/本地 429 Retry-After/旧响应丢弃/无 key 或上游正文泄漏，并更新 `test-results/admin-providers/desktop-1440.png`、`mobile-390.png`。
 
 ## 6. 依赖、共享文件与后续 issue
 
@@ -151,4 +151,4 @@ stateDiagram-v2
 ## 7. 实现参数（已按 Owner 方案落实）
 - 复用 `testLimiter`：模型拉取与单 Provider 测试/整链测试共享 10/IP/min + 30 global/min；超限返回 `429 RATE_LIMITED`（`category:"rate_limit"`）+ `Retry-After`。
 - 模型列表不额外设置数量硬上限：仅受 1 MiB 响应上限与模型 ID 200 rune 过滤约束，不任意截断。
-- 模型列表仅存在响应中，不做服务端缓存、不写 ProviderStore/revision。#47 UI 在 Provider 有未保存改动时禁用拉取并提示“先保存再拉取”，切换 Provider/重载/退出时清空列表，成功后可搜索选择并保留手动输入。
+- 模型列表仅存在响应中，不做服务端缓存、不写 ProviderStore/revision。#47 UI 可直接使用未保存草稿拉取/测试，确认后再保存；切换 Provider/重载/退出/编辑连接字段时清空列表，成功后可搜索选择并保留手动输入。

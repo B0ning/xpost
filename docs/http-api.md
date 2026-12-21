@@ -167,7 +167,7 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 - 响应 JSON：`{"id":..., "events":[...], "summary":{...}}`。
 - `events` 按 `seq` 升序；字段：`seq`、`at`、`stage`、`detail`，Telegram 事件带 `bot`（`bot_start`/`bot_finish`）。`bot` 字段含 `call`（起始事件 `seq`）、`method`、`action`、`kind`、`target`、`percent`（可选）、`status`、`duration_ms`、`outcome`。`private` 事件在公开查询时清空 `detail`。
 - `summary` 分组：`inline_answer`、`send`、`edit`、`ack`、`other`；每组含 `attempts`、`success`、`failed`、`not_modified`。每次重试都算一次 `attempts`；超时后无法确定 Telegram 是否应用了操作。
-- 常见 stage：`web-parse`、`refresh`、`base`、`language`、`translate`、`full`、`background-full`、`lookup`、`parse`、`send`、`progress`、`rich`、`bot_start`/`bot_finish`，以及上游 `upstream-request`/`upstream-hedge`/`upstream-fallback`/`upstream-status`/`upstream-article`。上游 trace 不记录 URL、查询串、key、正文或文章 id；`attempts` 在每次实际 `HTTPClient.Do` 前累加，包含 hedge/备用域/重试及 quote 补全。
+- 常见 stage：`web-parse`、`refresh`、`base`、`language`、`translate`、`full`、`background-full`、`lookup`、`parse`、`send`、`progress`、`rich`、`reassert`、`bot_start`/`bot_finish`，以及上游 `upstream-request`/`upstream-hedge`/`upstream-fallback`/`upstream-status`/`upstream-article`。上游 trace 不记录 URL、查询串、key、正文或文章 id；`attempts` 在每次实际 `HTTPClient.Do` 前累加，包含 hedge/备用域/重试及 quote 补全。
 - Provider 翻译的 `translate` 事件按每次尝试格式化为 `group_id/group_name/provider_id/provider_name/attempt/max_attempts/error_class/duration_ms/outcome/fallback`（通过/失败与是否已回退）；全链失败追加 `outcome=all_providers_failed` 摘要。事件不包含翻译原文、API key、URL 查询串或上游响应正文；Provider 名与摘要经快照密钥脱敏。
 - 排查进度回退：找 `kind=final_rich` 或 `card` 的成功响应，再看同目标是否有更晚的 edit/placeholder/progress；接口无法得知客户端呈现顺序。
 
@@ -185,7 +185,7 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 
 支持的 update 行为：
 
-- `inline_query`：X 链接解析候选立即返回进度候选（12% 进度条 + `via` 灰色 footer + 追踪码），不等待上游解析；候选临时附带 url 按钮「查看原帖」，用于让 Telegram 在选中后提供 `inline_message_id`。状态类候选会预热 `thumbnail_url` 为对应导出卡 URL（`-p` 用普通卡，其余用 Telegram 专辑卡）。查询 ≥256 字符时返回「评论过长」提示候选并提示缩短后重发；无效/空查询返回空结果。
+- `inline_query`：X 链接解析候选立即返回进度候选（12% 进度条 + `via` 灰色 footer + 追踪码），不等待上游解析；候选临时附带 url 按钮「查看原帖」，用于让 Telegram 在选中后提供 `inline_message_id`。状态类候选的 `thumbnail_url` 使用独立 `thumb=1` quick 卡 URL（与正式 `?telegram=album` 卡 URL/缓存隔离，避免未翻译 quick 卡污染正式卡）；最终 Rich 消息仍引用正式卡 URL，并在成功后约 2 秒触发一次 distinct reassert（卡片 URL 追加 `reassert=1`，不改 footer/可复制文本）以防客户端停在 12% 占位。查询 ≥256 字符时返回「评论过长」提示候选并提示缩短后重发；无效/空查询返回空结果。
 - `inline_query` 的 `fy` 文本翻译（大小写不敏感，边界 `fy` 后需空白或结束）：立即返回固定「翻译为中文」占位候选 + 临时 noop 键盘（`fy:noop`），不调用翻译 Provider、不生成导出卡；空文本返回用法提示，整条 query ≥256 字符返回缩短提示，超过 per-user 限流（默认 6/分钟）返回限流提示候选。
 - `chosen_inline_result`：X 结果自动开始解析并进入 chosen 队列；选中后无需点击按钮。临时「查看原帖」按钮由首次内容编辑携带的空 `reply_markup` 一并清除（不再单独发起清键盘请求）；解析慢时先更新进度，最终写入 Rich Message；快速命中直接写最终结果。`fy` 结果在独立 `fyTranslate` 队列中重新校验 query 边界/hash/长度后调用现有 Translator；成功渲染译文可见 + `<details><summary>点击查看原文</summary>` 原文折叠（原文=译文只显示一份；无导出卡、无 via、成功无 #trace；Rich 被拒降级纯文本），失败/限流为固定错误 + #trace（不泄露原文/key）。重复/过期结果有去重。
 - `callback_query`：先 `answerCallbackQuery`；支持旧消息按钮恢复（含追问评论 token），使用 quiet 模式直接写最终结果；非法或无 `inline_message_id` 忽略。
@@ -254,8 +254,8 @@ HTTP API 超限统一返回 `429 RATE_LIMITED` + `Retry-After`（单位秒，至
 - Provider：新增、编辑、复制（不复制密钥）、删除（同时从分组移除引用）、启停；编辑区按基本信息/连接/模型/高级/测试分区；字段含名称、Base URL、模型、超时（1000–120000ms）、最大尝试次数（1–5）、Temperature（0–2）、启用状态。分组：新增、编辑、删除、启停、组内 Provider 增删与上下移动、分组上下排序。
 - API Key（只写不读）：已保存时显示“已配置/只写不读”，输入框为空且不把 key 写入 DOM；留空保存表示保留，输入新值表示替换，清除已保存 key 必须点击明确按钮并在保存时发送 `api_key:""`。页面保存请求不会发送未修改的旧密钥，也不在 URL/日志/页面文本中显示密钥。
 - 保存：`PUT /admin/api/providers` 同时提交 `expectedRevision` 与 `If-Match`（当前响应 ETag）；412 时显示版本冲突横幅并禁用保存，点击“重新加载”重新拉取最新配置；401 回到登录；429 显示按 `Retry-After` 计算的等待提示；校验错误展示脱敏后的 `problems` 摘要。
-- 单 Provider 测试：输入测试文本（默认 `Hello`，最多 200 字符），调用已保存 Provider 的 `/admin/api/providers/{id}/test`，显示通过/失败、分类、错误码、模型与延迟，并在连接分区同步内联连接状态；连接字段变更会清除旧结果；失败结果来自服务端分类，不展示上游原始响应。
-- 模型拉取：模型字段旁“拉取模型”按钮调用 `POST /admin/api/providers/{id}/models`（使用已保存配置）；当前 Provider 有未保存改动时禁用并提示“先保存再拉取”。状态覆盖 idle/loading（`拉取中…`）/error（红色内联提示 + `重试`）/empty（`未返回模型` + `重试`）/success（可搜索列表选择写回 `provider.model`，保留手动输入/自定义模型）；本地 429 按 `Retry-After` 显示等待秒数，上游 429 显示“上游限流”，不展示上游响应体或密钥；切换 Provider、重载、保存、退出登录时清空列表并丢弃旧响应。
+- 单 Provider 测试：输入测试文本（默认 `Hello`，最多 200 字符），调用 `/admin/api/providers/{id}/test`，直接使用表单当前 Base URL/未保存 API Key/Model/Timeout（缺省字段回退已保存值；新增 Provider 未保存也可测试），显示通过/失败、分类、错误码、模型与延迟，并在连接分区同步内联连接状态；连接字段变更会清除旧结果；失败结果来自服务端分类，不展示上游原始响应。
+- 模型拉取：模型字段旁“拉取模型”按钮调用 `POST /admin/api/providers/{id}/models`，直接使用表单当前 Base URL、未保存 API Key 与超时（缺省字段回退已保存值；新增 Provider 未保存时也可拉取），不再要求先保存。状态覆盖 idle/loading（`拉取中…`）/error（红色内联提示 + `重试`）/empty（`未返回模型` + `重试`）/success（可搜索列表选择写回 `provider.model`，保留手动输入/自定义模型）；本地 429 按 `Retry-After` 显示等待秒数，上游 429 显示“上游限流”，不展示上游响应体或密钥；切换 Provider、重载、保存、退出登录或编辑连接字段（base_url/API key/timeout）时清空列表并丢弃旧响应。
 - 整链测试：输入测试文本（最多 500 字符）调用 `/admin/api/chain/test`；使用当前 Provider 快照按真实回退链执行测试，页面显示整体结果/输出与逐 attempt 的 Provider、延迟、category/errorClass。该测试使用隔离临时引擎，不写入翻译缓存或生产冷却状态；Provider 存储不可用或未注入 ChainTester 时返回持久化错误或 `CHAIN_TESTER_UNAVAILABLE`，页面显示对应提示。
 - 部署完成消息（`sendDeployLog`）会在地址与 build 之间附带完整的 `AI Provider 管理页：<PUBLIC_BASE>/admin/providers` 行；若管理员环境变量未配置则附加“（未配置管理员环境变量时返回 404）”。`/api/health.deployLog` 只反映发送状态，不暴露消息正文或地址。
 
@@ -324,22 +324,22 @@ HTTP API 超限统一返回 `429 RATE_LIMITED` + `Retry-After`（单位秒，至
 - 缺失的 Provider/Group `id` 由服务端生成随机 URL-safe ID。
 - `api_key` 语义：字段省略或 `null` → 保留已存 key（新 Provider 无 key）；`""` → 清除；非空字符串 → 替换。API key 不会出现在响应、错误或日志中。
 - 校验失败返回 `400 INVALID_CONFIG` + `category:"validation"` + 脱敏后的 `problems`；JSON 错误 `400 INVALID_JSON`；超过 64 KiB `413 BODY_TOO_LARGE`；未知字段 `400 INVALID_JSON`；非 JSON `415 UNSUPPORTED_MEDIA_TYPE`。
-- 字段限制与 Base URL/SSRF 规则见 [configuration.md](./configuration.md#provider-配置存储)。保存到加密 `FileStore`，成功后 revision 自增，旧版备份写入 `.bak`。运行时 `Translator`/`Service` 检测到 revision 变化后会清空翻译与 Full/文章翻译缓存、重置 Provider 冷却并取消/丢弃旧 revision 的挂起结果，旧配置结果不会串到新版本。
+- 字段限制与 Base URL/SSRF 规则见 [configuration.md](./configuration.md#provider-配置存储)。保存到加密 `FileStore`，成功后 revision 自增，旧版备份写入 `.bak`。运行时 `Translator`/`Service` 检测到 revision 变化后会清空翻译与 Full/文章翻译缓存、重置 Provider 冷却并取消/丢弃旧 revision 的挂起结果，旧配置结果不会串到新版本。校验失败会记录脱敏结构化警告日志（code/category/problems/数量/耗时，不含 key、原始 Base URL 或请求体），problems 中的 `providers[i]`/`groups[i]` 会附带安全名称提示。
 
 #### `POST /admin/api/providers/{id}/test`
 
-要求登录、CSRF、同源、JSON。请求体可选 `{"text":"..."}`（默认 `"Hello"`，最多 200 字符、禁止控制字符）。
+- 要求登录、CSRF、同源、JSON。请求体可选 `{"text":"...","base_url":"...","api_key":"...","model":"...","timeout_ms":15000}`（`text` 默认 `"Hello"`，最多 200 字符、禁止控制字符；草稿字段均可选）。
 
-- 从当前 Provider 快照查找保存的 Provider；不存在 `404 PROVIDER_NOT_FOUND`。
+- 已保存 Provider 缺省字段回退快照值；未保存 Provider（新增场景）只要提供非空草稿 `base_url` 即可测试，否则 `404 PROVIDER_NOT_FOUND`。草稿 `base_url` 走同一 SSRF/私有地址策略校验，无效返回 `400 INVALID_CONFIG` 且不发上游；`test` 必须解析出非空合法 `model`，否则 `400 INVALID_CONFIG`。草稿 API Key 不得回显/入日志/入库，上游回显会脱敏。
 - 向 `<base_url>/chat/completions` 发一次 OpenAI 兼容请求（system 提示翻译成自然中文，user 为测试文本；带 `Authorization: Bearer <key>`，`model`、`temperature`、`stream:false`），超时取 Provider `timeout_ms` 与内部上限 8s 的较小值；不重试。
 - 始终返回 HTTP 200 和脱敏结果：`{ok, providerId, model, latencyMs, code, category}`；`ok=true` 时 `code:"OK"`/`category:"ok"`；失败 `code:"PROVIDER_TEST_FAILED"`，`category` 为 `auth`（401/403）、`rate_limited`（429）、`http_error`（其它非 2xx）、`timeout`、`canceled`、`network`、`invalid_response`（非法 JSON、无非空 choices 或响应过大）。
 - 不返回上游响应正文、URL 或 key。受测试限流（10/IP/分钟、30 全局/分钟）。
 
 #### `POST /admin/api/providers/{id}/models`
 
-要求登录、CSRF、同源、JSON（`Content-Type: application/json`，可带 charset）。请求体可空或 `{}`；未知字段、非法 JSON、数组/非对象按 `400 INVALID_JSON` 拒绝，超过 64 KiB 返回 `413 BODY_TOO_LARGE`；仅接受 POST，其它方法 `405 METHOD_NOT_ALLOWED` + `Allow: POST`。Provider 不存在返回 `404 PROVIDER_NOT_FOUND`；存储错误返回 `503`（`STORE_KEY_MISSING`/`STORE_CORRUPT`/`STORE_INVALID`/`STORE_UNAVAILABLE`）。
+- 要求登录、CSRF、同源、JSON（`Content-Type: application/json`，可带 charset）。请求体可空、`{}` 或草稿对象 `{"base_url":"...","api_key":"...","timeout_ms":15000}`；未知字段、非法 JSON、数组/非对象按 `400 INVALID_JSON` 拒绝，超过 64 KiB 返回 `413 BODY_TOO_LARGE`；仅接受 POST，其它方法 `405 METHOD_NOT_ALLOWED` + `Allow: POST`。已保存 Provider 缺省字段回退快照值；未保存 Provider 必须提供非空草稿 `base_url`，否则 `404 PROVIDER_NOT_FOUND`；存储错误返回 `503`（`STORE_KEY_MISSING`/`STORE_CORRUPT`/`STORE_INVALID`/`STORE_UNAVAILABLE`）。
 
-- 从当前 Provider 快照读取已保存 Provider（不回显 API key）；对 `<base_url>/models` 发一次 OpenAI-compatible `GET`，`Accept: application/json`；仅在已保存 `APIKey` 非空时发送 `Authorization: Bearer <key>`。超时取 Provider `timeout_ms` 与 8s 的较小值，使用 `provider.NewHTTPClient`（HTTPS/私网/链路本地/同源重定向策略），不重试。
+- 使用解析后的草稿或已保存 BaseURL/APIKey（草稿 `base_url` 走同一 SSRF/私有地址校验，无效返回 `400 INVALID_CONFIG` 且不发上游；草稿 `timeout_ms` 校验范围后仍受 8s 上限截断）；对 `<base_url>/models` 发一次 OpenAI-compatible `GET`，`Accept: application/json`；仅当解析后的 `APIKey` 非空时发送 `Authorization: Bearer <key>`。超时取解析后的 `timeout_ms` 与 8s 的较小值，使用 `provider.NewHTTPClient`（HTTPS/私网/链路本地/同源重定向策略），不重试。
 - 上游响应体最多读取 1 MiB：仅接受 JSON 对象且 `data` 为数组（缺失/非数组/非法 JSON/项缺少字符串 `id`/超限均为 `invalid_response`）；`data:[]` 返回成功空列表。`models` 按 `data[].id` 原顺序：`TrimSpace`，丢弃空/控制字符/超过 200 rune/与已配置密钥冲突的项，去重并保留首次出现；不返回 `owned_by`/`created` 等字段。
 - 成功返回 `200`（`Content-Type: application/json; charset=utf-8`，带 `Cache-Control: no-store` 等 Admin 安全头）：
   `{"providerId":"p1","models":["gpt-4o-mini","deepseek-chat"],"count":2,"latencyMs":123}`；空列表为 `"models":[]`、`"count":0`。

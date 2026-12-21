@@ -107,12 +107,12 @@ flowchart LR
 
 ## 当前边界
 
-- **Admin UI（#47）**：`/admin/providers` 采用 only-dark 语义 token/层级/elevation/状态色（保留 XPost 蓝），Read Frog 仅 clean-room 参考（commit `7951ef0`，GPL-3.0，不复制代码/CSS/图标/品牌资产）；编辑器分区、连接区行内反馈与模型拉取/搜索选择状态机（消费 #46 API，未保存禁用、“先保存再拉取”、旧响应丢弃）已接入，详见 `docs/design/ui-read-frog-alignment.md` 与 `docs/testing.md`。
+- **Admin UI（#47）**：`/admin/providers` 采用 only-dark 语义 token/层级/elevation/状态色（保留 XPost 蓝），Read Frog 仅 clean-room 参考（commit `7951ef0`，GPL-3.0，不复制代码/CSS/图标/品牌资产）；编辑器分区、连接区行内反馈与模型拉取/搜索选择状态机（消费 #46 API，支持表单草稿 Base URL/未保存密钥直接拉取与测试，连接字段变更丢弃旧结果，确认后再保存）已接入，详见 `docs/design/ui-read-frog-alignment.md` 与 `docs/testing.md`。
 
 - Inline `fy` 文本翻译已接入：独立 `fyTranslate` 队列、per-user 限流、译文+原文折叠样式与纯文本降级均按 [telegram-inline-fy.md](./design/telegram-inline-fy.md) 执行。
 - 回复 @BOT 触发 X 解析已接入：群/超级群显式 @BOT、私聊可省略；受支持目标复用现有解析/翻译/卡片；不支持目标统一固定错误且无业务 trace/缓存/上游/翻译/卡片调用，详见 [telegram-reply-trigger.md](./design/telegram-reply-trigger.md)。
 - Telegram Guest Mode 已接入：Bot 不在群内时通过 `guest_message` 由单次 `answerGuestQuery` 占位后编辑为现有 X 样式；独立 `guest` 队列（2/32）、共享触发去重、固定错误与 no-chat-send 约束、启动先独立 `getMe` 预检并按需 `setMySettings` 开启/复核（失败日志脱敏）、`TELEGRAM_GUEST_QUERIES` opt-out、`/api/health.telegramGuest`/`guestQueue` 与 `xpost_guest_queue_depth`。前提：Bot 必须绑定 active 且未封禁的 Fragment 用户名（fragment.com 获取/分配给 Bot，可能一次性费用），之后可在 BotFather Mini App → Bot Settings → Guest Mode 开启，或重启/重新部署触发启动检测（或手动开启后重启）；未绑定时 `setMySettings`/BotFather 返回错误，`telegramGuest=failed` + `telegram_guest_failed`（脱敏日志），不影响 inline/member/其他功能且 `ready` 不变；替代方案为 inline 模式（任意聊天 `@bot <X链接>` 选结果，无需入群）或拉群并关闭隐私模式/设为管理员后用 member 回复触发。详见 [telegram-guest-mode.md](./design/telegram-guest-mode.md)。
-- **Admin 模型拉取 API（#46）**：`POST /admin/api/providers/{id}/models` 从已保存快照取 BaseURL/APIKey，服务端代理 OpenAI-compatible `GET <base_url>/models`，复用认证/CSRF/Origin/限流/8s 超时/SSRF/错误分类/脱敏/1 MiB 响应上限；不修改 ProviderStore schema/revision，不落库/不写翻译缓存。详见 `docs/design/provider-model-list.md`。
+- **Admin 模型拉取 API（#46）**：`POST /admin/api/providers/{id}/models` 接受可选草稿 BaseURL/APIKey/timeout（缺省回退已保存快照；新增 Provider 未保存也可拉取），服务端代理 OpenAI-compatible `GET <base_url>/models`，复用认证/CSRF/Origin/限流/8s 超时/SSRF/错误分类/脱敏/1 MiB 响应上限；草稿 key 不入库/不回显/不入日志；保存校验失败记录脱敏结构化日志；不修改 ProviderStore schema/revision，不落库/不写翻译缓存。详见 `docs/design/provider-model-list.md`。
 - **公网静态 UI（#48）**：`public/style.css` 的 `:root` 直接定义 only-dark 语义 token（中性分层背景/表面/边框、XPost 蓝、状态色、elevation、focus-visible），HTML 固定 `data-theme="dark"`/`color-scheme: only dark`，无浅色分支/主题切换；保留首页居中输入、解析页 PC 双栏 sticky 二维码、手机 QR 前置/底部固定操作栏/≥44px 触控、媒体完整展示、查看器/导出预览、深底浅色二维码与 OG/播放器页；`test/web-review.e2e.mjs` 运行在 Go-backed `xpostd` 上并断言上述契约与 only-dark token。详见 `docs/design/ui-read-frog-alignment.md` 与 `docs/testing.md`。
 - Provider 分组回退链/ChainTester、Admin API 与 AI Provider 独立管理页均已接入；Provider revision 变化时翻译缓存、冷却状态与挂起请求按版本隔离，旧结果不写回新版本。
 - 单实例运行：内存缓存、队列、trace 与 Admin 会话不跨实例共享。
