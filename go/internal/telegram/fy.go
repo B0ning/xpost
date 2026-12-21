@@ -29,6 +29,7 @@ const (
 	textTranslateNeedsYourText = "翻译为中文"
 	textTranslateDescription   = "发送后自动翻译为中文"
 	textTranslateReplyEmpty    = "被回复的消息没有可翻译的文本或说明，请回复一条包含文字的消息再发送 /fy。"
+	textTranslateExternalReply = "无法读取外部回复的消息内容，请直接发送或转发需要翻译的文本。"
 	textTranslateInputTooLong  = "文本过长，无法翻译。"
 	textTranslateChatWait      = "翻译中…"
 
@@ -537,6 +538,10 @@ func (h *Handler) handleMessageTranslateDirect(ctx context.Context, message map[
 
 func (h *Handler) handleMessageTranslateReply(ctx context.Context, message map[string]any, plan messagePlan) error {
 	target := mapField(message["reply_to_message"])
+	if target == nil && fieldPresent(message, "external_reply") {
+		_, err := h.sendMessage(ctx, plan.chatID, plan.messageID, textTranslateExternalReply)
+		return err
+	}
 	source, status := translateSourceFromMessage(target)
 	switch status {
 	case translateSourceEmpty:
@@ -556,14 +561,14 @@ func (h *Handler) handleMessageTranslate(ctx context.Context, chatID, replyTo, u
 	if strings.TrimSpace(source) == "" {
 		return nil
 	}
-	if !h.fyLimiter.Allow(userKey) {
-		trace.Log(ctx, "fy", "chat rate limited")
-		_, err := h.sendMessage(ctx, chatID, replyTo, textTranslateRateLimited)
-		return err
-	}
 	if h.svc == nil || h.svc.Translator() == nil {
 		trace.Log(ctx, "fy", "translator unavailable")
 		_, err := h.sendMessage(ctx, chatID, replyTo, textTranslateFailed)
+		return err
+	}
+	if !h.fyLimiter.Allow(userKey) {
+		trace.Log(ctx, "fy", "chat rate limited")
+		_, err := h.sendMessage(ctx, chatID, replyTo, textTranslateRateLimited)
 		return err
 	}
 	if trace.ID(ctx) == "" {

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"xpost/internal/logging"
+	"xpost/internal/service"
 )
 
 func privateMessageUpdate(updateID, messageID, chatID, fromID, text string) map[string]any {
@@ -350,16 +351,29 @@ func TestPrivateTranslationFailureRateLimitAndUnavailable(t *testing.T) {
 		}
 	})
 	t.Run("translator unavailable", func(t *testing.T) {
-		handler, fake := newTestHandler(t)
-		if err := handler.Handle(context.Background(), privateMessageUpdate("143", "43", "42", "1001", "hello")); err != nil {
+		env := newReplyTestEnv(t)
+		env.translatorProvider.reply = func(string) (int, string) { return http.StatusOK, "译文" }
+		env.handler.fyLimiter = newTextTranslateLimiter(1)
+		original := env.handler.svc
+		env.handler.svc = service.New(service.Config{})
+		if err := env.handler.Handle(context.Background(), privateMessageUpdate("143", "43", "42", "1001", "hello")); err != nil {
 			t.Fatal(err)
 		}
-		sent := fake.last("sendMessage")
+		sent := env.fake.last("sendMessage")
 		if sent == nil || text(sent["text"]) != textTranslateFailed {
 			t.Fatalf("unavailable reply = %#v", sent)
 		}
-		if len(fake.find("sendRichMessage")) != 0 || len(fake.find("editMessageText")) != 0 {
-			t.Fatalf("unavailable translator still sent placeholder: %#v", fake.calls)
+		if len(env.fake.find("sendRichMessage")) != 0 || len(env.fake.find("editMessageText")) != 0 {
+			t.Fatalf("unavailable translator still sent placeholder: %#v", env.fake.calls)
+		}
+		// The unavailable path must not consume the single quota slot.
+		env.handler.svc = original
+		if err := env.handler.Handle(context.Background(), privateMessageUpdate("146", "46", "42", "1001", "hello later")); err != nil {
+			t.Fatal(err)
+		}
+		if env.translatorProvider.calls.Load() != 1 || len(env.fake.find("sendRichMessage")) != 1 {
+			t.Fatalf("unavailable translator consumed quota: provider=%d placeholders=%d",
+				env.translatorProvider.calls.Load(), len(env.fake.find("sendRichMessage")))
 		}
 	})
 	t.Run("rich rejected falls back plain", func(t *testing.T) {
@@ -520,6 +534,29 @@ func TestGroupFyReplyHintsAndIgnoredCases(t *testing.T) {
 		env := newReplyTestEnv(t)
 		msg := replyMessage("2001", "-1001", "supergroup", "1001", "普通群消息")
 		assertReplyIgnored(t, env, map[string]any{"message": msg})
+	})
+	t.Run("private unmatched /fy other bot ignored", func(t *testing.T) {
+		env := newReplyTestEnv(t)
+		msg := replyMessage("2001", "42", "private", "1001", "/fy@other_bot")
+		assertReplyIgnored(t, env, map[string]any{"message": msg})
+	})
+	t.Run("private unknown slash command ignored", func(t *testing.T) {
+		env := newReplyTestEnv(t)
+		msg := replyMessage("2001", "42", "private", "1001", "/othercmd")
+		assertReplyIgnored(t, env, map[string]any{"message": msg})
+	})
+	t.Run("external reply /fy returns hint", func(t *testing.T) {
+		env := newReplyTestEnv(t)
+		trigger := replyMessage("2001", "42", "private", "1001", "/fy")
+		trigger["external_reply"] = map[string]any{"chat": map[string]any{"id": "99"}, "message_id": "100"}
+		if err := env.handler.Handle(context.Background(), map[string]any{"message": trigger}); err != nil {
+			t.Fatal(err)
+		}
+		sent := env.fake.last("sendMessage")
+		if sent == nil || text(sent["text"]) != textTranslateExternalReply {
+			t.Fatalf("external reply hint = %#v", sent)
+		}
+		assertNoRichSideEffects(t, env)
 	})
 	t.Run("private reply /fy translates target", func(t *testing.T) {
 		env := newReplyTestEnv(t)

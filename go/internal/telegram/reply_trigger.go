@@ -342,8 +342,9 @@ func (h *Handler) classifyMessage(ctx context.Context, message map[string]any) m
 		return plan
 	}
 	// Private text/caption messages that are neither commands nor valid X
-	// queries translate automatically; groups never auto-translate.
-	if isPrivate && strings.TrimSpace(raw) != "" {
+	// queries translate automatically; unrecognized slash commands and all
+	// group messages stay ignored.
+	if trimmed := strings.TrimSpace(raw); isPrivate && trimmed != "" && !strings.HasPrefix(trimmed, "/") {
 		plan.action = messageTranslateDirect
 	}
 	return plan
