@@ -1228,3 +1228,29 @@ func TestTextTranslateChatFailureLogsAndTrace(t *testing.T) {
 		}
 	})
 }
+func TestTranslateSourceFromMessageBoundaries(t *testing.T) {
+	cases := []struct {
+		name   string
+		msg    map[string]any
+		want   string
+		status int
+	}{
+		{"nil message", nil, "", translateSourceEmpty},
+		{"empty text", map[string]any{"text": "   \n\t"}, "", translateSourceEmpty},
+		{"text at limit", map[string]any{"text": strings.Repeat("a", maxTextTranslateSourceRunes)}, strings.Repeat("a", maxTextTranslateSourceRunes), translateSourceOK},
+		{"text over limit", map[string]any{"text": strings.Repeat("a", maxTextTranslateSourceRunes+1)}, "", translateSourceTooLong},
+		{"caption at limit", map[string]any{"caption": strings.Repeat("c", maxCaptionTranslateSourceRunes)}, strings.Repeat("c", maxCaptionTranslateSourceRunes), translateSourceOK},
+		{"caption over limit", map[string]any{"caption": strings.Repeat("c", maxCaptionTranslateSourceRunes+1)}, "", translateSourceTooLong},
+		{"text preferred over caption", map[string]any{"text": "  text  ", "caption": "caption"}, "text", translateSourceOK},
+		{"empty text falls back to caption", map[string]any{"text": "  ", "caption": " caption\n "}, "caption", translateSourceOK},
+		{"outer whitespace trimmed internal kept", map[string]any{"text": "  line1\n  line2  "}, "line1\n  line2", translateSourceOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, status := translateSourceFromMessage(tc.msg)
+			if got != tc.want || status != tc.status {
+				t.Fatalf("translateSourceFromMessage = (%q, %d), want (%q, %d)", got, status, tc.want, tc.status)
+			}
+		})
+	}
+}

@@ -327,7 +327,7 @@ func TestTransientErrorsRetryOnSameProvider(t *testing.T) {
 			users = append(users, user)
 			mu.Unlock()
 			if calls.Add(1) == 1 {
-				writeTranslationJSON(w, "Validation retry source.")
+				writeTranslationJSON(w, "Validation retry source. This sentence is long enough that an English echo must be rejected.")
 				return
 			}
 			writeTranslationJSON(w, "校验重试成功的中文译文。")
@@ -340,7 +340,7 @@ func TestTransientErrorsRetryOnSameProvider(t *testing.T) {
 			[]provider.Group{testGroup("g", true, "p")},
 		)
 		tr := fastFallbackTranslator(store)
-		got, err := tr.Translate(context.Background(), "Validation retry source.")
+		got, err := tr.Translate(context.Background(), "Validation retry source. This sentence is long enough that an English echo must be rejected.")
 		if err != nil || got != "校验重试成功的中文译文。" {
 			t.Fatalf("Translate = %q, err=%v", got, err)
 		}
@@ -349,7 +349,7 @@ func TestTransientErrorsRetryOnSameProvider(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if len(users) != 2 || users[0] != "Validation retry source." ||
+		if len(users) != 2 || users[0] != "Validation retry source. This sentence is long enough that an English echo must be rejected." ||
 			!strings.Contains(users[1], "把下面这段内容翻译成中文") ||
 			!strings.Contains(users[1], "Validation retry source.") {
 			t.Fatalf("validation retry prompts = %#v", users)

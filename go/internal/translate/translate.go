@@ -453,11 +453,30 @@ func logOutputRejected(ctx context.Context, code, source, output string, urls in
 // CJK sources are exempt: Japanese and Korean posts may legitimately translate
 // into Chinese that keeps kana or hangul names.
 func isTranslation(source, output string) bool {
+	if shortUnchangedEcho(source, output) {
+		return true
+	}
 	need := translationNeedHan(source)
 	if need == 0 {
 		return true
 	}
 	return hanCount(output) >= need
+}
+
+// shortUnchangedEcho accepts an exact provider echo for short brand/proper-noun
+// snippets only; long English posts still need Han characters.
+func shortUnchangedEcho(source, output string) bool {
+	if hanCount(source) > 0 {
+		return false
+	}
+	prose := urlPlaceholderPattern.ReplaceAllString(source, " ")
+	prose = stripURLs(prose)
+	trimmed := strings.TrimSpace(prose)
+	sourceLength := len([]rune(trimmed))
+	if sourceLength < 2 || sourceLength > 32 || !containsLetter(trimmed) {
+		return false
+	}
+	return strings.TrimSpace(output) == strings.TrimSpace(source)
 }
 
 // translationNeedHan returns the Han characters a translation must contain, or

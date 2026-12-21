@@ -1930,7 +1930,9 @@ func failureText(ctx context.Context, target deliveryTarget, message string) str
 // built from the id, so every failure still names its target.
 func (t deliveryTarget) sourceLink() string {
 	if link := strings.TrimSpace(t.link); link != "" {
-		return linkOnly(link)
+		if resolved := linkOnly(link); resolved != "" {
+			return resolved
+		}
 	}
 	switch t.kind {
 	case "article":
@@ -2151,12 +2153,32 @@ func linkOnly(raw string) string {
 		if cut := strings.IndexByte(match, '?'); cut >= 0 {
 			match = match[:cut]
 		}
-		return match
+		return withURLScheme(trimURLToken(match))
 	}
-	if cut := strings.IndexByte(raw, '?'); cut >= 0 {
-		raw = raw[:cut]
+	trimmed := strings.TrimSpace(raw)
+	if cut := strings.IndexByte(trimmed, '?'); cut >= 0 {
+		trimmed = trimmed[:cut]
 	}
-	return strings.TrimSpace(raw)
+	trimmed = trimURLToken(trimmed)
+	if trimmed == "" || !looksLikeTweetLink(trimmed) {
+		return ""
+	}
+	return withURLScheme(trimmed)
+}
+
+// withURLScheme makes a bare X/Twitter link usable as an href, dropdown button
+// URL or footer link. Telegram rejects relative URLs in inline keyboards.
+func withURLScheme(link string) string {
+	if link == "" || strings.Contains(link, "://") {
+		return link
+	}
+	if strings.HasPrefix(link, "//") {
+		return "https:" + link
+	}
+	if !looksLikeTweetLink(link) {
+		return link
+	}
+	return "https://" + link
 }
 
 // stripLinkQuery drops the tracking parameters X appends to copied links
