@@ -32,6 +32,24 @@ func TestSpaceCJK(t *testing.T) {
 
 // Latin words are unbreakable units: a word must never be cut in half when a
 // break opportunity exists earlier in the line.
+func TestSpaceCJKPreservesURLs(t *testing.T) {
+	cases := map[string]string{
+		"https://example.com/上海2024?q=中文1":          "https://example.com/上海2024?q=中文1",
+		"看https://example.com/上海2024?q=中文1。继续React": "看 https://example.com/上海2024?q=中文1。继续 React",
+		"(https://example.com/上海2024),":             "(https://example.com/上海2024),",
+		"路径 https://example.com/上海2024?q=中文1 结束":    "路径 https://example.com/上海2024?q=中文1 结束",
+	}
+	for input, want := range cases {
+		if got := SpaceCJK(input); got != want {
+			t.Fatalf("SpaceCJK(%q) = %q, want %q", input, got, want)
+		}
+		once := SpaceCJK(input)
+		if twice := SpaceCJK(once); twice != once {
+			t.Fatalf("SpaceCJK is not idempotent for %q: %q -> %q", input, once, twice)
+		}
+	}
+}
+
 func TestWrapKeepsLatinWordsWhole(t *testing.T) {
 	measure := func(s string) float64 { return float64(utf8.RuneCountInString(s)) * 10 }
 	lines := Wrap("hello world mathematics packaging", 120, measure)

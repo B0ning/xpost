@@ -291,8 +291,8 @@ func TestTextTranslateExplicitFyWinsOverFlagsAndLinks(t *testing.T) {
 		switch source {
 		case "-f 123456":
 			return http.StatusOK, "参数文本"
-		case "https://x.com/alice/status/123456":
-			return http.StatusOK, "链接文本"
+		case "[[XPOST_URL_0]]":
+			return http.StatusOK, "链接文本 [[XPOST_URL_0]]"
 		default:
 			return http.StatusOK, "译文内容"
 		}
@@ -316,7 +316,7 @@ func TestTextTranslateExplicitFyWinsOverFlagsAndLinks(t *testing.T) {
 		}
 	}
 	sources := provider.sourceSnapshot()
-	if len(sources) != 2 || sources[0] != "-f 123456" || sources[1] != "https://x.com/alice/status/123456" {
+	if len(sources) != 2 || sources[0] != "-f 123456" || sources[1] != "[[XPOST_URL_0]]" {
 		t.Fatalf("provider sources = %#v", sources)
 	}
 	for _, call := range fake.find("editMessageText") {

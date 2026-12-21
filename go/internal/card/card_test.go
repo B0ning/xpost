@@ -273,6 +273,23 @@ func TestCardTranslationBeforeOriginal(t *testing.T) {
 	}
 }
 
+func TestCardSkipsTranslationThatOnlyDiffersByCJKSpacing(t *testing.T) {
+	r := cardRenderer(t)
+	tweet := &model.Tweet{
+		ID: "1", Text: "用React开发", Translation: "用 React 开发",
+		Author: model.Author{Name: "A", ScreenName: "a"},
+	}
+	node := &cardNode{tweet: tweet, fontSize: bodySizeSub, lineHeight: bodyLineSub}
+	r.prepareNode(context.Background(), node, nil)
+	blocks := node.textBlocks()
+	if len(blocks) != 1 || blocks[0].label != "" {
+		t.Fatalf("spacing-only translation should not add a block: %#v", blocks)
+	}
+	if got := strings.Join(lineTexts(blocks[0].lines), "\n"); got != "用 React 开发" {
+		t.Fatalf("card body = %q", got)
+	}
+}
+
 // Translation-only cards carry one body block: the translation, with no 原文
 // label and no original text behind it.
 func TestCardTranslationOnlyDropsOriginalBlock(t *testing.T) {

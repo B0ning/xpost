@@ -210,6 +210,7 @@ func TestBuildTextTranslationEqualShowsSingleCopy(t *testing.T) {
 	}{
 		{"你好", "你好", "你好", 1},
 		{" 你好\n世界 ", "你好\n世界", "你好", 1},
+		{"用React开发", "用 React 开发", "用 React 开发", 1},
 		{repeatLines("这是很长的中文原文。", 8), repeatLines("这是很长的中文原文。", 8), "这是很长的中文原文。", 8},
 	} {
 		html := BuildTextTranslation(tc.source, tc.translation)
@@ -303,6 +304,10 @@ func TestBuildTextTranslationPlain(t *testing.T) {
 	same := BuildTextTranslationPlain("你好", "你好")
 	if same != "你好" {
 		t.Fatalf("identical plain output = %q", same)
+	}
+	spaced := BuildTextTranslationPlain("用React开发", "译文用Node.js开发")
+	if spaced != "译文：译文用 Node.js 开发\n\n原文：用 React 开发" {
+		t.Fatalf("spaced plain output = %q", spaced)
 	}
 	huge := BuildTextTranslationPlain("source", strings.Repeat("长", 6000))
 	if got := len([]rune(huge)); got > textTranslationPlainMaxRunes {

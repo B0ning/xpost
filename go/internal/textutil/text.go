@@ -6,6 +6,7 @@ package textutil
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-text/typesetting/segmenter"
 )
@@ -19,17 +20,36 @@ func SpaceCJK(value string) string {
 		return ""
 	}
 	runes := []rune(value)
+	var protected []bool
+	if spans := findURLs(value); len(spans) > 0 {
+		protected = make([]bool, len(runes))
+		for _, span := range spans {
+			start := utf8.RuneCountInString(value[:span.start])
+			end := start + utf8.RuneCountInString(value[span.start:span.end])
+			for i := start; i < end && i < len(protected); i++ {
+				protected[i] = true
+			}
+		}
+	}
 	out := make([]rune, 0, len(runes)+len(runes)/8)
 	for i, r := range runes {
 		if i > 0 {
 			prev := runes[i-1]
-			if needsSpacing(prev, r) {
+			insideURL := protected != nil && protected[i-1] && protected[i]
+			if !insideURL && needsSpacing(prev, r) {
 				out = append(out, ' ')
 			}
 		}
 		out = append(out, r)
 	}
 	return string(out)
+}
+
+// NeedsCJKSpacing reports whether SpaceCJK inserts a space between left and
+// right. Callers that restore URL placeholders use it to keep document
+// boundaries spaced without inserting bytes inside a URL.
+func NeedsCJKSpacing(left, right rune) bool {
+	return needsSpacing(left, right)
 }
 
 // needsSpacing reports whether a space belongs between two adjacent runes.

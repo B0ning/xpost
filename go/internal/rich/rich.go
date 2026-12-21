@@ -870,8 +870,8 @@ const (
 // copy. HTML is escaped and paragraphs follow the same rules as the rest of
 // the rich renderer.
 func BuildTextTranslation(source, translation string) string {
-	source = strings.TrimSpace(source)
-	translation = strings.TrimSpace(translation)
+	source = strings.TrimSpace(textutil.SpaceCJK(source))
+	translation = strings.TrimSpace(textutil.SpaceCJK(translation))
 	if translation == "" {
 		translation = source
 	}
@@ -1313,8 +1313,8 @@ func fitRenderedText(value, suffix string, fits func(string) bool) string {
 // style split (short: 译文/原文 labels; long: 原文（source language）), and
 // stays within the plain message rune cap.
 func BuildTextTranslationPlain(source, translation string) string {
-	source = strings.TrimSpace(source)
-	translation = strings.TrimSpace(translation)
+	source = strings.TrimSpace(textutil.SpaceCJK(source))
+	translation = strings.TrimSpace(textutil.SpaceCJK(translation))
 	if translation == "" {
 		translation = source
 	}
