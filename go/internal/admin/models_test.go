@@ -21,6 +21,7 @@ type modelsUpstreamStats struct {
 	hits        int
 	method      string
 	path        string
+	host        string
 	auth        string
 	accept      string
 	contentType string
@@ -38,6 +39,7 @@ type modelsUpstream struct {
 	hits        int
 	lastMethod  string
 	lastPath    string
+	lastHost    string
 	lastAuth    string
 	lastAccept  string
 	lastType    string
@@ -56,6 +58,7 @@ func newModelsUpstream(t *testing.T) *modelsUpstream {
 		upstream.hits++
 		upstream.lastMethod = r.Method
 		upstream.lastPath = r.URL.Path
+		upstream.lastHost = r.Host
 		upstream.lastAuth = r.Header.Get("Authorization")
 		upstream.lastAccept = r.Header.Get("Accept")
 		upstream.lastType = r.Header.Get("Content-Type")
@@ -95,7 +98,7 @@ func (u *modelsUpstream) configure(status int, body string) {
 	defer u.mu.Unlock()
 	u.status, u.body, u.redirect, u.delay = status, body, "", 0
 	u.hits = 0
-	u.lastMethod, u.lastPath, u.lastAuth, u.lastAccept, u.lastType, u.lastBodyLen = "", "", "", "", "", 0
+	u.lastMethod, u.lastPath, u.lastHost, u.lastAuth, u.lastAccept, u.lastType, u.lastBodyLen = "", "", "", "", "", "", 0
 }
 
 func (u *modelsUpstream) configureSlow(status int, body string, delay time.Duration) {
@@ -116,7 +119,7 @@ func (u *modelsUpstream) stats() modelsUpstreamStats {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return modelsUpstreamStats{
-		hits: u.hits, method: u.lastMethod, path: u.lastPath,
+		hits: u.hits, method: u.lastMethod, path: u.lastPath, host: u.lastHost,
 		auth: u.lastAuth, accept: u.lastAccept,
 		contentType: u.lastType, bodyLen: u.lastBodyLen,
 	}
@@ -133,7 +136,10 @@ func readModelsStoreState(t *testing.T, store *provider.FileStore) modelsStoreSt
 	t.Helper()
 	data, err := os.ReadFile(store.Path())
 	if err != nil {
-		t.Fatalf("read provider store: %v", err)
+		if !os.IsNotExist(err) {
+			t.Fatalf("read provider store: %v", err)
+		}
+		data = nil
 	}
 	entries, err := os.ReadDir(filepath.Dir(store.Path()))
 	if err != nil {
@@ -274,6 +280,230 @@ func TestProviderModelsSuccessNormalizationAndNoSideEffects(t *testing.T) {
 	}
 }
 
+func TestProviderModelsDraftFieldsForUnsavedAndSavedProviders(t *testing.T) {
+	t.Run("unsaved provider uses draft base url api key and timeout", func(t *testing.T) {
+		logs := captureLogs(t)
+		draftKey := "sk-models-draft-unsaved-11111"
+		upstream := newModelsUpstream(t)
+		upstream.configure(http.StatusOK, `{"data":[{"id":"draft-model"}]}`)
+		store := newTestStore(t, true)
+		before := readModelsStoreState(t, store)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+
+		body := jsonBody(t, map[string]any{
+			"base_url":   upstream.server.URL + "/v1",
+			"api_key":    draftKey,
+			"timeout_ms": 15000,
+		})
+		response := doRequest(t, client, http.MethodPost, modelsEndpoint(server.URL, "draft-new"), body, adminHeaders(server.URL, csrf))
+		if response.Status != http.StatusOK {
+			t.Fatalf("draft models = %d body=%s", response.Status, response.Body)
+		}
+		var result ProviderModelsResponse
+		if err := json.Unmarshal(response.Body, &result); err != nil {
+			t.Fatalf("decode models: %v", err)
+		}
+		if result.ProviderID != "draft-new" || result.Count != 1 || len(result.Models) != 1 || result.Models[0] != "draft-model" {
+			t.Fatalf("draft models result = %+v", result)
+		}
+		if strings.Contains(string(response.Body), draftKey) {
+			t.Fatalf("draft models response leaked key: %s", response.Body)
+		}
+		stats := upstream.stats()
+		wantHost := strings.TrimPrefix(upstream.server.URL, "http://")
+		if stats.hits != 1 || stats.method != http.MethodGet || stats.path != "/v1/models" ||
+			stats.host != wantHost || stats.auth != "Bearer "+draftKey {
+			t.Fatalf("draft upstream request = %+v, want host %q auth %q", stats, wantHost, "Bearer "+draftKey)
+		}
+		assertModelsStoreUnchanged(t, store, before)
+		if got := logs.String(); strings.Contains(got, draftKey) {
+			t.Fatalf("logs leaked draft key: %s", got)
+		}
+	})
+
+	t.Run("saved provider draft base url and key override saved values", func(t *testing.T) {
+		savedKey := "sk-models-saved-key-22222"
+		draftKey := "sk-models-draft-key-33333"
+		oldUpstream := newModelsUpstream(t)
+		oldUpstream.configure(http.StatusOK, `{"data":[{"id":"old-model"}]}`)
+		newUpstream := newModelsUpstream(t)
+		newUpstream.configure(http.StatusOK, `{"data":[{"id":"new-model"}]}`)
+		store := newTestStore(t, true)
+		saveTestProvider(t, store, oldUpstream.server.URL, "test-model", savedKey)
+		before := readModelsStoreState(t, store)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+
+		body := jsonBody(t, map[string]any{
+			"base_url": newUpstream.server.URL + "/v1",
+			"api_key":  draftKey,
+		})
+		response := doRequest(t, client, http.MethodPost, modelsEndpoint(server.URL, "p1"), body, adminHeaders(server.URL, csrf))
+		if response.Status != http.StatusOK {
+			t.Fatalf("draft override models = %d body=%s", response.Status, response.Body)
+		}
+		var result ProviderModelsResponse
+		if err := json.Unmarshal(response.Body, &result); err != nil {
+			t.Fatalf("decode models: %v", err)
+		}
+		if len(result.Models) != 1 || result.Models[0] != "new-model" {
+			t.Fatalf("draft override models = %+v", result)
+		}
+		if stats := oldUpstream.stats(); stats.hits != 0 {
+			t.Fatalf("saved upstream was contacted: %+v", stats)
+		}
+		stats := newUpstream.stats()
+		if stats.hits != 1 || stats.path != "/v1/models" || stats.auth != "Bearer "+draftKey {
+			t.Fatalf("draft override upstream request = %+v", stats)
+		}
+		assertModelsStoreUnchanged(t, store, before)
+	})
+
+	t.Run("omitted api_key falls back to saved key", func(t *testing.T) {
+		savedKey := "sk-models-saved-fallback-44444"
+		upstream := newModelsUpstream(t)
+		upstream.configure(http.StatusOK, `{"data":[{"id":"saved-model"}]}`)
+		store := newTestStore(t, true)
+		saveTestProvider(t, store, upstream.server.URL, "test-model", savedKey)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+
+		body := jsonBody(t, map[string]any{"base_url": upstream.server.URL + "/v2"})
+		response := doRequest(t, client, http.MethodPost, modelsEndpoint(server.URL, "p1"), body, adminHeaders(server.URL, csrf))
+		if response.Status != http.StatusOK {
+			t.Fatalf("fallback key models = %d body=%s", response.Status, response.Body)
+		}
+		stats := upstream.stats()
+		if stats.hits != 1 || stats.path != "/v2/models" || stats.auth != "Bearer "+savedKey {
+			t.Fatalf("fallback key upstream request = %+v", stats)
+		}
+	})
+
+	t.Run("explicit empty api_key clears authorization", func(t *testing.T) {
+		savedKey := "sk-models-saved-cleared-55555"
+		upstream := newModelsUpstream(t)
+		upstream.configure(http.StatusOK, `{"data":[{"id":"no-auth-model"}]}`)
+		store := newTestStore(t, true)
+		saveTestProvider(t, store, upstream.server.URL, "test-model", savedKey)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+
+		body := jsonBody(t, map[string]any{"api_key": ""})
+		response := doRequest(t, client, http.MethodPost, modelsEndpoint(server.URL, "p1"), body, adminHeaders(server.URL, csrf))
+		if response.Status != http.StatusOK {
+			t.Fatalf("empty key models = %d body=%s", response.Status, response.Body)
+		}
+		stats := upstream.stats()
+		if stats.hits != 1 || stats.auth != "" {
+			t.Fatalf("empty key upstream request = %+v", stats)
+		}
+	})
+
+	t.Run("invalid draft base url rejected without upstream call", func(t *testing.T) {
+		draftKey := "sk-models-invalid-url-key-66666"
+		upstream := newModelsUpstream(t)
+		upstream.configure(http.StatusOK, `{"data":[{"id":"m"}]}`)
+		store := newTestStore(t, false)
+		before := readModelsStoreState(t, store)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+
+		for _, base := range []string{"https://127.0.0.1/v1", "https://user:cred@example.com/v1"} {
+			body := jsonBody(t, map[string]any{
+				"base_url": base,
+				"api_key":  draftKey,
+			})
+			response := doRequest(t, client, http.MethodPost, modelsEndpoint(server.URL, "draft-new"), body, adminHeaders(server.URL, csrf))
+			assertAPIError(t, response, http.StatusBadRequest, "INVALID_CONFIG", "validation")
+			text := string(response.Body)
+			for _, forbidden := range []string{draftKey, base, "cred@"} {
+				if strings.Contains(text, forbidden) {
+					t.Fatalf("validation response leaked %q: %s", forbidden, text)
+				}
+			}
+		}
+		if stats := upstream.stats(); stats.hits != 0 {
+			t.Fatalf("invalid draft base contacted upstream: %+v", stats)
+		}
+		assertModelsStoreUnchanged(t, store, before)
+	})
+
+	t.Run("invalid draft timeout rejected without upstream call", func(t *testing.T) {
+		upstream := newModelsUpstream(t)
+		upstream.configure(http.StatusOK, `{"data":[{"id":"m"}]}`)
+		store := newTestStore(t, true)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+
+		for _, timeoutMS := range []int{provider.MinTimeoutMS - 1, provider.MaxTimeoutMS + 1} {
+			body := jsonBody(t, map[string]any{
+				"base_url":   upstream.server.URL + "/v1",
+				"timeout_ms": timeoutMS,
+			})
+			response := doRequest(t, client, http.MethodPost, modelsEndpoint(server.URL, "draft-new"), body, adminHeaders(server.URL, csrf))
+			assertAPIError(t, response, http.StatusBadRequest, "INVALID_CONFIG", "validation")
+			if !strings.Contains(string(response.Body), "timeout_ms") {
+				t.Fatalf("timeout problem missing: %s", response.Body)
+			}
+		}
+		if stats := upstream.stats(); stats.hits != 0 {
+			t.Fatalf("invalid draft timeout contacted upstream: %+v", stats)
+		}
+	})
+
+	t.Run("draft timeout is still capped by handler timeout", func(t *testing.T) {
+		upstream := newModelsUpstream(t)
+		upstream.configureSlow(http.StatusOK, `{"data":[]}`, 300*time.Millisecond)
+		store := newTestStore(t, true)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{ProviderModelsTimeout: 50 * time.Millisecond})
+
+		body := jsonBody(t, map[string]any{
+			"base_url":   upstream.server.URL + "/v1",
+			"timeout_ms": 60000,
+		})
+		response := doRequest(t, client, http.MethodPost, modelsEndpoint(server.URL, "draft-new"), body, adminHeaders(server.URL, csrf))
+		assertAPIError(t, response, http.StatusGatewayTimeout, "MODELS_FETCH_FAILED", "timeout")
+	})
+
+	t.Run("draft key echoed in model id is suppressed", func(t *testing.T) {
+		draftKey := "sk-models-draft-echo-77777"
+		upstream := newModelsUpstream(t)
+		upstream.configure(http.StatusOK, jsonBody(t, map[string]any{"data": []map[string]any{
+			{"id": "prefix-" + draftKey + "-suffix"},
+			{"id": draftKey},
+			{"id": "clean-model"},
+		}}))
+		store := newTestStore(t, true)
+		before := readModelsStoreState(t, store)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+
+		body := jsonBody(t, map[string]any{
+			"base_url": upstream.server.URL + "/v1",
+			"api_key":  draftKey,
+		})
+		response := doRequest(t, client, http.MethodPost, modelsEndpoint(server.URL, "draft-new"), body, adminHeaders(server.URL, csrf))
+		if response.Status != http.StatusOK {
+			t.Fatalf("echo models = %d body=%s", response.Status, response.Body)
+		}
+		var result ProviderModelsResponse
+		if err := json.Unmarshal(response.Body, &result); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(result.Models) != 1 || result.Models[0] != "clean-model" || strings.Contains(string(response.Body), draftKey) {
+			t.Fatalf("echoed key not suppressed: %s", response.Body)
+		}
+		assertModelsStoreUnchanged(t, store, before)
+	})
+
+	t.Run("unknown provider without draft base url stays 404", func(t *testing.T) {
+		upstream := newModelsUpstream(t)
+		store := newTestStore(t, true)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+		for _, body := range []string{`{}`, `{"api_key":"sk-only-key"}`, `{"base_url":"  "}`} {
+			response := doRequest(t, client, http.MethodPost, modelsEndpoint(server.URL, "missing"), body, adminHeaders(server.URL, csrf))
+			assertAPIError(t, response, http.StatusNotFound, "PROVIDER_NOT_FOUND", "not_found")
+		}
+		if stats := upstream.stats(); stats.hits != 0 {
+			t.Fatalf("unknown provider contacted upstream: %+v", stats)
+		}
+	})
+}
+
 func TestProviderModelsNoKeyProvider(t *testing.T) {
 	upstream := newModelsUpstream(t)
 	upstream.configure(http.StatusOK, `{"data":[{"id":"local-model"}]}`)
@@ -354,6 +584,8 @@ func TestProviderModelsUpstreamFailureClassification(t *testing.T) {
 	}
 	if got := logs.String(); strings.Contains(got, apiKey) || strings.Contains(got, "upstream-secret-body") {
 		t.Fatalf("failure paths leaked secrets to logs: %s", got)
+	} else if !strings.Contains(got, "provider models fetch failed") || strings.Contains(got, "http://") {
+		t.Fatalf("failure log missing safe summary or leaked URL: %s", got)
 	}
 }
 

@@ -503,3 +503,37 @@ func TestSnapshotViewMarshalCopiesAndSanitize(t *testing.T) {
 		t.Fatalf("logging.AddSecret did not scrub provider key: %s", logged.String())
 	}
 }
+
+func TestSafeNameHint(t *testing.T) {
+	cases := map[string]string{
+		"":                      "",
+		"   ":                   "",
+		"Private":               "Private",
+		"Bad\nName\t\x00Ok":     "BadNameOk",
+		strings.Repeat("长", 50): strings.Repeat("长", 40),
+	}
+	for input, want := range cases {
+		if got := SafeNameHint(input); got != want {
+			t.Fatalf("SafeNameHint(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestValidateConfigProblemsIncludeSafeNameHints(t *testing.T) {
+	cfg := baseConfig()
+	NormalizeConfig(&cfg, testNow())
+	cfg.Providers[0].Model = ""
+	cfg.Providers[0].Name = "Bad\nProvider"
+	err := ValidateConfig(cfg, ValidateOptions{})
+	var validationErr *ValidationError
+	if !errors.As(err, &validationErr) {
+		t.Fatalf("expected *ValidationError, got %v", err)
+	}
+	joined := strings.Join(validationErr.Problems, "\n")
+	if !strings.Contains(joined, "providers[0] (BadProvider).model is required") {
+		t.Fatalf("name hint missing: %s", joined)
+	}
+	if strings.Contains(joined, "Bad\nProvider") {
+		t.Fatalf("control characters leaked into problems: %q", joined)
+	}
+}

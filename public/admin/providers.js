@@ -300,6 +300,24 @@ function modelFetchError(res, info) {
       retryAfter: wait > 0 ? wait : 0,
     };
   }
+  const problems = Array.isArray(info.problems)
+    ? info.problems.filter((item) => typeof item === 'string' && item.trim() !== '')
+    : [];
+  if (problems.length) {
+    return {
+      message: `拉取模型失败：${problems.join('；')}`,
+      code: info.code,
+      category: info.category,
+      problems,
+    };
+  }
+  if (info.code === 'INVALID_CONFIG' || info.code === 'INVALID_REQUEST') {
+    return {
+      message: `拉取模型失败：${info.message || '请求参数无效'}（${info.code}）`,
+      code: info.code,
+      category: info.category,
+    };
+  }
   if (info.code === 'MODELS_FETCH_FAILED') {
     const category = info.category || 'error';
     return {
@@ -314,6 +332,40 @@ function modelFetchError(res, info) {
     code: info.code,
     category: info.category,
   };
+}
+
+function draftAPIKeyForProvider(providerId) {
+  const pending = state.pendingKeys.get(providerId);
+  if (typeof pending === 'string' && pending !== '') return pending;
+  if (state.clearKeys.has(providerId)) return '';
+  return undefined;
+}
+
+function providerDraftBody(provider, extra = {}) {
+  const body = {
+    base_url: provider.base_url,
+    timeout_ms: Number(provider.timeout_ms),
+    ...extra,
+  };
+  const apiKey = draftAPIKeyForProvider(provider.id);
+  if (apiKey !== undefined) body.api_key = apiKey;
+  return body;
+}
+
+function refreshModelField(providerId) {
+  const provider = providerById(providerId);
+  if (!provider) return;
+  const current = refs.ui?.modelField;
+  if (!current || !current.isConnected) return;
+  if (state.selected.type !== 'provider' || state.selected.id !== providerId) return;
+  const replacement = renderModelField(provider);
+  current.replaceWith(replacement);
+  refs.ui.modelField = replacement;
+}
+
+function invalidateModelFetchForEdit(providerId) {
+  invalidateModelFetch();
+  refreshModelField(providerId);
 }
 
 function draftEffectiveChain() {
@@ -890,10 +942,10 @@ function invalidateProviderTest() {
 function connectionFeedbackState(providerId) {
   const result = state.providerTestResult;
   if (!result || result.providerId !== providerId) {
-    return { tone: 'idle', text: '连接状态：未测试（测试使用已保存配置）' };
+    return { tone: 'idle', text: '连接状态：未测试（测试使用当前表单填写的配置）' };
   }
   if (result.busy) {
-    return { tone: 'warn', text: '连接状态：正在测试已保存的 Provider…' };
+    return { tone: 'warn', text: '连接状态：正在测试当前表单配置的 Provider…' };
   }
   if (result.error) {
     return { tone: 'fail', text: `连接请求失败：${result.error.message}` };
@@ -1011,6 +1063,7 @@ function renderKeyBox(provider) {
         }
         updateKeyStatus();
         resetProviderTestForEdit(provider.id);
+        invalidateModelFetchForEdit(provider.id);
         refreshDirtyUI();
       },
     });
@@ -1025,6 +1078,7 @@ function renderKeyBox(provider) {
     }
     updateKeyStatus();
     resetProviderTestForEdit(provider.id);
+    invalidateModelFetchForEdit(provider.id);
     refreshDirtyUI();
   });
   updateKeyStatus();
@@ -1064,7 +1118,7 @@ function renderProviderTestCard(provider) {
     h('div', { class: 'card-head' },
       h('div', {},
         h('h2', { text: '测试' }),
-        h('p', { text: '单 Provider 测试使用已保存的配置与该 Provider 的密钥；连接字段变更后会清除旧结果。' }),
+        h('p', { text: '单 Provider 测试使用当前表单填写的 Base URL、API Key、模型与超时（未保存也可测试）；确认测试通过后再保存。连接字段变更后会清除旧结果。' }),
       ),
     ),
     h('div', { class: 'test-form-row' },
@@ -1096,7 +1150,7 @@ function renderProviderTestResult(container, providerId) {
   container.hidden = false;
   if (result.busy) {
     container.classList.add('warn');
-    container.textContent = '正在测试已保存的 Provider…';
+    container.textContent = '正在测试当前表单配置的 Provider…';
     return;
   }
   if (result.error) {
@@ -1137,11 +1191,11 @@ function refreshProviderControls() {
   if (!provider) return;
   const dirty = providerHasUnsavedChanges(provider);
   controls.hint.textContent = dirty
-    ? '先保存再拉取：模型拉取使用已保存的 Provider 配置。'
-    : '可手动输入模型名，或拉取已保存配置的模型列表后选择。';
+    ? '当前有未保存更改：将使用表单填写的 Base URL / API Key / 超时拉取模型；确认测试通过后再保存。'
+    : '可手动输入模型名，或拉取当前配置的模型列表后选择。';
   controls.hint.classList.toggle('hint-warn', dirty);
-  controls.button.disabled = dirty || controls.loading;
-  controls.button.title = dirty ? '先保存再拉取' : '';
+  controls.button.disabled = controls.loading;
+  controls.button.title = dirty ? '使用当前表单填写的配置拉取模型（尚未保存）' : '';
   for (const entry of controls.optionButtons) {
     const selected = entry.model === provider.model;
     entry.option.setAttribute('aria-selected', selected ? 'true' : 'false');
@@ -1152,16 +1206,17 @@ function refreshProviderControls() {
 async function fetchProviderModels(providerId) {
   if (!refs.ui) return;
   const provider = providerById(providerId);
-  if (!provider || providerHasUnsavedChanges(provider)) return;
+  if (!provider) return;
   if (state.modelFetch.providerId === providerId && state.modelFetch.status === 'loading') return;
   const requestCSRF = state.session.csrf;
+  const requestBody = providerDraftBody(provider);
   state.modelFetchToken += 1;
   const token = state.modelFetchToken;
   state.modelFetch = { providerId, status: 'loading', models: [], query: '', error: null, latencyMs: 0 };
   renderEditor();
   const res = await requestJSON(`${API.providers}/${encodeURIComponent(providerId)}/models`, {
     method: 'POST',
-    body: {},
+    body: requestBody,
   });
   const isCurrent = token === state.modelFetchToken
     && state.selected.type === 'provider'
@@ -1308,18 +1363,18 @@ function renderModelField(provider) {
 
   const retry = fetchState.status === 'error' || fetchState.status === 'empty';
   fetchButton.textContent = loading ? '拉取中…' : (retry ? '重试' : '拉取模型');
-  fetchButton.disabled = loading || dirty;
-  fetchButton.title = dirty ? '先保存再拉取' : '';
+  fetchButton.disabled = loading;
+  fetchButton.title = dirty ? '使用当前表单填写的配置拉取模型（尚未保存）' : '';
   fetchButton.setAttribute('aria-busy', loading ? 'true' : 'false');
   fetchButton.setAttribute('data-state', fetchState.status);
   hint.textContent = dirty
-    ? '先保存再拉取：模型拉取使用已保存的 Provider 配置。'
-    : '可手动输入模型名，或拉取已保存配置的模型列表后选择。';
+    ? '当前有未保存更改：将使用表单填写的 Base URL / API Key / 超时拉取模型；确认测试通过后再保存。'
+    : '可手动输入模型名，或拉取当前配置的模型列表后选择。';
   hint.classList.toggle('hint-warn', dirty);
   if (loading) {
     feedback.hidden = false;
     feedback.classList.add('warn');
-    feedback.textContent = '正在从已保存配置拉取模型…';
+    feedback.textContent = '正在使用当前表单填写配置拉取模型…';
   } else if (fetchState.status === 'error') {
     feedback.hidden = false;
     feedback.classList.add('error');
@@ -1340,13 +1395,15 @@ function renderModelField(provider) {
     loading,
     optionButtons,
   };
-  return h('div', { class: 'field field-wide model-field' },
+  const modelField = h('div', { class: 'field field-wide model-field', attrs: { 'data-testid': 'model-field' } },
     h('label', { class: 'field-label', attrs: { for: 'provider-model' }, text: '模型' }),
     h('div', { class: 'model-row' }, modelInput, fetchButton),
     hint,
     feedback,
     picker,
   );
+  refs.ui.modelField = modelField;
+  return modelField;
 }
 
 function renderProviderEditor(provider) {
@@ -1381,6 +1438,7 @@ function renderProviderEditor(provider) {
   baseInput.addEventListener('input', () => {
     provider.base_url = baseInput.value;
     resetProviderTestForEdit(provider.id);
+    invalidateModelFetchForEdit(provider.id);
     refreshDirtyUI();
   });
 
@@ -1392,6 +1450,7 @@ function renderProviderEditor(provider) {
   timeoutInput.addEventListener('input', () => {
     provider.timeout_ms = timeoutInput.value === '' ? 0 : Number(timeoutInput.value);
     resetProviderTestForEdit(provider.id);
+    invalidateModelFetchForEdit(provider.id);
     refreshDirtyUI();
   });
 
@@ -1425,7 +1484,7 @@ function renderProviderEditor(provider) {
   const connectionFeedback = h('div', {
     class: 'connection-feedback idle',
     attrs: { 'data-testid': 'connection-feedback', role: 'status', 'aria-live': 'polite' },
-    text: '连接状态：未测试（测试使用已保存配置）',
+    text: '连接状态：未测试（测试使用当前表单填写的配置）',
   });
 
   const card = h('section', {
@@ -1465,14 +1524,14 @@ function renderProviderEditor(provider) {
         h('p', { class: 'hint', text: metaBits.join(' · ') }),
       ),
     ),
-    editorSection('连接', 'Base URL 与只写 API Key；连接测试与模型拉取都使用已保存配置。',
+    editorSection('连接', 'Base URL 与只写 API Key；连接测试与模型拉取使用当前表单填写的配置，确认测试通过后再保存。',
       h('div', { class: 'form-grid' },
         field('Base URL', baseInput, '必须为 HTTPS；本地/内网地址需服务端显式允许', true),
       ),
       renderKeyBox(provider),
       connectionFeedback,
     ),
-    editorSection('模型', '手动输入模型名，或拉取已保存 Provider 的模型列表后搜索选择。',
+    editorSection('模型', '手动输入模型名，或使用当前表单填写的配置拉取模型列表后搜索选择。',
       renderModelField(provider),
     ),
     editorSection('高级', '超时、重试次数与采样温度。',
@@ -1633,6 +1692,7 @@ function renderEditor() {
   refs.ui.providerTestInput = null;
   refs.ui.providerTestResult = null;
   refs.ui.providerEditorControls = null;
+  refs.ui.modelField = null;
   refs.ui.connectionFeedback = null;
   refs.ui.connectionFeedbackProviderId = '';
 
@@ -1989,6 +2049,10 @@ async function runProviderTest(providerId) {
   if (!provider) return;
   const text = String(state.providerTestText || '').trim() || 'Hello';
   const requestCSRF = state.session.csrf;
+  const requestBody = providerDraftBody(provider, {
+    text,
+    model: provider.model,
+  });
   const token = state.providerTestToken + 1;
   state.providerTestToken = token;
   state.providerBusyId = providerId;
@@ -2002,7 +2066,7 @@ async function runProviderTest(providerId) {
   renderProviderTestResult(resultContainer, providerId);
   const res = await requestJSON(`${API.providers}/${encodeURIComponent(providerId)}/test`, {
     method: 'POST',
-    body: { text },
+    body: requestBody,
   });
   const isCurrent = token === state.providerTestToken
     && state.selected.type === 'provider'

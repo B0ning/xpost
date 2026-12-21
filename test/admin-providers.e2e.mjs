@@ -1,8 +1,8 @@
 // AI Provider 管理页面 E2E：Go xpostd + 临时加密 ProviderStore + 本地 mock Provider。
 // 覆盖未认证/404/限流、登录、Provider/分组 CRUD/排序/启停、只写密钥、单 Provider/
 // 整链测试、模型拉取状态机（成功/空/401/429/5xx/畸形/超时/重试/搜索选择/手动输入/
-// 未保存禁用/旧响应丢弃/429 Retry-After）、版本冲突、退出失效、PC 1440 与手机 390
-// 布局、无公开入口与密钥/上游正文泄漏检查。
+// 未保存草稿直连拉取/测试、连接字段编辑失效、旧响应丢弃/429 Retry-After）、版本冲突、
+// 退出失效、PC 1440 与手机 390 布局、无公开入口与密钥/上游正文泄漏检查。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -39,6 +39,7 @@ if (!executablePath) {
 const adminPassword = 'e2e-admin-pass-2026';
 const seedKey = 'sk-e2e-legacy-seed-7f3a1b';
 const providerKey = 'sk-e2e-provider-new-91c4d2';
+const draftOverrideKey = 'sk-e2e-draft-override-31d7a9';
 const storeKey = Buffer.alloc(32, 11).toString('base64');
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xpost-admin-e2e-'));
 const serverBin = path.join(tempDir, process.platform === 'win32' ? 'xpostd.exe' : 'xpostd');
@@ -86,6 +87,7 @@ function startProviderMock(expectedKey) {
           method: req.method,
           path: req.url,
           model: payload?.model ?? '',
+          authorization,
           authorized: authorization === `Bearer ${expectedKey}`,
           hasAuthHeader: authorization.startsWith('Bearer '),
           slow,
@@ -121,7 +123,7 @@ function startProviderMock(expectedKey) {
           }
           return;
         }
-        if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
+        if (req.method !== 'POST' || !String(req.url || '').endsWith('/chat/completions')) {
           res.writeHead(404, { 'content-type': 'application/json' });
           res.end('{"error":"not found"}');
           return;
@@ -401,20 +403,73 @@ try {
     assert.ok(!legacyPayload.text.includes(seedKey));
     assert.ok(!legacyPayload.text.includes('"api_key"'));
 
-    // 新增 Provider A（写密钥）。
+    // 新增 Provider A（写密钥）：model 留空，先用未保存草稿拉取模型、选模型并测试，再保存。
     await page.click('[data-testid="add-provider-btn"]');
     await page.locator('[data-testid="provider-editor"]').waitFor({ state: 'visible' });
     await page.fill('[data-testid="provider-name"]', 'E2E Provider A');
     await page.fill('[data-testid="provider-base-url"]', `${providerMock.base}/v1`);
-    await page.fill('[data-testid="provider-model"]', 'ok-model');
     await page.fill('[data-testid="provider-timeout"]', '5000');
     await page.fill('[data-testid="provider-attempts"]', '2');
     await page.fill('[data-testid="provider-temperature"]', '0.2');
     await page.fill('[data-testid="provider-api-key"]', providerKey);
     await waitContains(page, '[data-testid="save-status"]', '有未保存更改');
-    assert.equal(await page.locator('[data-testid="fetch-models-btn"]').isDisabled(), true);
-    assert.ok((await page.locator('[data-testid="fetch-models-hint"]').innerText()).includes('先保存再拉取'));
+    assert.equal(await page.locator('[data-testid="fetch-models-btn"]').isDisabled(), false);
+    assert.equal(await page.locator('[data-testid="test-provider-btn"]').isDisabled(), false);
+    const draftHint = await page.locator('[data-testid="fetch-models-hint"]').innerText();
+    assert.ok(!draftHint.includes('先保存再拉取'), `未保存提示不应要求先保存: ${draftHint}`);
+    assert.ok(draftHint.includes('当前表单') || draftHint.includes('未保存'), `缺少草稿说明: ${draftHint}`);
+    assert.ok((await page.locator('[data-testid="provider-test-card"]').innerText()).includes('当前表单'));
+
+    // 换用独立配额，验证未保存新 Provider 的草稿 base_url / api_key / timeout。
+    await page.setExtraHTTPHeaders({ 'X-Forwarded-For': '203.0.113.40' });
+    const draftModelsResponsePromise = page.waitForResponse((response) => (
+      response.url().includes('/admin/api/providers/') && response.url().endsWith('/models')
+      && response.request().method() === 'POST'
+    ));
+    await page.click('[data-testid="fetch-models-btn"]');
+    const draftModelsResponse = await draftModelsResponsePromise;
+    assert.equal(draftModelsResponse.status(), 200);
+    const draftModelsData = JSON.parse(await draftModelsResponse.text());
+    assert.equal(draftModelsData.count, 4);
+    assert.ok(!JSON.stringify(draftModelsData).includes(providerKey));
+    const draftModelsBody = JSON.parse(draftModelsResponse.request().postData());
+    assert.equal(draftModelsBody.base_url, `${providerMock.base}/v1`);
+    assert.equal(draftModelsBody.api_key, providerKey);
+    assert.equal(draftModelsBody.timeout_ms, 5000);
+    assert.ok(!Object.prototype.hasOwnProperty.call(draftModelsBody, 'model'));
+    const draftModelsCall = providerMock.requests.filter((item) => item.isModels).at(-1);
+    assert.ok(draftModelsCall && draftModelsCall.path === '/v1/models', '未保存新 Provider 应使用草稿 Base URL 拉取模型');
+    assert.equal(draftModelsCall.authorization, `Bearer ${providerKey}`);
+    await page.locator('[data-testid="model-list"]').waitFor({ state: 'visible' });
+    await page.locator('[data-testid="model-option"][data-model="ok-model"]').click();
+    assert.equal(await page.locator('[data-testid="provider-model"]').inputValue(), 'ok-model');
+    await waitContains(page, '[data-testid="save-status"]', '有未保存更改');
+    assert.equal(await page.locator('[data-testid="fetch-models-btn"]').isDisabled(), false);
+
+    const draftTestResponsePromise = page.waitForResponse((response) => (
+      response.url().includes('/admin/api/providers/') && response.url().endsWith('/test')
+      && response.request().method() === 'POST'
+    ));
+    await page.click('[data-testid="test-provider-btn"]');
+    const draftTestResponse = await draftTestResponsePromise;
+    assert.equal(draftTestResponse.status(), 200);
+    const draftTestData = JSON.parse(await draftTestResponse.text());
+    assert.equal(draftTestData.ok, true);
+    assert.equal(draftTestData.model, 'ok-model');
+    const draftTestBody = JSON.parse(draftTestResponse.request().postData());
+    assert.equal(draftTestBody.base_url, `${providerMock.base}/v1`);
+    assert.equal(draftTestBody.model, 'ok-model');
+    assert.equal(draftTestBody.timeout_ms, 5000);
+    assert.equal(draftTestBody.api_key, providerKey);
+    assert.equal(draftTestBody.text, 'Hello');
+    await waitContains(page, '[data-testid="provider-test-result"]', '测试通过');
+    await waitContains(page, '[data-testid="connection-feedback"]', '连接正常');
+    const draftTestCall = providerMock.requests.filter((item) => item.model === 'ok-model').at(-1);
+    assert.ok(draftTestCall && draftTestCall.path === '/v1/chat/completions', '未保存测试应使用草稿 Base URL/模型');
+    assert.equal(draftTestCall.authorization, `Bearer ${providerKey}`);
+
     await saveAndWait(page, 1);
+    await page.setExtraHTTPHeaders({});
     assert.equal(await page.locator('[data-testid="fetch-models-btn"]').isDisabled(), false);
     assert.ok((await page.locator('[data-testid="fetch-models-hint"]').innerText()).includes('可手动输入'));
     assert.equal(await page.locator('#provider-api-key').inputValue(), '');
@@ -564,6 +619,10 @@ try {
     assert.equal(await page.locator('[data-testid="model-option"][aria-selected="true"]').getAttribute('data-model'), 'ok-model');
     const modelsCall = providerMock.requests.filter((item) => item.isModels).at(-1);
     assert.ok(modelsCall && modelsCall.path === '/v1/models' && modelsCall.authorized === true, '模型拉取应使用已保存密钥访问 /v1/models');
+    const savedModelsBody = JSON.parse(modelsResponse.request().postData());
+    assert.equal(savedModelsBody.base_url, `${providerMock.base}/v1`);
+    assert.equal(savedModelsBody.timeout_ms, 5000);
+    assert.ok(!Object.prototype.hasOwnProperty.call(savedModelsBody, 'api_key'), '未修改密钥时不应在拉取请求中发送 api_key');
 
     // Combobox 搜索过滤、选中写回 provider.model 并标记未保存。
     await page.fill('[data-testid="model-search"]', 'deep');
@@ -571,13 +630,17 @@ try {
     await page.locator('[data-testid="model-option"]:visible').click();
     assert.equal(await page.locator('[data-testid="provider-model"]').inputValue(), 'deepseek-chat');
     await waitContains(page, '[data-testid="save-status"]', '有未保存更改');
-    assert.equal(await page.locator('[data-testid="fetch-models-btn"]').isDisabled(), true);
-    assert.ok((await page.locator('[data-testid="fetch-models-hint"]').innerText()).includes('先保存再拉取'));
+    assert.equal(await page.locator('[data-testid="fetch-models-btn"]').isDisabled(), false);
+    assert.equal(await page.locator('[data-testid="test-provider-btn"]').isDisabled(), false);
+    const dirtyModelsHint = await page.locator('[data-testid="fetch-models-hint"]').innerText();
+    assert.ok(!dirtyModelsHint.includes('先保存'), `未保存时不应提示先保存: ${dirtyModelsHint}`);
+    assert.ok(dirtyModelsHint.includes('当前表单') || dirtyModelsHint.includes('未保存'), `缺少草稿说明: ${dirtyModelsHint}`);
     assert.equal(await page.locator('[data-testid="model-option"][aria-selected="true"]').getAttribute('data-model'), 'deepseek-chat');
-    // 仍支持手动输入自定义模型名。
+    // 仍支持手动输入自定义模型名；模型字段本身变化不销毁模型列表。
     await page.fill('[data-testid="provider-model"]', 'custom-model-x');
     assert.equal(await page.locator('[data-testid="provider-model"]').inputValue(), 'custom-model-x');
-    assert.equal(await page.locator('[data-testid="fetch-models-btn"]').isDisabled(), true);
+    assert.equal(await page.locator('[data-testid="fetch-models-btn"]').isDisabled(), false);
+    assert.equal(await page.locator('[data-testid="model-list"]').isVisible(), true);
     assert.ok((await page.locator('[data-testid="sidebar-tree"] [data-action="select-provider"]').filter({ hasText: 'E2E Provider A2' }).first().innerText()).includes('custom-model-x'));
 
     // 空列表。
@@ -658,7 +721,7 @@ try {
       const btn = document.querySelector('[data-testid="fetch-models-btn"]');
       return Boolean(btn && btn.disabled && btn.textContent.includes('拉取中'));
     });
-    assert.ok((await page.locator('[data-testid="model-fetch-feedback"]').innerText()).includes('正在从已保存配置拉取模型'));
+    assert.ok((await page.locator('[data-testid="model-fetch-feedback"]').innerText()).includes('正在使用当前表单填写配置拉取模型'));
     const timeoutModelsResponse = await timeoutResponsePromise;
     assert.equal(timeoutModelsResponse.status(), 504);
     const timeoutModelsData = JSON.parse(await timeoutModelsResponse.text());
@@ -702,6 +765,125 @@ try {
     await page.locator('[data-testid="model-list"]').waitFor({ state: 'visible' });
     assert.ok((await page.locator('[data-testid="model-list"]').innerText()).includes('deepseek-chat'));
     assert.equal(await page.locator('[data-testid="fetch-models-btn"]').textContent(), '拉取模型');
+
+    // 已保存 Provider 修改 Base URL 与 API Key：未保存直接拉取/测试使用草稿值；编辑连接字段清空旧结果。
+    await page.setExtraHTTPHeaders({ 'X-Forwarded-For': '203.0.113.44' });
+    await page.fill('[data-testid="provider-base-url"]', `${providerMock.base}/draft-v1`);
+    await page.fill('[data-testid="provider-timeout"]', '6000');
+    await page.fill('[data-testid="provider-api-key"]', draftOverrideKey);
+    await page.fill('[data-testid="provider-model"]', 'ok-model');
+    await waitContains(page, '[data-testid="save-status"]', '有未保存更改');
+    assert.equal(await page.locator('[data-testid="fetch-models-btn"]').isDisabled(), false);
+    assert.equal(await page.locator('[data-testid="test-provider-btn"]').isDisabled(), false);
+    const [overrideModelsResponse] = await Promise.all([
+      page.waitForResponse(modelResponseMatcher),
+      page.click('[data-testid="fetch-models-btn"]'),
+    ]);
+    assert.equal(overrideModelsResponse.status(), 200);
+    const overrideModelsBody = JSON.parse(overrideModelsResponse.request().postData());
+    assert.equal(overrideModelsBody.base_url, `${providerMock.base}/draft-v1`);
+    assert.equal(overrideModelsBody.api_key, draftOverrideKey);
+    assert.equal(overrideModelsBody.timeout_ms, 6000);
+    const overrideModelsCall = providerMock.requests.filter((item) => item.isModels).at(-1);
+    assert.ok(overrideModelsCall && overrideModelsCall.path === '/draft-v1/models', '已保存 Provider 应使用草稿 Base URL 拉取模型');
+    assert.equal(overrideModelsCall.authorization, `Bearer ${draftOverrideKey}`);
+    await page.locator('[data-testid="model-list"]').waitFor({ state: 'visible' });
+
+    const [overrideTestResponse] = await Promise.all([
+      page.waitForResponse((response) => (
+        response.url().includes('/admin/api/providers/') && response.url().endsWith('/test')
+        && response.request().method() === 'POST'
+      )),
+      page.click('[data-testid="test-provider-btn"]'),
+    ]);
+    assert.equal(overrideTestResponse.status(), 200);
+    const overrideTestData = JSON.parse(await overrideTestResponse.text());
+    assert.equal(overrideTestData.ok, true);
+    assert.equal(overrideTestData.model, 'ok-model');
+    const overrideTestBody = JSON.parse(overrideTestResponse.request().postData());
+    assert.equal(overrideTestBody.base_url, `${providerMock.base}/draft-v1`);
+    assert.equal(overrideTestBody.api_key, draftOverrideKey);
+    assert.equal(overrideTestBody.model, 'ok-model');
+    assert.equal(overrideTestBody.timeout_ms, 6000);
+    await waitContains(page, '[data-testid="provider-test-result"]', '测试通过');
+    const overrideTestCall = providerMock.requests.filter((item) => item.model === 'ok-model').at(-1);
+    assert.ok(overrideTestCall && overrideTestCall.path === '/draft-v1/chat/completions', '已保存 Provider 应使用草稿 Base URL 测试');
+    assert.equal(overrideTestCall.authorization, `Bearer ${draftOverrideKey}`);
+
+    // 编辑 API Key：模型列表结果与测试结果立即失效，输入框保持焦点。
+    await page.fill('[data-testid="provider-api-key"]', `${draftOverrideKey}x`);
+    assert.equal(await page.locator('[data-testid="model-picker"]').count(), 0);
+    assert.equal(await page.locator('[data-testid="model-fetch-feedback"]').isVisible(), false);
+    assert.equal(await page.locator('[data-testid="provider-test-result"]').isVisible(), false);
+    await waitContains(page, '[data-testid="connection-feedback"]', '未测试');
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-testid')), 'provider-api-key');
+
+    // 编辑超时：旧模型列表失效，焦点留在超时输入框。
+    await page.fill('[data-testid="provider-api-key"]', draftOverrideKey);
+    const [refetchModelsResponse] = await Promise.all([
+      page.waitForResponse(modelResponseMatcher),
+      page.click('[data-testid="fetch-models-btn"]'),
+    ]);
+    assert.equal(refetchModelsResponse.status(), 200);
+    await page.locator('[data-testid="model-list"]').waitFor({ state: 'visible' });
+    await page.fill('[data-testid="provider-timeout"]', '7000');
+    assert.equal(await page.locator('[data-testid="model-picker"]').count(), 0);
+    assert.equal(await page.locator('[data-testid="model-fetch-feedback"]').isVisible(), false);
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-testid')), 'provider-timeout');
+
+    // 编辑 Base URL：旧模型列表失效，焦点留在 Base URL 输入框。
+    const [refetchModelsAgain] = await Promise.all([
+      page.waitForResponse(modelResponseMatcher),
+      page.click('[data-testid="fetch-models-btn"]'),
+    ]);
+    assert.equal(refetchModelsAgain.status(), 200);
+    await page.locator('[data-testid="model-list"]').waitFor({ state: 'visible' });
+    await page.fill('[data-testid="provider-base-url"]', `${providerMock.base}/v1`);
+    assert.equal(await page.locator('[data-testid="model-picker"]').count(), 0);
+    assert.equal(await page.locator('[data-testid="model-fetch-feedback"]').isVisible(), false);
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-testid')), 'provider-base-url');
+
+    // 草稿校验失败：模型拉取显示后端 validation problems，测试缺模型也显示明确错误。
+    await page.fill('[data-testid="provider-base-url"]', 'not-a-url');
+    const [invalidModelsResponse] = await Promise.all([
+      page.waitForResponse(modelResponseMatcher),
+      page.click('[data-testid="fetch-models-btn"]'),
+    ]);
+    assert.equal(invalidModelsResponse.status(), 400);
+    const invalidModelsData = JSON.parse(await invalidModelsResponse.text());
+    assert.equal(invalidModelsData.error.code, 'INVALID_CONFIG');
+    assert.ok(invalidModelsData.error.problems.some((item) => item.includes('base_url')), '后端应返回 base_url validation problem');
+    await waitContains(page, '[data-testid="model-fetch-feedback"]', 'base_url');
+    const invalidFeedback = await page.locator('[data-testid="model-fetch-feedback"]').innerText();
+    assert.ok(invalidFeedback.includes('must be an absolute URL'), `模型拉取错误应展示 validation problem: ${invalidFeedback}`);
+    await page.fill('[data-testid="provider-base-url"]', `${providerMock.base}/v1`);
+    await page.fill('[data-testid="provider-model"]', '');
+    const [emptyModelTestResponse] = await Promise.all([
+      page.waitForResponse((response) => (
+        response.url().includes('/admin/api/providers/') && response.url().endsWith('/test')
+        && response.request().method() === 'POST'
+      )),
+      page.click('[data-testid="test-provider-btn"]'),
+    ]);
+    assert.equal(emptyModelTestResponse.status(), 400);
+    const emptyModelTestData = JSON.parse(await emptyModelTestResponse.text());
+    assert.equal(emptyModelTestData.error.code, 'INVALID_CONFIG');
+    await waitContains(page, '[data-testid="provider-test-result"]', 'model is required');
+    const emptyModelResultText = await page.locator('[data-testid="provider-test-result"]').innerText();
+    assert.ok(emptyModelResultText.includes('model is required'), `测试错误应展示 model 必填 problem: ${emptyModelResultText}`);
+
+    // 放弃草稿修改，恢复已保存的 Provider 配置。
+    const [discardResponse] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/admin/api/providers') && response.request().method() === 'GET'),
+      page.click('[data-testid="discard-btn"]'),
+    ]);
+    assert.equal(discardResponse.status(), 200);
+    await waitContains(page, '[data-testid="save-status"]', '已保存');
+    assert.equal(await page.locator('[data-testid="provider-base-url"]').inputValue(), `${providerMock.base}/v1`);
+    assert.equal(await page.locator('[data-testid="provider-api-key"]').inputValue(), '');
+    assert.equal(await page.locator('[data-testid="model-picker"]').count(), 0);
+    assert.ok(!(await page.content()).includes(draftOverrideKey));
+    await page.setExtraHTTPHeaders({ 'X-Forwarded-For': '203.0.113.42' });
 
     // PC 1440 双栏、无横向溢出、固定保存条（模型选择器展开时同样适用）。
     await page.evaluate(() => window.scrollTo(0, 0));
@@ -923,6 +1105,24 @@ try {
     await selectProvider(page, 'E2E Provider A2');
     await page.click('[data-testid="clear-key-btn"]');
     await waitContains(page, '[data-testid="key-status"]', '保存后清除');
+    await page.setExtraHTTPHeaders({ 'X-Forwarded-For': '203.0.113.45' });
+    const [clearedModelsResponse] = await Promise.all([
+      page.waitForResponse((response) => (
+        response.url().includes('/admin/api/providers/') && response.url().endsWith('/models')
+        && response.request().method() === 'POST'
+      )),
+      page.click('[data-testid="fetch-models-btn"]'),
+    ]);
+    assert.equal(clearedModelsResponse.status(), 200);
+    const clearedModelsBody = JSON.parse(clearedModelsResponse.request().postData());
+    assert.equal(clearedModelsBody.api_key, '');
+    assert.equal(clearedModelsBody.base_url, `${providerMock.base}/v1`);
+    assert.equal(clearedModelsBody.timeout_ms, 5000);
+    const clearedModelsCall = providerMock.requests.filter((item) => item.isModels).at(-1);
+    assert.ok(clearedModelsCall && clearedModelsCall.path === '/v1/models');
+    assert.equal(clearedModelsCall.authorization, '');
+    assert.equal(clearedModelsCall.hasAuthHeader, false);
+    await page.setExtraHTTPHeaders({});
     await saveAndWait(page, 16);
     assert.equal(await page.locator('[data-testid="clear-key-btn"]').count(), 0);
     await waitContains(page, '[data-testid="key-status"]', '未配置');
@@ -1262,24 +1462,47 @@ try {
     for (const response of capturedResponses) {
       assert.ok(!response.text.includes(seedKey), `响应泄漏旧密钥: ${response.url}`);
       assert.ok(!response.text.includes(providerKey), `响应泄漏新密钥: ${response.url}`);
+      assert.ok(!response.text.includes(draftOverrideKey), `响应泄漏草稿密钥: ${response.url}`);
       assert.ok(!response.text.includes('upstream-secret-body'), `响应泄漏上游失败响应: ${response.url}`);
       assert.ok(!response.text.includes('upstream-models-secret-body'), `响应泄漏模型上游失败响应: ${response.url}`);
     }
     for (const request of capturedRequests) {
-      assert.ok(!request.url.includes(seedKey) && !request.url.includes(providerKey), 'URL 不应包含密钥');
+      assert.ok(!request.url.includes(seedKey) && !request.url.includes(providerKey) && !request.url.includes(draftOverrideKey), 'URL 不应包含密钥');
       assert.ok(!request.body.includes(seedKey), '旧密钥不应出现在任何请求体');
     }
     const keyBearingRequests = capturedRequests.filter((item) => item.body.includes(providerKey));
-    assert.equal(keyBearingRequests.length, 1, '新密钥只应通过首次保存 PUT 写入一次');
-    assert.equal(keyBearingRequests[0].method, 'PUT');
-    assert.ok(keyBearingRequests[0].url.endsWith('/admin/api/providers'));
+    assert.equal(keyBearingRequests.length, 3, '新密钥只应通过未保存拉取/测试与首次保存 PUT 发送');
+    const keyBearingKinds = keyBearingRequests.map((item) => {
+      if (item.method === 'PUT' && item.url.endsWith('/admin/api/providers')) return 'PUT save';
+      if (item.method === 'POST' && item.url.endsWith('/models')) return 'POST models';
+      if (item.method === 'POST' && item.url.endsWith('/test')) return 'POST test';
+      return `${item.method} ${item.url}`;
+    }).sort();
+    assert.deepEqual(keyBearingKinds, ['POST models', 'POST test', 'PUT save']);
+    for (const item of keyBearingRequests) {
+      const input = JSON.parse(item.body);
+      if (item.method === 'PUT') {
+        assert.ok(Array.isArray(input.providers) && input.providers.some((provider) => provider.api_key === providerKey),
+          'PUT 保存应显式发送 provider 的 api_key');
+      } else {
+        assert.equal(input.api_key, providerKey, `密钥仅在显式 api_key 字段发送: ${item.method} ${item.url}`);
+      }
+    }
+    const overrideKeyRequests = capturedRequests.filter((item) => item.body.includes(draftOverrideKey));
+    assert.ok(overrideKeyRequests.length >= 4, '草稿密钥应通过未保存模型拉取与测试请求发送');
+    for (const item of overrideKeyRequests) {
+      assert.equal(item.method, 'POST');
+      assert.ok(item.url.endsWith('/models') || item.url.endsWith('/test'), `草稿密钥不应发送到其他接口: ${item.url}`);
+      assert.equal(JSON.parse(item.body).api_key, draftOverrideKey);
+    }
     for (const line of [...pageErrors, ...consoleLines]) {
-      assert.ok(!line.includes(seedKey) && !line.includes(providerKey), '浏览器日志/错误不应包含密钥');
+      assert.ok(!line.includes(seedKey) && !line.includes(providerKey) && !line.includes(draftOverrideKey), '浏览器日志/错误不应包含密钥');
     }
     assert.deepEqual(pageErrors, []);
     for (const logs of [mainServer.logs(), disabledServer.logs(), unavailableServer.logs()]) {
       assert.ok(!logs.includes(seedKey), '服务端日志泄漏旧密钥');
       assert.ok(!logs.includes(providerKey), '服务端日志泄漏新密钥');
+      assert.ok(!logs.includes(draftOverrideKey), '服务端日志泄漏草稿密钥');
       assert.ok(!logs.includes('upstream-secret-body'), '服务端日志泄漏上游原始响应');
       assert.ok(!logs.includes('upstream-models-secret-body'), '服务端日志泄漏模型上游原始响应');
     }

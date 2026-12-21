@@ -653,3 +653,276 @@ func TestChainTesterInjectionSanitizationAndUnavailable(t *testing.T) {
 		assertAPIError(t, response, http.StatusBadRequest, "INVALID_REQUEST", "request")
 	})
 }
+
+func TestProviderTestDraftFieldsForUnsavedAndSavedProviders(t *testing.T) {
+	t.Run("unsaved provider uses draft base url key and model", func(t *testing.T) {
+		logs := captureLogs(t)
+		draftKey := "sk-test-draft-unsaved-11111"
+		upstream := newTestUpstream(t)
+		store := newTestStore(t, true)
+		before := readModelsStoreState(t, store)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+
+		body := jsonBody(t, map[string]any{
+			"text":       "Hello",
+			"base_url":   upstream.server.URL + "/v1",
+			"api_key":    draftKey,
+			"model":      "draft-model",
+			"timeout_ms": 5000,
+		})
+		response := doRequest(t, client, http.MethodPost,
+			server.URL+"/admin/api/providers/draft-new/test", body, adminHeaders(server.URL, csrf))
+		if response.Status != http.StatusOK {
+			t.Fatalf("draft test = %d body=%s", response.Status, response.Body)
+		}
+		var result ProviderTestResponse
+		if err := json.Unmarshal(response.Body, &result); err != nil {
+			t.Fatalf("decode test: %v", err)
+		}
+		if !result.OK || result.ProviderID != "draft-new" || result.Model != "draft-model" ||
+			result.Code != "OK" || result.Category != "ok" || result.LatencyMS < 0 {
+			t.Fatalf("draft test result = %+v", result)
+		}
+		if strings.Contains(string(response.Body), draftKey) {
+			t.Fatalf("draft test response leaked key: %s", response.Body)
+		}
+		upstream.mu.Lock()
+		if upstream.lastAuth != "Bearer "+draftKey || upstream.lastPath != "/v1/chat/completions" ||
+			upstream.lastModel != "draft-model" || upstream.lastUser != "Hello" {
+			t.Fatalf("draft upstream request wrong auth=%q path=%q model=%q user=%q",
+				upstream.lastAuth, upstream.lastPath, upstream.lastModel, upstream.lastUser)
+		}
+		upstream.mu.Unlock()
+		assertModelsStoreUnchanged(t, store, before)
+		if got := logs.String(); strings.Contains(got, draftKey) || strings.Contains(got, upstream.server.URL) {
+			t.Fatalf("logs leaked key/url: %s", got)
+		}
+	})
+
+	t.Run("saved provider draft base url overrides while key and model fall back", func(t *testing.T) {
+		savedKey := "sk-test-saved-key-22222"
+		oldUpstream := newTestUpstream(t)
+		newUpstream := newTestUpstream(t)
+		store := newTestStore(t, true)
+		saveTestProvider(t, store, oldUpstream.server.URL, "saved-model", savedKey)
+		before := readModelsStoreState(t, store)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+
+		body := jsonBody(t, map[string]any{"base_url": newUpstream.server.URL + "/v1"})
+		response := doRequest(t, client, http.MethodPost,
+			server.URL+"/admin/api/providers/p1/test", body, adminHeaders(server.URL, csrf))
+		if response.Status != http.StatusOK {
+			t.Fatalf("saved draft override test = %d body=%s", response.Status, response.Body)
+		}
+		var result ProviderTestResponse
+		if err := json.Unmarshal(response.Body, &result); err != nil {
+			t.Fatalf("decode test: %v", err)
+		}
+		if !result.OK || result.Model != "saved-model" {
+			t.Fatalf("saved draft override result = %+v", result)
+		}
+		oldUpstream.mu.Lock()
+		oldAuth, oldModel := oldUpstream.lastAuth, oldUpstream.lastModel
+		oldUpstream.mu.Unlock()
+		if oldAuth != "" || oldModel != "" {
+			t.Fatalf("saved upstream was contacted: auth=%q model=%q", oldAuth, oldModel)
+		}
+		newUpstream.mu.Lock()
+		if newUpstream.lastAuth != "Bearer "+savedKey || newUpstream.lastModel != "saved-model" {
+			t.Fatalf("override upstream request wrong auth=%q model=%q", newUpstream.lastAuth, newUpstream.lastModel)
+		}
+		newUpstream.mu.Unlock()
+		assertModelsStoreUnchanged(t, store, before)
+	})
+
+	t.Run("draft model override and empty model validation", func(t *testing.T) {
+		draftKey := "sk-test-draft-model-33333"
+		upstream := newTestUpstream(t)
+		store := newTestStore(t, true)
+		saveTestProvider(t, store, upstream.server.URL, "saved-model", draftKey)
+		before := readModelsStoreState(t, store)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+		testURL := server.URL + "/admin/api/providers/p1/test"
+
+		override := doRequest(t, client, http.MethodPost, testURL,
+			jsonBody(t, map[string]any{"model": "override-model"}), adminHeaders(server.URL, csrf))
+		if override.Status != http.StatusOK {
+			t.Fatalf("draft model override = %d body=%s", override.Status, override.Body)
+		}
+		var result ProviderTestResponse
+		if err := json.Unmarshal(override.Body, &result); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if !result.OK || result.Model != "override-model" {
+			t.Fatalf("draft model override result = %+v", result)
+		}
+		upstream.mu.Lock()
+		if upstream.lastModel != "override-model" {
+			t.Fatalf("upstream model = %q, want override-model", upstream.lastModel)
+		}
+		upstream.mu.Unlock()
+
+		emptySaved := doRequest(t, client, http.MethodPost, testURL,
+			`{"model":""}`, adminHeaders(server.URL, csrf))
+		assertAPIError(t, emptySaved, http.StatusBadRequest, "INVALID_CONFIG", "validation")
+		if !strings.Contains(string(emptySaved.Body), "model is required") {
+			t.Fatalf("empty saved model problem missing: %s", emptySaved.Body)
+		}
+		emptyNew := doRequest(t, client, http.MethodPost,
+			server.URL+"/admin/api/providers/draft-new/test",
+			jsonBody(t, map[string]any{"base_url": upstream.server.URL + "/v1", "api_key": draftKey}),
+			adminHeaders(server.URL, csrf))
+		assertAPIError(t, emptyNew, http.StatusBadRequest, "INVALID_CONFIG", "validation")
+		if !strings.Contains(string(emptyNew.Body), "model is required") {
+			t.Fatalf("empty new model problem missing: %s", emptyNew.Body)
+		}
+		assertModelsStoreUnchanged(t, store, before)
+	})
+
+	t.Run("draft model equals key is redacted in response", func(t *testing.T) {
+		draftKey := "sk-test-draft-echo-model-44444"
+		upstream := newTestUpstream(t)
+		store := newTestStore(t, true)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+
+		body := jsonBody(t, map[string]any{
+			"base_url": upstream.server.URL + "/v1",
+			"api_key":  draftKey,
+			"model":    draftKey,
+		})
+		response := doRequest(t, client, http.MethodPost,
+			server.URL+"/admin/api/providers/draft-new/test", body, adminHeaders(server.URL, csrf))
+		if response.Status != http.StatusOK {
+			t.Fatalf("echo model test = %d body=%s", response.Status, response.Body)
+		}
+		if strings.Contains(string(response.Body), draftKey) {
+			t.Fatalf("test response leaked key echoed as model: %s", response.Body)
+		}
+		var result ProviderTestResponse
+		if err := json.Unmarshal(response.Body, &result); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if result.Model != "[REDACTED]" {
+			t.Fatalf("echoed model not redacted: %+v", result)
+		}
+	})
+
+	t.Run("invalid draft fields rejected without upstream call", func(t *testing.T) {
+		upstream := newTestUpstream(t)
+		store := newTestStore(t, false)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+		testURL := server.URL + "/admin/api/providers/draft-new/test"
+
+		cases := []struct {
+			body string
+			want string
+		}{
+			{`{"base_url":"https://127.0.0.1/v1","model":"m"}`, "base_url"},
+			{`{"base_url":"https://example.com/v1","model":"m","timeout_ms":999}`, "timeout_ms"},
+			{`{"base_url":"https://example.com/v1","model":"bad\nmodel"}`, "model"},
+			{`{"base_url":"https://example.com/v1","model":"m","api_key":"bad\nkey"}`, "api_key"},
+		}
+		for _, tc := range cases {
+			response := doRequest(t, client, http.MethodPost, testURL, tc.body, adminHeaders(server.URL, csrf))
+			assertAPIError(t, response, http.StatusBadRequest, "INVALID_CONFIG", "validation")
+			if !strings.Contains(string(response.Body), tc.want) {
+				t.Fatalf("validation problem missing %q: %s", tc.want, response.Body)
+			}
+			if strings.Contains(string(response.Body), "bad\nkey") || strings.Contains(string(response.Body), "https://example.com/v1") {
+				t.Fatalf("validation response leaked raw input: %s", response.Body)
+			}
+		}
+		upstream.mu.Lock()
+		if upstream.lastAuth != "" || upstream.lastModel != "" {
+			t.Fatalf("invalid draft test contacted upstream: auth=%q model=%q", upstream.lastAuth, upstream.lastModel)
+		}
+		upstream.mu.Unlock()
+	})
+
+	t.Run("unknown provider without draft base url stays 404", func(t *testing.T) {
+		store := newTestStore(t, true)
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+		for _, body := range []string{`{}`, `{"model":"m"}`, `{"base_url":" "}`} {
+			response := doRequest(t, client, http.MethodPost,
+				server.URL+"/admin/api/providers/missing/test", body, adminHeaders(server.URL, csrf))
+			assertAPIError(t, response, http.StatusNotFound, "PROVIDER_NOT_FOUND", "not_found")
+		}
+	})
+
+	t.Run("unknown field still rejected", func(t *testing.T) {
+		upstream := newTestUpstream(t)
+		store := newTestStore(t, true)
+		saveTestProvider(t, store, upstream.server.URL, "saved-model", "sk-test-unknown-field-55555")
+		server, client, csrf, _ := setupModelsServer(t, store, Config{})
+		response := doRequest(t, client, http.MethodPost,
+			server.URL+"/admin/api/providers/p1/test", `{"unexpected":true}`, adminHeaders(server.URL, csrf))
+		assertAPIError(t, response, http.StatusBadRequest, "INVALID_JSON", "request")
+		upstream.mu.Lock()
+		if upstream.lastAuth != "" || upstream.lastModel != "" {
+			t.Fatalf("unknown field contacted upstream: auth=%q model=%q", upstream.lastAuth, upstream.lastModel)
+		}
+		upstream.mu.Unlock()
+	})
+}
+
+func TestProvidersValidationFailureLogsSafeProblems(t *testing.T) {
+	logs := captureLogs(t)
+	store := newTestStore(t, false)
+	server, _ := startAdmin(t, Config{Password: testAdminPassword, Store: store})
+	client := newJarClient(t)
+	csrf, login := loginAdmin(t, client, server.URL, testAdminPassword)
+	if login.Status != http.StatusOK {
+		t.Fatalf("login = %d", login.Status)
+	}
+	secret := "sk-validation-log-secret-99999"
+	baseURL := "https://api.example.com/v1"
+	providers := []map[string]any{
+		providerInputMap("p1", "Saved Provider", baseURL, "model-1", nil),
+		providerInputMap("p2", "Private", baseURL, "", &secret),
+	}
+	groups := []map[string]any{
+		groupMap("g1", "My Group", true, "missing-provider"),
+	}
+	response := putProviders(t, client, server.URL, csrf, "", providersUpdateBody(new(uint64(0)), providers, groups))
+	errorValue := assertAPIError(t, response, http.StatusBadRequest, "INVALID_CONFIG", "validation")
+	problems, _ := errorValue["problems"].([]any)
+	joined := make([]string, 0, len(problems))
+	for _, item := range problems {
+		if text, ok := item.(string); ok {
+			joined = append(joined, text)
+		}
+	}
+	allProblems := strings.Join(joined, "\n")
+	if !strings.Contains(allProblems, "providers[1] (Private).model is required") {
+		t.Fatalf("provider name hint missing: %s", allProblems)
+	}
+	if !strings.Contains(allProblems, "groups[0] (My Group).provider_ids[0] references an unknown provider") {
+		t.Fatalf("group name hint missing: %s", allProblems)
+	}
+	if strings.Contains(string(response.Body), secret) || strings.Contains(string(response.Body), baseURL) {
+		t.Fatalf("validation response leaked secret/base url: %s", response.Body)
+	}
+	logText := logs.String()
+	for _, want := range []string{
+		"provider config validation failed",
+		"INVALID_CONFIG",
+		"validation",
+		"providers[1] (Private).model is required",
+		"groups[0] (My Group)",
+		`"providers":2`,
+		`"groups":1`,
+		`"duration_ms":`,
+	} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("validation log missing %q: %s", want, logText)
+		}
+	}
+	for _, forbidden := range []string{secret, baseURL, "api.example.com", "Authorization", "Bearer"} {
+		if strings.Contains(logText, forbidden) {
+			t.Fatalf("validation log leaked %q: %s", forbidden, logText)
+		}
+	}
+	if store.Snapshot().Revision() != 0 {
+		t.Fatalf("failed validation changed revision: %d", store.Snapshot().Revision())
+	}
+}

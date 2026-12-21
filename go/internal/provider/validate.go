@@ -70,7 +70,7 @@ func ValidateConfig(cfg Config, opts ValidateOptions) error {
 	providerIDs := make(map[string]bool, len(cfg.Providers))
 	providerNames := make(map[string]bool, len(cfg.Providers))
 	for i, p := range cfg.Providers {
-		where := fmt.Sprintf("providers[%d]", i)
+		where := problemLocation("providers", i, p.Name)
 		if !validID(p.ID) {
 			add("%s.id is required (1-%d chars: letters, digits, _ or -)", where, MaxIDLength)
 		} else if providerIDs[p.ID] {
@@ -116,7 +116,7 @@ func ValidateConfig(cfg Config, opts ValidateOptions) error {
 	groupIDs := make(map[string]bool, len(cfg.Groups))
 	groupNames := make(map[string]bool, len(cfg.Groups))
 	for i, g := range cfg.Groups {
-		where := fmt.Sprintf("groups[%d]", i)
+		where := problemLocation("groups", i, g.Name)
 		if !validID(g.ID) {
 			add("%s.id is required (1-%d chars: letters, digits, _ or -)", where, MaxIDLength)
 		} else if groupIDs[g.ID] {
@@ -180,6 +180,35 @@ func hasControl(value string) bool {
 		}
 	}
 	return false
+}
+
+// SafeNameHint returns a bounded, control-free label suitable for validation
+// problem messages. It returns "" when no usable characters remain.
+func SafeNameHint(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	var builder strings.Builder
+	count := 0
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			continue
+		}
+		if count >= 40 {
+			break
+		}
+		builder.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(builder.String())
+}
+
+func problemLocation(kind string, index int, name string) string {
+	if label := SafeNameHint(name); label != "" {
+		return fmt.Sprintf("%s[%d] (%s)", kind, index, label)
+	}
+	return fmt.Sprintf("%s[%d]", kind, index)
 }
 
 func validID(id string) bool {
