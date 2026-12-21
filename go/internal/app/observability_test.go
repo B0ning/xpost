@@ -166,7 +166,7 @@ func TestHealthHealthyAndUnready(t *testing.T) {
 	if reasons := healthReasons(t, body); len(reasons) != 0 {
 		t.Fatalf("healthy degradedReasons = %v", reasons)
 	}
-	for _, field := range []string{"updateQueue", "inlineQueue", "chosenQueue", "deployLog", "telegramWebhook"} {
+	for _, field := range []string{"updateQueue", "inlineQueue", "chosenQueue", "guestQueue", "deployLog", "telegramWebhook", "telegramGuest"} {
 		if _, ok := body[field]; !ok {
 			t.Fatalf("health missing existing field %q: %#v", field, body)
 		}
@@ -205,6 +205,7 @@ func TestHealthDegradedOptionalSubsystems(t *testing.T) {
 	}
 	s.setWebhookStatus("set failed: unreachable")
 	s.setDeployStatus("failed: chat missing")
+	s.setGuestStatus("failed")
 	rec := httptest.NewRecorder()
 	s.health(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
 	var body map[string]any
@@ -215,21 +216,25 @@ func TestHealthDegradedOptionalSubsystems(t *testing.T) {
 		t.Fatalf("degraded body = %#v", body)
 	}
 	reasons := healthReasons(t, body)
-	for _, want := range []string{"telegram_webhook_failed", "deploy_log_failed"} {
+	for _, want := range []string{"telegram_webhook_failed", "deploy_log_failed", "telegram_guest_failed"} {
 		if !containsString(reasons, want) {
 			t.Fatalf("degraded reasons = %v, want %q", reasons, want)
 		}
 	}
+	if body["telegramGuest"] != "failed" {
+		t.Fatalf("telegramGuest = %#v, want failed", body["telegramGuest"])
+	}
 
 	s.setWebhookStatus("url=https://x.test/tg/webhook pending=0 last_error=none")
 	s.setDeployStatus("sent")
+	s.setGuestStatus("enabled")
 	rec = httptest.NewRecorder()
 	s.health(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
 	body = nil
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body["ready"] != true || body["degraded"] != false {
+	if body["ready"] != true || body["degraded"] != false || body["telegramGuest"] != "enabled" {
 		t.Fatalf("recovered body = %#v", body)
 	}
 
@@ -282,6 +287,10 @@ func TestHealthHealthyWhenWebhookInfoOmitsLastError(t *testing.T) {
 			_, _ = io.WriteString(w, `{"ok":true,"result":true}`)
 		case strings.HasSuffix(r.URL.Path, "/getWebhookInfo"):
 			_, _ = io.WriteString(w, `{"ok":true,"result":{"url":"https://xpost.test/tg/webhook","pending_update_count":0}}`)
+		case strings.HasSuffix(r.URL.Path, "/setMySettings"):
+			_, _ = io.WriteString(w, `{"ok":true,"result":true}`)
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			_, _ = io.WriteString(w, `{"ok":true,"result":{"id":123,"username":"xpost_bot","supports_guest_queries":true}}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -303,10 +312,15 @@ func TestHealthHealthyWhenWebhookInfoOmitsLastError(t *testing.T) {
 	if !strings.Contains(webhook, "last_error=none") || strings.Contains(webhook, "<nil>") {
 		t.Fatalf("webhook status = %q", webhook)
 	}
-	if len(methods) != 2 ||
+	if len(methods) != 4 ||
 		!strings.HasSuffix(methods[0], "/setWebhook") ||
-		!strings.HasSuffix(methods[1], "/getWebhookInfo") {
+		!strings.HasSuffix(methods[1], "/getWebhookInfo") ||
+		!strings.HasSuffix(methods[2], "/setMySettings") ||
+		!strings.HasSuffix(methods[3], "/getMe") {
 		t.Fatalf("telegram API calls = %v", methods)
+	}
+	if got := s.getGuestStatus(); got != "enabled" {
+		t.Fatalf("telegramGuest status = %q, want enabled", got)
 	}
 	cardReady, ready, degraded, reasons := s.healthStatus()
 	if !cardReady || !ready || degraded || len(reasons) != 0 {

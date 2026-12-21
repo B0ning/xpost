@@ -34,12 +34,12 @@ Node 单测、部署脚本与浏览器 E2E 依赖仓库根 `node_modules`；新 
 
 | 包 | 覆盖范围 |
 | --- | --- |
-| `internal/app` | 路由、Admin 管理页静态壳/API 挂载（含 Provider 模型拉取路由挂载与无落盘）、自动注入 ProviderStore/Translator/ChainTester、部署日志含管理页完整地址、卡片缓存/单飞/超时/上传/封面/链接面板、媒体代理（含 page 切片）、OG/静态页、webhook 与四队列（含 `fyTranslate` 隔离/满 503）、`fy`/`TELEGRAM_BOT_USERNAME` 配置环境变量、限流、health/metrics、trace 注入、翻译回退指标 |
+| `internal/app` | 路由、Admin 管理页静态壳/API 挂载（含 Provider 模型拉取路由挂载与无落盘）、自动注入 ProviderStore/Translator/ChainTester、部署日志含管理页完整地址、卡片缓存/单飞/超时/上传/封面/链接面板、媒体代理（含 page 切片）、OG/静态页、webhook 与五队列（含 guest 独立 2/32、`fyTranslate` 隔离/满 503）、Guest Mode 启动启用/能力核对（`setMySettings` 成功·失败·跳过、独立 `getMe` true/false/失败、`allowed_updates`、`TELEGRAM_GUEST_QUERIES` opt-out、health `telegramGuest`/`guestQueue` 与降级原因）、`fy`/`TELEGRAM_BOT_USERNAME` 配置环境变量、限流、health/metrics、trace 注入、翻译回退指标 |
 | `internal/admin` | 管理员开关（API 404）、会话/登录/登出、Cookie 属性与轮换、CSRF/Origin/Referer、登录/测试/模型拉取限流、Provider CRUD/ETag/revision/API key 只写与脱敏、Provider 单测分类、Provider 模型拉取（成功过滤/去重/空列表、认证/CSRF/Origin/JSON/405/404、上游/网络/超时/取消/重定向/畸形/超 1 MiB 分类、无 key/原文泄漏、revision 与文件无变化、存储错误、与测试共享限流）、ChainTester 注入/不可用/chain 结果 errorClass 脱敏、持久化错误分类、安全响应头 |
 | `internal/provider` | 加密文件存储、原子写与 `.bak`、revision 并发/冲突、key 保留/清除/替换、旧 `TRANSLATE_*` 引导、校验与 SSRF/重定向策略、ModelsURL、HTTP 客户端 |
 | `internal/service` | Base/Full 缓存与单飞、调用方取消分离、partial 缓存、引用链/父帖链、文章反查与翻译预算/并发、Provider revision 变化时旧翻译/Full flight 取消、文章翻译缓存失效、旧文章翻译结果丢弃与缓存隔离 |
 | `internal/upstream` | FxTwitter/vxTwitter/备用域、hedge/fallback、超时/重试/404、文章镜像候选、attempts 计数与 trace 脱敏 |
-| `internal/telegram` | inline/chosen/callback/私聊、inline `fy` 语法/占位/异步翻译/hash 校验/原文折叠/纯文本降级/固定错误/per-user 限流/隐私、回复 @BOT 触发矩阵（getMe 缓存/mention/text_mention/bot_command/UTF-16 实体/受支持链接/媒体·caption·相册·转发·频道·服务·机器人富文本拒绝/无业务 trace 与无 Service·Upstream·Translator 调用/媒体组去重）、进度与交付时序、降级变体、去重、bot audit 摘要 |
+| `internal/telegram` | inline/chosen/callback/私聊、inline `fy` 语法/占位/异步翻译/hash 校验/原文折叠/纯文本降级/固定错误/per-user 限流/隐私、回复 @BOT 触发矩阵（getMe 缓存/mention/text_mention/bot_command/UTF-16 实体/受支持链接/媒体·caption·相册·转发·频道·服务·机器人富文本拒绝/无业务 trace 与无 Service·Upstream·Translator 调用/媒体组去重）、Guest Mode（`guest_message` 触发/拒绝矩阵、`answerGuestQuery` 单次占位/固定错误/失败不重试、no-chat-send、共享去重、`EnableGuestQueries` 幂等与日志脱敏、独立 `getMe.supports_guest_queries` 核对、`TELEGRAM_GUEST_QUERIES` opt-out 忽略更新与 Go 启动 `SetWebhook` 的 `allowed_updates` 省略 `guest_message`）、进度与交付时序、降级变体、去重、bot audit 摘要 |
 | `internal/rich` | Rich HTML 语法、引用层级、文章 teaser/预算、媒体与链接卡、转义、文本翻译折叠与截断/纯文本降级 |
 | `internal/card` | Canvas 导出卡、字体/emoji/回退链、嵌套引用、媒体规则、封面裁剪、6000px/PNG 上限缩放、媒体失败冷却 |
 | `internal/translate` | 翻译请求、超时/校验失败重试、缓存/单飞、回显/非中文检测、取消语义、Provider 分组回退/冷却/重试/errorClass/revision 隔离、ChainTest 与 legacy `TRANSLATE_*` 兼容 |
@@ -74,6 +74,7 @@ SKIP_E2E=1 npm run test:e2e        # 单独显式跳过导出 E2E
 
 `fy` 已实现并纳入常规测试：`cd go && go test -count=1 ./internal/telegram ./internal/rich ./internal/app ./internal/translate`；`go test -race -count=1 ./internal/telegram ./internal/trace`。
 `#45 回复 @BOT` 已实现并纳入常规测试：`cd go && go test -count=1 ./internal/telegram ./internal/app ./internal/service ./internal/rich`；`go test -race -count=1 ./internal/telegram ./internal/trace`；真实群隐私/客户端 smoke 需线上补验。
+Telegram Guest Mode 已实现并纳入常规测试：`cd go && go test -count=1 ./internal/telegram ./internal/app`；`go test -race -count=1 ./internal/telegram ./internal/app`；矩阵详见 [design/telegram-guest-mode.md](./design/telegram-guest-mode.md) §8.1；真实 Telegram Guest Mode/BotFather/隐私群 smoke 需线上补验，不能用 fake 结果代替。
 `#46 模型拉取 API` 与 `#47 Admin UI` 已实现并纳入常规测试：`cd go && go test -count=1 ./internal/admin ./internal/provider ./internal/app`；`go test -race -count=1 ./internal/admin ./internal/provider`；UI E2E 见上方 `node test/admin-providers.e2e.mjs`。
 
 - 通用文档/脚本检查：`git diff --check`、`node --check scripts/deploy.mjs scripts/deploy-lib.mjs scripts/verify.mjs`；最终按 `docs/testing.md` 跑 `npm run verify`（Chrome/Edge 不可用时显式 `SKIP_E2E=1`，不可默认跳过）。
