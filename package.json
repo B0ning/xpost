@@ -9,9 +9,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "start": "node server.js",
-    "dev": "node --watch server.js",
-    "test": "node --test test/xpost.test.js test/server-card.test.js test/edge-cases.test.js",
+    "test": "node --test test/deploy-lib.test.js",
     "deploy": "node scripts/deploy.mjs",
     "test:e2e": "node test/export.e2e.mjs",
     "test:all": "npm test && npm run test:e2e",
@@ -20,8 +18,7 @@
   },
   "dependencies": {
     "@napi-rs/canvas": "^1.1.1",
-    "fflate": "^0.8.3",
-    "qrcode-generator": "^2.0.4"
+    "fflate": "^0.8.3"
   },
   "devDependencies": {
     "jsqr": "^1.4.0",

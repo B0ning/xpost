@@ -11,16 +11,14 @@ export function dropPendingUpdatesEnabled(env = process.env) {
   return value === '1' || value === 'true';
 }
 
-/** Files/directories included in a deployment archive. */
-export function packageInclude(goRuntime) {
-  return goRuntime
-    ? ['Dockerfile', 'docker-compose.yml', 'go', 'public',
-      'assets/fonts/PingFangSC-Medium.ttf', 'assets/fonts/PingFangSC-Semibold.ttf',
-      'assets/fonts/NotoSansSC-Medium.ttf',
-      'assets/fonts/NotoSansKR-Regular.ttf', 'assets/fonts/NotoSansArabic-Regular.ttf',
-      'assets/fonts/NotoSansThai-Regular.ttf', 'assets/fonts/NotoSansDevanagari-Regular.ttf',
-      'assets/fonts/NotoSansKannada-Regular.ttf', 'assets/fonts/NotoEmoji-Regular.ttf']
-    : ['server.js', 'lib', 'public', 'assets', 'package.json', 'package-lock.json'];
+/** Files/directories included in a deployment archive (Go is the only runtime). */
+export function packageInclude() {
+  return ['Dockerfile', 'docker-compose.yml', 'go', 'public',
+    'assets/fonts/PingFangSC-Medium.ttf', 'assets/fonts/PingFangSC-Semibold.ttf',
+    'assets/fonts/NotoSansSC-Medium.ttf',
+    'assets/fonts/NotoSansKR-Regular.ttf', 'assets/fonts/NotoSansArabic-Regular.ttf',
+    'assets/fonts/NotoSansThai-Regular.ttf', 'assets/fonts/NotoSansDevanagari-Regular.ttf',
+    'assets/fonts/NotoSansKannada-Regular.ttf', 'assets/fonts/NotoEmoji-Regular.ttf'];
 }
 
 /** Collect exactly the files a deploy archive will contain. */

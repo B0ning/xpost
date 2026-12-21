@@ -16,11 +16,10 @@ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const API = process.env.CLOADY_API ?? 'https://cloady.com/api';
 const token = process.env.CLOADY_TOKEN;
 const APP_DEFAULT = 'xpost';
-const goRuntime = process.env.CLOADY_RUNTIME === 'go';
 const appName = process.env.CLOADY_APP ?? APP_DEFAULT;
 const env = process.env.CLOADY_ENV ?? 'production';
 const region = process.env.CLOADY_REGION ?? 'jpn1';
-const port = Number(process.env.CLOADY_PORT ?? (goRuntime ? 3000 : 8787));
+const port = Number(process.env.CLOADY_PORT ?? 3000);
 const replace = process.argv.includes('--replace') || process.env.CLOADY_REPLACE === '1';
 const dryRun = process.argv.includes('--dry-run') || process.env.CLOADY_DRY_RUN === '1';
 const providerBackupOverride = String(process.env.CLOADY_PROVIDER_BACKUP_FILE ?? '').trim();
@@ -140,18 +139,10 @@ if (!token) {
   process.exit(1);
 }
 
-// Go 部署使用打包内容哈希：同输入稳定，go/、public/、字体等变化会改变 build。
-const include = packageInclude(goRuntime);
+// 打包内容哈希：同输入稳定，go/、public/、字体等变化会改变 build。
+const include = packageInclude();
 const files = collectPackageFiles(repo, include);
-const BUILD = goRuntime
-  ? goBuildId(files, process.env.BUILD_ID)
-  : (() => {
-      const hash = crypto.createHash('sha256');
-      for (const file of ['server.js', 'lib/twitter.js', 'lib/translate.js', 'lib/page.js', 'lib/media-urls.js', 'lib/telegram.js', 'lib/rich-message.js', 'lib/image-host.js', 'lib/server-card.js', 'lib/card-worker.js', 'public/tweet.js', 'public/style.css', 'public/tweet.html', 'public/index.html', 'package.json', 'package-lock.json', 'assets/fonts/NotoSansSC.ttf']) {
-        try { hash.update(fs.readFileSync(path.join(repo, file))); } catch { /* 缺失文件跳过 */ }
-      }
-      return hash.digest('hex').slice(0, 12);
-    })();
+const BUILD = goBuildId(files, process.env.BUILD_ID);
 
 async function api(pathname, { method = 'GET', body, raw = false, tries = 5 } = {}) {
   for (let attempt = 1; attempt <= tries; attempt++) {
@@ -286,7 +277,6 @@ async function backupProviderStore(appSlug, storePath) {
 }
 
 async function prepareProviderStore({ backupExisting }) {
-  if (!goRuntime) return;
   const { priorStorePath, storePath } = resolveProviderMigrationPaths(deployBody.values, process.env);
   providerStorePath = storePath;
   if (!providerStoreWithinMount(providerStorePath, PROVIDER_VOLUME_MOUNT)) {
@@ -385,40 +375,36 @@ async function printDryRunPlan() {
   for (const variable of vars) {
     if (!variable.isSecret) plainValues[variable.key] = variable.value;
   }
-  const volumes = existing && goRuntime ? await listAppVolumes(appName) : [];
-  const composeIncluded = goRuntime && Object.prototype.hasOwnProperty.call(files, 'docker-compose.yml');
-  const plan = goRuntime
-    ? planProviderMigration({
-      values: plainValues,
-      env: process.env,
-      existing: Boolean(existing),
-      volumes,
-      composeIncluded,
-    })
-    : null;
-  const storePath = plan?.storePath ?? null;
-  const priorStorePath = plan?.priorStorePath ?? null;
-  const volume = plan?.backupVolume ?? null;
-  const persistent = plan?.persistent ?? false;
+  const volumes = existing ? await listAppVolumes(appName) : [];
+  const composeIncluded = Object.prototype.hasOwnProperty.call(files, 'docker-compose.yml');
+  const plan = planProviderMigration({
+    values: plainValues,
+    env: process.env,
+    existing: Boolean(existing),
+    volumes,
+    composeIncluded,
+  });
+  const storePath = plan.storePath;
+  const priorStorePath = plan.priorStorePath;
+  const volume = plan.backupVolume;
+  const persistent = plan.persistent;
   log('dry-run：仅只读查询，不上传/删除/创建任何资源');
   log(`应用：${appName}（${existing ? `现有 ${existing.source?.type ?? 'unknown'}` : '新建'}，${env}/${region}），build=${BUILD}，打包 ${Object.keys(files).length} 个文件`);
-  if (goRuntime) {
-    log(`provider 存储（新应用）：${storePath}（持久卷 ${PROVIDER_VOLUME_MOUNT} ${persistent ? '内' : '外，部署会中止'}）；docker-compose.yml=${composeIncluded ? '已打包' : '缺失，部署会中止'}`);
-    if (existing) {
-      const pathNote = priorStorePath === storePath
-        ? `路径 ${priorStorePath}`
-        : `旧路径 ${priorStorePath} → 新路径 ${storePath}`;
-      log(`旧应用卷：${volumes.map((item) => `${item.kind}/${item.name}@${item.mountPath}`).join(', ') || '无'}`);
-      if (volume) {
-        log(`备份计划：${pathNote}；从 ${volume.kind}/${volume.name} 读取相对对象 ${volume.objectKey} 及 .bak（仅存在时），新应用通过 compose 挂载 ${PROVIDER_VOLUME_MOUNT} 后恢复到 ${storePath}`);
-      } else {
-        log(`备份计划：${pathNote}；未找到包含旧路径 ${priorStorePath} 的卷，部署会中止（不删除旧应用）`);
-      }
+  log(`provider 存储（新应用）：${storePath}（持久卷 ${PROVIDER_VOLUME_MOUNT} ${persistent ? '内' : '外，部署会中止'}）；docker-compose.yml=${composeIncluded ? '已打包' : '缺失，部署会中止'}`);
+  if (existing) {
+    const pathNote = priorStorePath === storePath
+      ? `路径 ${priorStorePath}`
+      : `旧路径 ${priorStorePath} → 新路径 ${storePath}`;
+    log(`旧应用卷：${volumes.map((item) => `${item.kind}/${item.name}@${item.mountPath}`).join(', ') || '无'}`);
+    if (volume) {
+      log(`备份计划：${pathNote}；从 ${volume.kind}/${volume.name} 读取相对对象 ${volume.objectKey} 及 .bak（仅存在时），新应用通过 compose 挂载 ${PROVIDER_VOLUME_MOUNT} 后恢复到 ${storePath}`);
     } else {
-      log(`将创建 ${PROVIDER_VOLUME_MOUNT} 持久卷并按需恢复 provider 配置`);
+      log(`备份计划：${pathNote}；未找到包含旧路径 ${priorStorePath} 的卷，部署会中止（不删除旧应用）`);
     }
+  } else {
+    log(`将创建 ${PROVIDER_VOLUME_MOUNT} 持久卷并按需恢复 provider 配置`);
   }
-  const ok = !goRuntime || plan.ok;
+  const ok = plan.ok;
   log('dry-run 完成，未修改任何资源');
   process.exit(ok ? 0 : 2);
 }
@@ -523,13 +509,13 @@ const deployBody = {
   env,
   source: { type: 'upload', uploadId: upload.uploadId },
   port,
-  startCmd: goRuntime ? '/xpostd' : 'node server.js',
+  startCmd: '/xpostd',
   scale: {
     // Cloady scale.cpu is in half-vCPU units: 1 = 0.5 vCPU, the free-tier max.
     cpu: Number(process.env.CLOADY_CPU ?? existing?.scale?.cpu ?? 1),
     memory: Number(process.env.CLOADY_MEMORY ?? existing?.scale?.memory ?? 1),
   },
-  values: goRuntime ? {
+  values: {
     PORT: String(port),
     BUILD,
     PUBLIC_DIR: '/app/public',
@@ -547,10 +533,6 @@ const deployBody = {
     ].join(','),
     DEPLOY_LOG_CHAT: '946019147',
     DEPLOY_NOTES: releaseNotes(),
-  } : {
-    HOST: '0.0.0.0',
-    PORT: String(port),
-    NODE_ENV: 'production',
   },
 };
 
@@ -594,7 +576,7 @@ if (existing) {
   await prepareProviderStore({ backupExisting: false });
 }
 
-const localSecretKeys = goRuntime ? ['TELEGRAM_BOT_TOKEN', 'PROVIDER_CONFIG_KEY'] : ['TELEGRAM_BOT_TOKEN'];
+const localSecretKeys = ['TELEGRAM_BOT_TOKEN', 'PROVIDER_CONFIG_KEY'];
 for (const key of localSecretKeys) {
   if (!deployBody.values[key] && process.env[key]) {
     deployBody.values[key] = process.env[key];
@@ -625,17 +607,15 @@ log('已创建，等待运行…');
 const slug = (created.app ?? created).slug ?? appName;
 const url = await waitForRunning(slug);
 let providerRestore = null;
-if (goRuntime) {
-  try {
-    providerRestore = await restoreProviderStore(slug, providerStorePath, providerBackup);
-  } catch (e) {
-    console.error(`部署中止：${e.message}`);
-    if (providerBackup?.retainedPath) {
-      console.error(`加密备份保留在：${providerBackup.retainedPath}；修复后可用 CLOADY_PROVIDER_BACKUP_FILE=${providerBackup.retainedPath} 重新执行 --replace。`);
-    }
-    log(`新应用已创建：${slug}${url ? ` (${url})` : ''}，但 provider 数据尚未完成恢复。`);
-    process.exit(2);
+try {
+  providerRestore = await restoreProviderStore(slug, providerStorePath, providerBackup);
+} catch (e) {
+  console.error(`部署中止：${e.message}`);
+  if (providerBackup?.retainedPath) {
+    console.error(`加密备份保留在：${providerBackup.retainedPath}；修复后可用 CLOADY_PROVIDER_BACKUP_FILE=${providerBackup.retainedPath} 重新执行 --replace。`);
   }
+  log(`新应用已创建：${slug}${url ? ` (${url})` : ''}，但 provider 数据尚未完成恢复。`);
+  process.exit(2);
 }
 const publicBase = String(process.env.CLOADY_PUBLIC_BASE ?? '').trim() || url;
 const currentVars = (await api(`/workspaces/${wsSlug}/apps/${slug}/vars${query}`)).vars ?? [];
@@ -651,7 +631,7 @@ const upsertVar = async (key, value, isSecret = false) => {
 };
 await upsertVar('TELEGRAM_PUBLIC_BASE', publicBase);
 await upsertVar('PUBLIC_ASSET_BASE', publicBase);
-if (goRuntime && providerStorePath) await upsertVar('PROVIDER_STORE_PATH', providerStorePath);
+if (providerStorePath) await upsertVar('PROVIDER_STORE_PATH', providerStorePath);
 const localBotToken = String(process.env.TELEGRAM_BOT_TOKEN ?? '');
 if (localBotToken) await upsertVar('TELEGRAM_BOT_TOKEN', localBotToken, true);
 // Cloady applies variable updates asynchronously; restarting immediately can
@@ -733,16 +713,14 @@ for (const domain of restoreDomains) {
   log(`域名已恢复（不申请证书）：${domain.host}`);
 }
 await verifyVersion(url);
-if (goRuntime) {
-  try {
-    await verifyProviderStore(slug, providerStorePath, providerRestore?.entries ?? []);
-  } catch (e) {
-    console.error(`部署中止：${e.message}`);
-    if (providerBackup?.retainedPath) {
-      console.error(`加密备份保留在：${providerBackup.retainedPath}；可用 CLOADY_PROVIDER_BACKUP_FILE=${providerBackup.retainedPath} 重新执行 --replace。`);
-    }
-    process.exit(2);
+try {
+  await verifyProviderStore(slug, providerStorePath, providerRestore?.entries ?? []);
+} catch (e) {
+  console.error(`部署中止：${e.message}`);
+  if (providerBackup?.retainedPath) {
+    console.error(`加密备份保留在：${providerBackup.retainedPath}；可用 CLOADY_PROVIDER_BACKUP_FILE=${providerBackup.retainedPath} 重新执行 --replace。`);
   }
+  process.exit(2);
 }
 let deployLogStatus = 'unknown';
 for (let attempt = 0; attempt < 8; attempt++) {

@@ -1,6 +1,6 @@
 # XPost
 
-把 x.com 链接换成你的域名即可解析推文：正文/翻译/图片/视频、导出卡、聊天预览，以及 Telegram 富文本消息；支持 `x.com/i/article/…` 长文章。当前生产入口是 Go 服务（`go/`），旧 Node 实现（`server.js`、`lib/`）保留作行为参考。
+把 x.com 链接换成你的域名即可解析推文：正文/翻译/图片/视频、导出卡、聊天预览，以及 Telegram 富文本消息；支持 `x.com/i/article/…` 长文章。生产实现是 Go 服务（`go/`）；Node 仅用于部署脚本、部署脚本单测与浏览器 E2E。
 
 ## 快速开始（Go）
 
@@ -21,13 +21,7 @@ FONT_FILE_SEMIBOLD=../assets/fonts/PingFangSC-Semibold.ttf \
 `trace_id`，与消息里 `via:` 下的 `#<追踪码>` 一致。用 `GET /api/trace/{id}` 查询时去掉 `#`。
 `summary.edit` 统计编辑尝试和结果，`summary.send` 统计新消息。按 `events` 中的 `bot.call` 配对请求和响应，可区分进度、最终结果和重试。记录保存在内存中，重启后清空。详见 [追踪接口](docs/http-api.md#apitraceid)。
 
-浏览器打开 `http://127.0.0.1:3099/`，或访问 `/用户名/status/ID`。Go 服务默认监听 `:PORT`（默认 `3000`），不读取 Node 的 `HOST`/`NODE_ENV`。Docker 镜像已提供 PingFang 双字重与多语言/Emoji 字体；本地运行需按上面的路径提供字体，`/api/health` 的 `cardReady` 会校验字体。字体需自行确认分发许可。
-
-旧 Node 本地预览（非生产）：
-
-```bash
-npm install && npm start   # 127.0.0.1:8787
-```
+浏览器打开 `http://127.0.0.1:3099/`，或访问 `/用户名/status/ID`。Go 服务默认监听 `:PORT`（默认 `3000`），不读取 `HOST`/`NODE_ENV`。Docker 镜像已提供 PingFang 双字重与多语言/Emoji 字体；本地运行需按上面的路径提供字体，`/api/health` 的 `cardReady` 会校验字体。字体需自行确认分发许可。
 
 ## 能力
 
@@ -37,7 +31,7 @@ npm install && npm start   # 127.0.0.1:8787
 - 回复 @BOT 触发解析：Bot 在群内时（member 路径），群/超级群必须显式 @BOT，私聊可省略；仅当被回复消息为同聊天纯文字且恰好一个受支持 X 链接（x.com/twitter.com 及 www/mobile 的受支持 status/article 路径）时复用现有解析、翻译与卡片流程。非 X/空文本/多链接/不支持域或路径/媒体或 caption/相册/转发/频道/匿名/服务消息/机器人或机器人富文本目标统一回复固定文本 `暂不支持该消息。请回复一条包含单个 X 链接的纯文字消息，并 @我。`（禁用 link preview，无原文/链接/via/#trace），不调用解析/上游/翻译/卡片/缓存，也不写业务 trace；媒体组只回一次。bot username 通过 `getMe` 缓存，可用 `TELEGRAM_BOT_USERNAME` 覆盖；群默认隐私模式下 member 路径仍需显式 @BOT。机器人富文本消息不再进入评论重渲染或删除流程。
 - Telegram Guest Mode：开启 Guest Mode 后，即使 Bot 不在群里，在群/超级群（非 secret 私聊同样支持）中回复一条含单个受支持 X 链接的纯文字消息并 @BOT，即可由 `guest_message` 直接返回与现有 inline 相同的解析卡片/富文本样式；先通过单次 `answerGuestQuery` 返回最小纯文本占位，再复用现有进度、Rich、卡片、翻译与失败 `#trace` 流程编辑同一条 inline 消息，不向 guest `chat.id` 发送消息。仅接受“显式 @BOT + 被回复消息为纯文字且恰好一个受支持 X 链接”；直接 @BOT 发链接/无回复、多链接、媒体/caption/相册、转发/频道/匿名、服务消息、机器人或 guest 消息等仍只返回统一固定错误，不调用解析/上游/翻译/卡片/缓存，不写业务 trace。content protection 群不会产生 guest 事件。Guest Mode 前提：Bot 必须绑定 active 且未封禁的 Fragment 用户名（在 fragment.com 获取/分配给 Bot，可能一次性费用），之后可在 BotFather Mini App → Bot Settings → Guest Mode 开启，或启动时由 `getMe`/`setMySettings` 检测/启用；未绑定时 BotFather/setMySettings 返回“Guest Mode requires an active, unbanned Fragment username assigned to this bot.”，`/api/health` 显示 `telegramGuest=failed` + degraded `telegram_guest_failed`（日志含脱敏 API description），但不影响 inline/member/其他功能且 `ready` 不变；绑定后重启/重新部署触发启动检测（或手动开启后重启）。替代方案：inline 模式（任意聊天 `@bot <X链接>` 选结果，无需入群）或把 Bot 拉进群并关闭隐私模式/设为管理员后用 member 回复触发。`TELEGRAM_GUEST_QUERIES=0/false/off/no` 可关闭（`Handle` 忽略 `guest_message`；Go 应用启动的 `SetWebhook` 省略 `guest_message`，部署脚本当前仍会写入，最终订阅以 `getWebhookInfo` 为准）。启动后独立核对 `getMe.supports_guest_queries`，`/api/health` 暴露 `telegramGuest` 与 `guestQueue`，`/metrics` 暴露 `xpost_guest_queue_depth`。
 - 导出卡：1080px 宽、动态高度（≤6000px）；PingFang Medium/Semibold 双字重 + 多语言兜底链（韩/阿/泰/天城/卡纳达/emoji，阿拉伯文按 RTL 重排）；原文与译文（带“翻译”标签和分隔线）；X 原始矢量图标，尾注 K/M/B 英文单位并与时间戳底部对齐；UTC+8 时间；所有头像共用一条垂直中轴（x=100），父帖头像 72px、主帖头像与二维码同为 128px 方框且下缘对齐，连线因此永远是竖线；透明反色二维码；引用/父帖的用户名与正文统一对齐到主帖用户名列（x=184），主帖正文保持 x=36。无父帖、无引用的普通图片帖（媒体总数 ≤3 且无附加块），导出时按原顺序等比横排原图，图片间无填充、不裁切。独立帖媒体总数超过 3（照片/视频/GIF 任意混合，有无正文或附加块均同）时，卡片不画任何媒体，只按类型提示省略并引导查看折叠回复/原帖。
-- 浏览器导出：手动导出 1620px PNG 或 JPEG，沿用同一横排规则。网页的图片/视频/GIF 列表默认完整展示，不按导出卡的 3 张/折叠规则截断；解析完成后直接显示与导出卡同款的深底浅色二维码，PC 为双栏常驻侧栏、手机为单栏前置二维码与底部固定操作栏；原图查看器、视频播放、复制链接、导出预览与缓存保持可用。旧 Node 参考实现 `lib/twitter.js` 的本地预览仍有 4 张媒体上限，生产 Go 无此限制。网页预览可经 `POST /api/card/:id` 缓存（进程内存）；`?cover=1` 返回顶部预览图（最大高度 566px）。
+- 浏览器导出：手动导出 1620px PNG 或 JPEG，沿用同一横排规则。网页的图片/视频/GIF 列表默认完整展示，不按导出卡的 3 张/折叠规则截断；解析完成后直接显示与导出卡同款的深底浅色二维码，PC 为双栏常驻侧栏、手机为单栏前置二维码与底部固定操作栏；原图查看器、视频播放、复制链接、导出预览与缓存保持可用。网页预览可经 `POST /api/card/:id` 缓存（进程内存）；`?cover=1` 返回顶部预览图（最大高度 566px）。
 - Telegram：解析过渡消息显示进度条，完成后更新为最终 Rich Message；过渡和结果的 `via` 链接与日志编号都使用相同的灰色小字 footer。选中 inline 候选后自动解析，临时「查看原帖」按钮由首次内容编辑携带的空 `reply_markup` 一并清除（不单独发清键盘请求）。快速解析直接更新为结果，较慢的解析才继续更新进度条。相邻照片按原顺序放进同一个相册，受整条消息最多 50 个媒体的总预算限制。折叠正文按“最深引用 → 外层引用 → 主帖”排列，引用按层级显示 `⤷` 箭头，链接后的评价直接以引用块跟在折叠正文之后。
   原图仍按原帖顺序放在折叠回复中。带父帖或引用的多图不在卡片里重复展示；独立帖按导出卡规则预览。独立帖媒体总数超过 3 时，卡片不画任何媒体，只按类型提示点击折叠回复查看；无法保留折叠区图片时改为提示查看原帖。相邻的多个 GIF 也按原顺序放进同一个可播放相册，单个 GIF 和普通视频保持独立视频块。发送受阻时优先保留折叠区的照片而去掉卡片。
 - 卡片上传：同源校验 + 每 IP 5 次/分钟限流 + 尺寸校验；超出范围或跨站请求被拒绝。
@@ -67,20 +61,21 @@ npm install && npm start   # 127.0.0.1:8787
 - `go/internal/rich` — Telegram Rich HTML
 - `public/` — 解析页客户端、样式、浏览器导出
 - `public/admin/` — AI Provider 独立管理页（`providers.html`/`.css`/`.js`）
-- `server.js`、`lib/` — 旧 Node 实现（参考）
 - `scripts/deploy.mjs` — Cloady 打包、部署、webhook/build 校验和负责人日志
+- `scripts/deploy-lib.mjs` — 打包清单、Provider 备份/迁移与 S3 签名等纯函数；`scripts/verify.mjs` — 统一验证门禁
+- `test/` — 部署脚本单测与浏览器 E2E
 
 ## 部署
 
 ```bash
 CLOADY_TOKEN=$(cat .cloady-token) \
-CLOADY_APP=xpost CLOADY_RUNTIME=go CLOADY_PORT=3000 CLOADY_REGION=usw1 \
+CLOADY_APP=xpost CLOADY_PORT=3000 CLOADY_REGION=usw1 \
 node scripts/deploy.mjs --replace
 ```
 
-- 部署脚本首次使用前需在仓库根执行 `npm install`（用于 `fflate` 等 Node 依赖）；`DEPLOY_NOTES.md` 只写**本次**部署的更新、修复和移除项，部署脚本把它作为 `DEPLOY_NOTES` 注入应用，并把已发送的条目记到 `.deploy-notes-sent`，发送前剔除重复条目，因此更新日志不会跨版本重复。应用启动后向 UID `946019147` 发送一次本次更新与部署信息（地址、AI Provider 管理页完整地址、build），并通过 `/api/health` 的 `deployLog` 暴露发送状态。
+- 部署脚本首次使用前需在仓库根执行 `npm install`（用于 `fflate` 等 Node 依赖；Node 仅用于部署脚本、部署脚本单测与浏览器 E2E，生产运行时是 Go）；`DEPLOY_NOTES.md` 只写**本次**部署的更新、修复和移除项，部署脚本把它作为 `DEPLOY_NOTES` 注入应用，并把已发送的条目记到 `.deploy-notes-sent`，发送前剔除重复条目，因此更新日志不会跨版本重复。应用启动后向 UID `946019147` 发送一次本次更新与部署信息（地址、AI Provider 管理页完整地址、build），并通过 `/api/health` 的 `deployLog` 暴露发送状态。
 - AI Provider 独立管理页：`<PUBLIC_BASE>/admin/providers`（不挂公开入口、`noindex,nofollow`、暗色 PC 双栏/手机单列）；需要设置管理员环境变量 `ADMIN_PASSWORD`、`PROVIDER_CONFIG_KEY` 与持久卷内的 `PROVIDER_STORE_PATH`。未配置管理员口令时页面只显示未启用登录壳，`/admin/api/*` 返回 404。部署完成消息中的管理页地址始终使用完整 URL，未配置口令时注明返回 404。
-- 部署脚本修复了旧 `BUILD` 变量覆盖新构建号的问题，并注入 `PORT`、`BUILD`、`PUBLIC_DIR`、`FONT_FILE`、`FONT_FILE_SEMIBOLD`、`FONT_FILE_EMOJI`、`FONT_FILE_FALLBACKS`、`DEPLOY_LOG_CHAT`、`DEPLOY_NOTES`，不恢复已废弃的 Telegraph/Node 变量。
+- 部署脚本修复了旧 `BUILD` 变量覆盖新构建号的问题，并注入 `PORT`、`BUILD`、`PUBLIC_DIR`、`FONT_FILE`、`FONT_FILE_SEMIBOLD`、`FONT_FILE_EMOJI`、`FONT_FILE_FALLBACKS`、`DEPLOY_LOG_CHAT`、`DEPLOY_NOTES`，不恢复已废弃的 Telegraph 变量或 `HOST`/`NODE_ENV`。
 - `--replace` 会删除并重建同名应用，保留 Bot token、自定义域名、管理员密码等既有变量和加密 provider 配置，但不重新申请证书；新端点先作为 `PUBLIC_ASSET_BASE`/`TELEGRAM_PUBLIC_BASE`，重启后生效。
 - 部署脚本当前始终将 `guest_message` 放入 `allowed_updates`；Go 应用启动的 `SetWebhook` 默认包含 `guest_message`，`TELEGRAM_GUEST_QUERIES=0/false/off/no` 时省略（部署脚本在 app 重启后也会 `setWebhook`，最终订阅以 `getWebhookInfo` 为准；opt-out 时 `Handle` 忽略 guest 更新）。应用启动在 `SetWebhook` 成功后先以独立 `getMe` 预检 `supports_guest_queries`（true 则直接 `enabled`，不调用 `setMySettings`）；否则调用 `setMySettings` 并在成功后再次 `getMe` 核对。Guest Mode 需 Bot 绑定 active 且未封禁的 Fragment 用户名（fragment.com 获取/分配给 Bot，可能一次性费用；未绑定时 setMySettings/BotFather 会返回错误，绑定后需重启/重新部署触发启动检测，或手动开启后重启）；启用失败只记告警（日志带脱敏 API `status`/`description` 或 outcome）并让 `/api/health` 的 `telegramGuest` 为 `failed`、`degradedReasons` 含 `telegram_guest_failed`，不阻塞 webhook/inline/member 且不改变 `ready`。
 - Go 部署包包含 `docker-compose.yml`，创建应用时声明持久卷 `xpost-provider-data:/data`（Cloady 的卷只在创建时固定，删除应用会永久删除卷/数据）。`PROVIDER_STORE_PATH` 默认 `/data/providers.json`；已有自定义值时保留，但必须位于 `/data/` 下，否则脚本在删除旧应用前中止。

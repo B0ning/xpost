@@ -1,6 +1,6 @@
 # 配置、部署与运维
 
-本文以当前生产实现 **Go 服务（`go/`）** 为准。旧 Node 参考实现（`server.js`、`lib/`）的环境变量和磁盘缓存行为见文末「Legacy Node」；不要把 Node 变量写进 Go 部署。
+本文以当前唯一生产实现 **Go 服务（`go/`）** 为准。
 
 ## 环境变量
 
@@ -33,7 +33,7 @@
 | `DEPLOY_LOG_CHAT` | 空 | 部署更新日志发送到的 Telegram chat ID；部署脚本设为 `946019147` |
 | `DEPLOY_NOTES` | 空 | 本次部署更新说明；由部署脚本从 `DEPLOY_NOTES.md` 生成 |
 
-`HOST`、`NODE_ENV`、`RATE_LIMIT_DISABLED`、`FULL_TIMEOUT_MS`、`BOT_FULL_TIMEOUT_MS`、`CARD_FAILURE_TTL_MS`、`IMAGE_FETCH_TIMEOUT` 仅存在于旧 Node 实现，Go 服务不读取。
+Go 服务不读取 `HOST`/`NODE_ENV`，端口由 `PORT` 控制。
 
 ### 上游抓取
 
@@ -110,11 +110,10 @@
 | --- | --- | --- |
 | `CLOADY_TOKEN` | 无（必填） | Cloady personal API token，建议 `deploy` scope；也可放 `.cloady-token`（已忽略） |
 | `CLOADY_API` | `https://cloady.com/api` | Cloady API 基址 |
-| `CLOADY_RUNTIME` | 非 `go` | 设为 `go` 使用 Go 打包/启动；否则走旧 Node 部署 |
 | `CLOADY_APP` | `xpost` | 应用名 |
 | `CLOADY_ENV` | `production` | 环境 |
 | `CLOADY_REGION` | `jpn1` | 区域；生产示例使用 `usw1` |
-| `CLOADY_PORT` | Go：`3000`；Node：`8787` | 应用端口；Go 部署同时注入 `PORT` |
+| `CLOADY_PORT` | `3000` | 应用端口；同时注入 `PORT` |
 | `CLOADY_WORKSPACE` | 第一个 workspace | 工作区 slug |
 | `CLOADY_CPU` | 现有值或 `1` | `scale.cpu` 单位是半 vCPU：`1` = 0.5 vCPU（免费层上限） |
 | `CLOADY_MEMORY` | 现有值或 `1` | `scale.memory`（GB）；`>1` 需要 Cloady 支付方式，脚本会在删除旧应用前中止 |
@@ -141,7 +140,7 @@
 
 ```bash
 CLOADY_TOKEN=$(cat .cloady-token) \
-CLOADY_APP=xpost CLOADY_RUNTIME=go CLOADY_PORT=3000 CLOADY_REGION=usw1 \
+CLOADY_APP=xpost CLOADY_PORT=3000 CLOADY_REGION=usw1 \
 node scripts/deploy.mjs --replace
 ```
 
@@ -154,7 +153,7 @@ node scripts/deploy.mjs --replace
 
 ### Provider 持久卷迁移（`--replace`）
 
-- 旧应用存在时，脚本先读取现有变量（secret 会 reveal）与自定义域名；Go 还需在删除前备份旧卷中的加密 `providers.json`/`.bak`。
+- 旧应用存在时，脚本先读取现有变量（secret 会 reveal）与自定义域名，并在删除前备份旧卷中的加密 `providers.json`/`.bak`。
 - 旧应用的 `PROVIDER_STORE_PATH` 已有值时优先使用，否则用 `/data/providers.json`（不受本地新路径覆盖影响）；本地环境变量只决定重建后的新路径。
 - 备份通过 Cloady 卷凭据（S3）读取，保存到本地 `data/provider-backups/<app>/`（已忽略、目录 0700、文件 0600、内容不打印）；新应用创建并等待 `/data` 持久卷就绪后恢复到新 `PROVIDER_STORE_PATH`，读回校验 sha256。
 - 旧卷没有任何 Provider 文件时默认 fail closed、不删除旧应用；首次部署确认可设置 `CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP=1` 或提供 `CLOADY_PROVIDER_BACKUP_FILE`。
@@ -163,19 +162,19 @@ node scripts/deploy.mjs --replace
 
 ### 部署流程与中止条件
 
-1. 计算构建号（Go 为打包文件内容 sha256 前 12 位，`BUILD_ID` 可覆盖）。
+1. 计算构建号（打包文件内容 sha256 前 12 位，`BUILD_ID` 可覆盖）。
 2. 上传 zip；已有应用按来源决定原地部署或 `--replace` 删除重建。
-3. 删除前读取变量/域名（Go 另备份 Provider 卷）；创建新应用并等待运行（`/data` 持久卷就绪）。
-4. 如为 Go：恢复 Provider 文件、写入 `PROVIDER_STORE_PATH`、`TELEGRAM_PUBLIC_BASE`、`PUBLIC_ASSET_BASE`、刷新本地 bot token；等待变量生效并重启 app，必要时再重启一次。
+3. 删除前读取变量/域名（并备份 Provider 卷）；创建新应用并等待运行（`/data` 持久卷就绪）。
+4. 恢复 Provider 文件、写入 `PROVIDER_STORE_PATH`、`TELEGRAM_PUBLIC_BASE`、`PUBLIC_ASSET_BASE`、刷新本地 bot token；等待变量生效并重启 app，必要时再重启一次。
 5. 恢复自定义域名（不申请证书）；设置 Telegram webhook（`allowed_updates` 为 `message, inline_query, callback_query, chosen_inline_result, guest_message`；部署脚本当前始终包含 `guest_message`，Go 应用启动的 `SetWebhook` 在 `TELEGRAM_GUEST_QUERIES` 关闭时省略它，最终以 `getWebhookInfo` 为准，默认不丢 pending updates），再轮询 `/api/version` 校验 `startedAt`/`build`。应用启动在 `SetWebhook` 成功后先以独立 `getMe` 预检 `supports_guest_queries`（true 则直接 `enabled`，不调用 `setMySettings`），未支持时再调用 `setMySettings({"supports_guest_queries": true})` 并在成功后再次 `getMe` 核对。Guest Mode 需 Bot 绑定 active 且未封禁的 Fragment 用户名（fragment.com 获取/分配给 Bot，可能一次性费用）；未绑定时 setMySettings/BotFather 返回错误并记录 telegramGuest=failed，但不阻塞部署；绑定后重启/重新部署触发启动检测（或手动开启后重启）。
-6. Go 最终通过 Cloady 卷凭据读回校验 Provider 文件存在/可读/sha256 一致；发送/等待负责人部署日志（包含管理页完整地址）。
+6. 最终通过 Cloady 卷凭据读回校验 Provider 文件存在/可读/sha256 一致；发送/等待负责人部署日志（包含管理页完整地址）。
 
 中止条件包括：缺少 `CLOADY_TOKEN`；upload 来源无 `--replace`；目标应用和本地均没有 `TELEGRAM_BOT_TOKEN`；内存 `>1`；`PROVIDER_STORE_PATH` 不在 `/data/` 内或旧卷没有匹配挂载导致无法确认备份安全；旧卷无 Provider 文件且未显式允许空备份；8 分钟内未 running；`build` 不匹配或 Provider 恢复/校验失败。
 
 ### 只读演练
 
 ```bash
-CLOADY_TOKEN=$(cat .cloady-token) CLOADY_APP=xpost CLOADY_RUNTIME=go \
+CLOADY_TOKEN=$(cat .cloady-token) CLOADY_APP=xpost \
   CLOADY_PORT=3000 CLOADY_REGION=usw1 node scripts/deploy.mjs --replace --dry-run
 ```
 
@@ -258,7 +257,3 @@ Admin 管理页无新增环境变量；only-dark 语义 token/样式、分区编
 - `/admin/*`：管理员环境变量为空时 `/admin/providers` 只返回无数据的登录壳，`/admin/api/*` 与其他 `/admin/*` 返回 404；管理页不发公开导航入口，带 `noindex,nofollow`、`X-Frame-Options: DENY`、`nosniff`、Referrer-Policy 与 CSP。API 会话内存存储最多 32 个/12h；Cookie `Path=/admin`、`HttpOnly`、`SameSite=Strict`，HTTPS 时 `Secure`；写操作要求 CSRF header + 同源 Origin/Referer；API 响应带 `Cache-Control: no-store`、CSP、`nosniff`、`noindex`，不输出 CORS 头；请求体 ≤64 KiB。
 - Provider 配置仅通过 `provider.ProviderStore` 访问；API 响应与页面不包含已保存 key；日志脱敏已注册密钥；管理页 E2E 检查浏览器 URL/请求/响应/页面文本/日志均不泄露 API key 或上游原始响应。翻译链每次请求使用 Provider 快照，旧 revision 挂起请求会被取消/丢弃，防止结果串版本。
 - HTML/OG 输出均经过转义；静态文件限制在 `PUBLIC_DIR` 内；Telegram token/Provider key 仅通过环境变量或平台 secret 注入。
-
-## Legacy Node（历史参考，非生产）
-
-根目录 `server.js` 与 `lib/` 仍保留用于行为对照和旧 Node 测试，不用于 Go 生产部署。以下 Node 变量/机制仅属于旧实现：`HOST`、`NODE_ENV`、`RATE_LIMIT_DISABLED`、`FULL_TIMEOUT_MS`、`BOT_FULL_TIMEOUT_MS`、`IMAGE_FETCH_TIMEOUT`、`CARD_FAILURE_TTL_MS`、旧 Node 的 `PORT=8787` 和 `TRANSLATE_TIMEOUT=25000` 默认值；旧 Node 的磁盘卡片缓存 `data/cards`、内存图片代理缓存/`x-proxy-cache` 响应头、1×1 占位图以及独立的 `editMessageReplyMarkup` 清键盘请求均已不在 Go 实现中。Node 测试命令见 [testing.md](./testing.md)。

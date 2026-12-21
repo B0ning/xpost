@@ -1,6 +1,6 @@
 # XPost 项目 Specification
 
-> 当前实现：Go 服务（`go/`）为生产入口，旧 Node（`server.js`、`lib/`）仅作行为参考。
+> 当前实现：Go 服务（`go/`）是唯一生产实现。
 > 本文是当前规格摘要；环境变量/部署细节见 [docs/configuration.md](docs/configuration.md)，HTTP/Admin 管理页/API 见 [docs/http-api.md](docs/http-api.md)，数据流与缓存见 [docs/architecture.md](docs/architecture.md)，测试见 [docs/testing.md](docs/testing.md)。
 
 ## 1. 产品目标
@@ -29,7 +29,7 @@
 - `go/internal/textutil`、`internal/logging`、`internal/trace`、`internal/metrics`、`internal/model`：共用排版、结构化日志脱敏、追踪与 Prometheus 指标。
 - 根 `Dockerfile`：Go 多阶段构建 → distroless，复制 `public/` 与所需字体；`docker-compose.yml` 声明 `/data` 持久卷。
 - `public/`：浏览器解析页、样式、浏览器导出与二维码编码器；`public/admin/`：AI Provider 独立管理页（`providers.html/.css/.js`）。
-- 旧 Node：`server.js`、`lib/*.js` 保留作参考与旧测试；不再作为生产入口，Telegraph 包/页面/依赖已移除。
+- `scripts/`：Cloady 部署（`deploy.mjs`/`deploy-lib.mjs`）与统一验证门禁（`verify.mjs`）；`test/`：部署脚本单测（`deploy-lib.test.js`）与浏览器 E2E。Node 仅用于这些脚本/测试，不是生产运行时。
 
 ## 3. HTTP API 摘要
 
@@ -142,7 +142,7 @@ Tweet 数据要求：
 
 ## 9. 测试与验收
 
-- 统一门禁：`npm run verify`（gofmt → Go 单测 → 指定 race 包 → Linux 构建 → Node 单测 → 浏览器 E2E）；快速：`npm run verify -- --quick`；细节见 [docs/testing.md](docs/testing.md)。
+- 统一门禁：`npm run verify`（gofmt → Go 单测 → 指定 race 包 → Linux 构建 → 部署脚本单测 → 浏览器 E2E）；快速：`npm run verify -- --quick`；细节见 [docs/testing.md](docs/testing.md)。
 - Go 单测不访问外网；上游/翻译/Telegram/媒体用本地 `httptest` 或注入替身；E2E 使用 `test/mock-upstream.mjs`，管理页 E2E 为 `test/admin-providers.e2e.mjs`。
 - 必须覆盖的关键回归：quick/full 与后台补齐、卡片单飞/超时/取消/缓存上限/上传校验、媒体代理重试与 page 切片、webhook 队列满 503、health 降级原因、trace attempts 确定性、Admin 认证/CSRF/Origin/限流/key 脱敏、管理页登录/CRUD/排序/只写密钥/冲突重载/退出失效/模型拉取状态机/PC 与手机布局/无公开入口、部署日志管理页 URL、Provider store 版本冲突与迁移、Provider 分组回退/冷却/重试/errorClass/revision 隔离/整链测试与脱敏、公网 only-dark 语义 token/焦点环/二维码/媒体/标签/PC 与手机布局。
 
@@ -152,7 +152,7 @@ Tweet 数据要求：
 - 不让用户点击第二个解析按钮；inline 选中后必须自动解析。
 - 不使用 emoji/字符充当 X 数据图标；不给二维码加白色底板/边框/quiet-zone。
 - 不把 Noto Sans SC 作为卡片默认字体；不横向压扁文字；不返回纯色/1×1 占位图。
-- 不把旧 Node 的环境变量、磁盘卡片缓存或全局关闭限流等行为写回 Go 生产。
+- 不引入已废弃的 `HOST`/`NODE_ENV`、磁盘卡片缓存或全局关闭限流等旧行为。
 - 翻译链始终以 Provider 快照隔离请求，禁止让旧 revision 缓存或挂起结果串到新配置；Provider 存储不可用/未注入 ChainTester 时按真实错误返回 503，不伪装为已执行。
 
 ## 11. Admin UI 设计契约（#47，已实现）

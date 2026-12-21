@@ -9,7 +9,7 @@ XPost 把 x.com / twitter.com 的帖子转换成可分享的网页解析页、�
 | [architecture.md](./architecture.md) | 模块职责、数据流、缓存、队列、媒体与导出卡管线 |
 | [http-api.md](./http-api.md) | HTTP 路由、参数、错误、限流、缓存头、Telegram webhook、Admin 管理页与 API |
 | [configuration.md](./configuration.md) | Go 环境变量、Provider 存储、部署、运维与故障排查 |
-| [testing.md](./testing.md) | Go/Node 测试命令、E2E、mock 与测试约定 |
+| [testing.md](./testing.md) | Go 测试与部署脚本单测命令、E2E、mock 与测试约定 |
 
 ### 当前功能设计（已实现）
 
@@ -35,7 +35,7 @@ FONT_FILE_SEMIBOLD=../assets/fonts/PingFangSC-Semibold.ttf \
 ./xpostd
 ```
 
-打开 `http://127.0.0.1:3099/`。Go 服务默认监听 `:PORT`（默认 `3000`），不读取 Node 的 `HOST`/`NODE_ENV`。生产部署由根 Dockerfile 提供 `/app/public` 与字体变量。
+打开 `http://127.0.0.1:3099/`。Go 服务默认监听 `:PORT`（默认 `3000`），不读取 `HOST`/`NODE_ENV`。生产部署由根 Dockerfile 提供 `/app/public` 与字体变量。
 
 可选的 AI Provider 独立管理页位于 `<PUBLIC_BASE>/admin/providers`（不挂首页/解析页导航，`noindex,nofollow`，暗色 PC 双栏/手机单列）。需要设置管理员环境变量 `ADMIN_PASSWORD`、`PROVIDER_CONFIG_KEY`（32 字节 base64）与可写的持久卷 `PROVIDER_STORE_PATH`；未配置管理员口令时页面只可加载未启用登录壳，`/admin/api/*` 与其他 `/admin/*` 返回 404 且不会打开 Provider 存储。详见 [configuration.md](./configuration.md) 与 [http-api.md](./http-api.md#管理页与管理-apiadmin)。
 
@@ -44,9 +44,9 @@ FONT_FILE_SEMIBOLD=../assets/fonts/PingFangSC-Semibold.ttf \
 统一门禁与浏览器 E2E（新 worktree 首次运行前先在仓库根 `npm install`）：
 
 ```bash
-npm install                   # Node 测试/部署/E2E 依赖（fflate、@napi-rs/canvas、playwright-core 等）
-npm run verify                # gofmt + Go 单测 + race + Linux build + Node 单测 + 浏览器 E2E
-npm run verify -- --quick     # gofmt + Go 单测 + Node 单测
+npm install                   # 部署脚本/单测/E2E 依赖（fflate、@napi-rs/canvas、playwright-core、jsqr 等）
+npm run verify                # gofmt + Go 单测 + race + Linux build + 部署脚本单测 + 浏览器 E2E
+npm run verify -- --quick     # gofmt + Go 单测 + 部署脚本单测
 npm run test:e2e              # Go 导出卡浏览器 E2E（需要 Chrome/Edge）
 node test/admin-providers.e2e.mjs  # AI Provider 管理页 E2E（需要 Chrome/Edge）
 ```
@@ -55,7 +55,7 @@ node test/admin-providers.e2e.mjs  # AI Provider 管理页 E2E（需要 Chrome/E
 
 - Go 工具链按 `go/go.mod`（当前 `go 1.26.0`；根 Dockerfile 用 `golang:1.27` 构建）。
 - Go 运行需要 `public/` 静态资源与字体文件（PingFang Medium/Semibold + emoji/fallback）；Docker 会复制所需字体。字体分发需自行确认许可。
-- Node.js >= 20 仅用于部署脚本、旧 Node 参考实现测试和浏览器 E2E。
+- Node.js >= 20 仅用于部署脚本、部署脚本单测和浏览器 E2E，不是生产运行时。
 - 浏览器 E2E 需要本机 Chrome/Edge，或通过 `CHROME_PATH` 指定。
 
 ## 目录结构
@@ -79,10 +79,9 @@ go/internal/metrics/      固定 label 的 Prometheus 指纹计数器
 public/                   浏览器解析页、样式、浏览器导出与 QR 编码器
 public/admin/             AI Provider 独立管理页（providers.html/.css/.js）
 scripts/                  deploy.mjs / deploy-lib.mjs / verify.mjs / build-card-emoji.py
-test/                     Node 单测、mock 上游、Go 导出 E2E、Admin 管理页 E2E、旧 Node 网页审查 E2E
+test/                     部署脚本单测、mock 上游、Go 导出 E2E、公网页审查 E2E、Admin 管理页 E2E
 assets/fonts/             PingFang 与多语言/Emoji 字体
 Dockerfile, docker-compose.yml   Go 部署构建与 /data 持久卷声明
-server.js, lib/           旧 Node 参考实现（非生产）
 data/                     本地运行期忽略目录：domains.json、provider-backups/（不是服务缓存）
 docs/                     本套文档
 ```
@@ -99,6 +98,6 @@ docs/                     本套文档
 
 - **Provider 回退链**：ProviderStore 已接入 Translator/Service；启用分组按顺序回退，单 Provider/冷却/重试/errorClass 与 revision 热更新隔离（旧缓存与挂起 flight 不串版本）；无 ProviderStore 时保留 `TRANSLATE_*` 环境变量兼容路径；管理页整链测试使用真实回退引擎并返回逐 attempt 摘要。
 - **Admin 管理页**：`/admin/providers` 独立页面由 Go 服务提供；支持登录、Provider/分组 CRUD/排序/启停、只写密钥、单 Provider 与整链测试、冲突重载与退出；部署更新日志附带完整管理页 URL。
-- **旧 Node 参考实现**：`server.js`、`lib/` 及 `npm start`/`npm test`/`node test/web-review.e2e.mjs` 仍保留作行为对照；其中的 `data/cards` 磁盘缓存、`x-proxy-cache` 图片缓存、1×1 占位图、`RATE_LIMIT_DISABLED`、独立清键盘请求与旧 `PORT=8787` 默认值都不属于 Go 生产实现。
+- **Node 仅用于工具链**：`scripts/deploy.mjs`、`scripts/verify.mjs` 与 `test/*.e2e.mjs` 依赖 Node（仓库根 `npm install`）；Go 生产服务本身不依赖 Node。磁盘卡片缓存、`x-proxy-cache` 图片缓存、1×1 占位图与 `PORT=8787` 默认值均不在当前实现中。
 - **单实例假设**：所有内存缓存、队列、trace 与 Admin 会话只在单进程内有效，不跨实例共享。
 - **Rich Message 长度/媒体能力**由 Telegram 校验，超限时按代码中的降级变体重试；卡片 PNG 超过 1.5MB 或高度超过 6000px 时整体缩放。

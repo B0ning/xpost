@@ -1,6 +1,6 @@
 # HTTP API
 
-本文描述当前 Go 服务（`go/cmd/xpostd`）的 HTTP 接口。旧 Node 实现只在文末作为历史参考。
+本文描述当前 Go 服务（`go/cmd/xpostd`）的 HTTP 接口。
 
 ## 约定
 
@@ -360,7 +360,3 @@ HTTP API 超限统一返回 `429 RATE_LIMITED` + `Retry-After`（单位秒，至
 
 - `/admin/providers` 采用 only-dark 语义 token/层级与 Read Frog clean-room 交互参考（见 [design/ui-read-frog-alignment.md](./design/ui-read-frog-alignment.md)），保留现有显式保存条、ETag/`If-Match`/412 重载、只写密钥、单 Provider 测试、整链测试、安全头/无公开入口与 PC 双栏/手机单列布局。
 - 模型字段接入 `POST /admin/api/providers/{id}/models` 的 idle/loading/error/empty/success 状态机、可搜索模型列表与手动输入；接口契约见上方的 `POST /admin/api/providers/{id}/models` 与 [design/provider-model-list.md](./design/provider-model-list.md)。
-
-## Legacy Node 说明
-
-旧 `server.js`/`lib/` 的接口和缓存行为（如 `data/cards` 磁盘缓存、内存图片缓存 `x-proxy-cache`、1×1 占位图、单独清键盘请求、`RATE_LIMIT_DISABLED` 关闭全部限流及旧默认端口 `8787`）仅属于历史参考，不代表当前 Go 生产服务；Go 部署与测试以本文与 [testing.md](./testing.md) 为准。

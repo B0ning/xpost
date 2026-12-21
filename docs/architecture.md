@@ -115,4 +115,4 @@ flowchart LR
 - **Admin 模型拉取 API（#46）**：`POST /admin/api/providers/{id}/models` 从已保存快照取 BaseURL/APIKey，服务端代理 OpenAI-compatible `GET <base_url>/models`，复用认证/CSRF/Origin/限流/8s 超时/SSRF/错误分类/脱敏/1 MiB 响应上限；不修改 ProviderStore schema/revision，不落库/不写翻译缓存。详见 `docs/design/provider-model-list.md`。
 - **公网静态 UI（#48）**：`public/style.css` 的 `:root` 直接定义 only-dark 语义 token（中性分层背景/表面/边框、XPost 蓝、状态色、elevation、focus-visible），HTML 固定 `data-theme="dark"`/`color-scheme: only dark`，无浅色分支/主题切换；保留首页居中输入、解析页 PC 双栏 sticky 二维码、手机 QR 前置/底部固定操作栏/≥44px 触控、媒体完整展示、查看器/导出预览、深底浅色二维码与 OG/播放器页；`test/web-review.e2e.mjs` 运行在 Go-backed `xpostd` 上并断言上述契约与 only-dark token。详见 `docs/design/ui-read-frog-alignment.md` 与 `docs/testing.md`。
 - Provider 分组回退链/ChainTester、Admin API 与 AI Provider 独立管理页均已接入；Provider revision 变化时翻译缓存、冷却状态与挂起请求按版本隔离，旧结果不写回新版本。
-- 单实例运行：内存缓存、队列、trace 与 Admin 会话不跨实例共享；旧 Node 参考实现不参与生产。
+- 单实例运行：内存缓存、队列、trace 与 Admin 会话不跨实例共享。

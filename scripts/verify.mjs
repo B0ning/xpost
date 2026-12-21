@@ -1,5 +1,5 @@
 // Unified local/CI verification gate for XPost.
-// Default (full): gofmt, go test ./..., key race tests, Linux build, Node tests,
+// Default (full): gofmt, go test ./..., key race tests, Linux build, deploy-lib tests,
 // browser E2E. --quick skips race/Linux build/browser E2E for fast loops.
 // SKIP_E2E=1 skips both browser E2E suites and prints why.
 import { spawnSync } from 'node:child_process';
@@ -97,8 +97,8 @@ if (!quick) {
   });
 }
 
-run('Node unit tests', process.execPath, [
-  '--test', 'test/xpost.test.js', 'test/server-card.test.js', 'test/edge-cases.test.js',
+run('Deploy lib tests', process.execPath, [
+  '--test', 'test/deploy-lib.test.js',
 ]);
 
 if (!quick) {

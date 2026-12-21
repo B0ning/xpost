@@ -1,0 +1,332 @@
+// 部署脚本工具测试：打包清单、Provider 迁移/S3 签名、build 标识与 webhook 开关。
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  collectPackageFiles, createS3VolumeClient, DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled,
+  findProviderVolume, goBuildId, hashPackageFiles, normalizeContainerPath, packageInclude,
+  planProviderMigration, providerBackupEntries, providerStoreWithinMount, providerVolumeObjectKey,
+  readProviderBackup, requireProviderBackupFiles, resolveProviderMigrationPaths, resolveProviderStorePath,
+  restoreProviderBackup, sha256Hex, signS3Request, verifyProviderBackup,
+} from '../scripts/deploy-lib.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+test('部署脚本仅在显式开关下丢弃待处理更新', () => {
+  assert.equal(dropPendingUpdatesEnabled({}), false);
+  assert.equal(dropPendingUpdatesEnabled({ CLOADY_DROP_PENDING_UPDATES: '0' }), false);
+  assert.equal(dropPendingUpdatesEnabled({ CLOADY_DROP_PENDING_UPDATES: '' }), false);
+  assert.equal(dropPendingUpdatesEnabled({ CLOADY_DROP_PENDING_UPDATES: '1' }), true);
+  assert.equal(dropPendingUpdatesEnabled({ CLOADY_DROP_PENDING_UPDATES: 'true' }), true);
+});
+
+test('部署 include 打包断言包含运行时、字体与 compose 持久卷且不包含 server.js/lib', () => {
+  const files = collectPackageFiles(ROOT, packageInclude());
+  for (const file of [
+    'Dockerfile', 'docker-compose.yml', 'go/go.mod', 'go/cmd/xpostd/main.go', 'public/index.html',
+    'assets/fonts/PingFangSC-Medium.ttf', 'assets/fonts/PingFangSC-Semibold.ttf',
+    'assets/fonts/NotoEmoji-Regular.ttf',
+  ]) {
+    assert.ok(file in files, `Go 部署包缺少 ${file}`);
+  }
+  assert.match(new TextDecoder().decode(files['docker-compose.yml']), /xpost-provider-data:\/data/);
+  assert.ok(!('server.js' in files), '部署包不应包含 server.js');
+  assert.ok(!Object.keys(files).some((name) => name.startsWith('lib/')), '部署包不应包含 lib/');
+});
+
+test('provider 持久卷路径、挂载映射与卷选择规则', () => {
+  assert.equal(DEFAULT_PROVIDER_STORE_PATH, '/data/providers.json');
+  assert.equal(resolveProviderStorePath({}, {}), DEFAULT_PROVIDER_STORE_PATH);
+  assert.equal(
+    resolveProviderStorePath(
+      { PROVIDER_STORE_PATH: ' /data/custom/config.json ' },
+      { PROVIDER_STORE_PATH: '/data/other.json' },
+    ),
+    '/data/custom/config.json',
+  );
+  assert.equal(resolveProviderStorePath({}, { PROVIDER_STORE_PATH: '/data/env.json' }), '/data/env.json');
+  assert.equal(resolveProviderStorePath({}, { PROVIDER_STORE_PATH: 'relative.json' }), 'relative.json');
+  assert.equal(normalizeContainerPath('/data//nested/../providers.json'), '/data/providers.json');
+  assert.equal(providerStoreWithinMount('/data/providers.json'), true);
+  assert.equal(providerStoreWithinMount('/data'), false);
+  assert.equal(providerStoreWithinMount('/app/data/providers.json'), false);
+  assert.equal(providerVolumeObjectKey('/', '/data/providers.json'), 'data/providers.json');
+  assert.equal(providerVolumeObjectKey('/data', '/data/providers.json'), 'providers.json');
+  assert.equal(providerVolumeObjectKey('/data', '/data/nested/config.json'), 'nested/config.json');
+  assert.equal(providerVolumeObjectKey('/other', '/data/providers.json'), null);
+
+  const serviceVolume = { kind: 'service', name: 'app', mountPath: '/', component: 'app' };
+  const dataVolume = { kind: 'volume', name: 'xpost-provider-data', mountPath: '/data', component: 'app' };
+  assert.equal(findProviderVolume([serviceVolume, dataVolume], '/data/providers.json').kind, 'volume');
+  assert.equal(findProviderVolume([serviceVolume], '/data/providers.json').kind, 'service');
+  assert.equal(findProviderVolume([serviceVolume], '/data/providers.json', { requirePersistent: true }), null);
+  assert.deepEqual(
+    providerBackupEntries(dataVolume, '/data/providers.json').map(({ role, filename, objectKey }) => ({
+      role, filename, objectKey,
+    })),
+    [
+      { role: 'primary', filename: 'providers.json', objectKey: 'providers.json' },
+      { role: 'backup', filename: 'providers.json.bak', objectKey: 'providers.json.bak' },
+    ],
+  );
+});
+
+test('旧应用默认路径与本地自定义路径分离迁移且 dry-run 计划一致', async () => {
+  const serviceVolume = { kind: 'service', name: 'app', mountPath: '/', component: 'app' };
+  const dataVolume = { kind: 'volume', name: 'xpost-provider-data', mountPath: '/data', component: 'app' };
+  const env = { PROVIDER_STORE_PATH: '/data/custom/providers.json' };
+
+  const paths = resolveProviderMigrationPaths({}, env);
+  assert.equal(paths.priorStorePath, '/data/providers.json');
+  assert.equal(paths.storePath, '/data/custom/providers.json');
+
+  const plan = planProviderMigration({
+    values: {}, env, existing: true, volumes: [serviceVolume], composeIncluded: true,
+  });
+  assert.equal(plan.backupStorePath, '/data/providers.json');
+  assert.equal(plan.backupVolume.kind, 'service');
+  assert.deepEqual(
+    plan.backupEntries.map((entry) => entry.objectKey),
+    ['data/providers.json', 'data/providers.json.bak'],
+  );
+  assert.equal(plan.storePath, '/data/custom/providers.json');
+  assert.equal(plan.ok, true);
+
+  const customPaths = resolveProviderMigrationPaths(
+    { PROVIDER_STORE_PATH: '/data/old/custom.json' },
+    env,
+  );
+  assert.equal(customPaths.priorStorePath, '/data/old/custom.json');
+  assert.equal(customPaths.storePath, '/data/old/custom.json');
+
+  const fresh = planProviderMigration({ values: {}, env, existing: false, volumes: [], composeIncluded: true });
+  assert.equal(fresh.backupStorePath, '/data/custom/providers.json');
+  assert.equal(fresh.backupVolume, null);
+  assert.equal(fresh.ok, true);
+
+  const missing = planProviderMigration({
+    values: {}, env, existing: true,
+    volumes: [{ kind: 'service', name: 'app', mountPath: '/app' }],
+    composeIncluded: true,
+  });
+  assert.equal(missing.backupVolume, null);
+  assert.equal(missing.ok, false);
+
+  const now = () => new Date('2026-12-20T05:00:00.000Z');
+  const makeFetch = (objects) => async (url, options = {}) => {
+    const key = new URL(url).pathname.split('/').slice(2).join('/');
+    const method = options.method ?? 'GET';
+    if (method === 'GET') {
+      if (!objects.has(key)) return new Response('', { status: 404 });
+      return new Response(objects.get(key), { status: 200 });
+    }
+    if (method === 'PUT') {
+      objects.set(key, Buffer.from(options.body));
+      return new Response(null, { status: 200 });
+    }
+    return new Response('', { status: 405 });
+  };
+  const getVolumeKeys = async (volume) => ({
+    s3: {
+      endpoint: 'https://s3.cloady.io', bucket: `bucket-${volume.name}`, region: 'auto',
+      forcePathStyle: true, accessKeyId: 'AK', secretAccessKey: 'SK',
+    },
+  });
+  const oldObjects = new Map([['data/providers.json', Buffer.from('old-default-encrypted')]]);
+  const backup = await readProviderBackup({
+    volumes: [serviceVolume],
+    storePath: plan.backupStorePath,
+    getVolumeKeys,
+    fetchImpl: makeFetch(oldObjects),
+    now,
+  });
+  assert.equal(backup.entries.length, 1);
+  assert.equal(backup.entries[0].sourceKey, 'data/providers.json');
+
+  const newObjects = new Map();
+  const restored = await restoreProviderBackup({
+    volumes: [dataVolume],
+    storePath: plan.storePath,
+    entries: backup.entries,
+    getVolumeKeys,
+    fetchImpl: makeFetch(newObjects),
+    now,
+  });
+  assert.equal(restored.written.length, 1);
+  assert.equal(restored.written[0].objectKey, 'custom/providers.json');
+  assert.deepEqual(newObjects.get('custom/providers.json'), Buffer.from('old-default-encrypted'));
+  assert.throws(() => requireProviderBackupFiles([]), /旧卷没有找到 provider 配置文件/);
+  assert.deepEqual(requireProviderBackupFiles([], { allowEmpty: true }), []);
+  assert.equal(requireProviderBackupFiles([{ role: 'primary' }]).length, 1);
+
+  await assert.rejects(
+    () => readProviderBackup({
+      volumes: [serviceVolume],
+      storePath: plan.backupStorePath,
+      getVolumeKeys,
+      fetchImpl: async () => { throw new Error('s3 unavailable'); },
+      now,
+    }),
+    /s3 unavailable/,
+  );
+});
+
+test('Cloady 卷 S3 SigV4 签名与读写客户端', async () => {
+  const s3 = {
+    endpoint: 'https://s3.cloady.io', bucket: 'bucket-1', region: 'auto',
+    forcePathStyle: true, accessKeyId: 'AKIATEST', secretAccessKey: 'SECRETKEY',
+  };
+  const now = new Date('2026-12-20T05:00:00.000Z');
+  const signed = signS3Request({
+    s3, method: 'GET', key: 'data/providers.json',
+    query: { prefix: 'data/', 'list-type': '2', x: 'a b' }, now,
+  });
+  assert.equal(
+    signed.url,
+    'https://s3.cloady.io/bucket-1/data/providers.json?list-type=2&prefix=data%2F&x=a%20b',
+  );
+  assert.equal(signed.headers['x-amz-date'], '20261220T050000Z');
+  assert.equal(signed.headers['x-amz-content-sha256'], sha256Hex(Buffer.alloc(0)));
+  assert.match(
+    signed.headers.authorization,
+    /^AWS4-HMAC-SHA256 Credential=AKIATEST\/20261220\/auto\/s3\/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/,
+  );
+  assert.ok(!JSON.stringify(signed).includes('SECRETKEY'));
+  const put = signS3Request({ s3, method: 'PUT', key: 'providers.json', body: Buffer.from('payload'), now });
+  assert.equal(put.headers['x-amz-content-sha256'], sha256Hex(Buffer.from('payload')));
+
+  const objects = new Map([['providers.json', Buffer.from('encrypted')]]);
+  const requests = [];
+  const fetchImpl = async (url, options = {}) => {
+    requests.push({ url, options });
+    const key = new URL(url).pathname.replace(/^\/bucket-1\//, '');
+    const method = options.method ?? 'GET';
+    if (method === 'GET') {
+      if (!objects.has(key)) return new Response('', { status: 404 });
+      return new Response(objects.get(key), { status: 200 });
+    }
+    if (method === 'PUT') {
+      objects.set(key, Buffer.from(options.body));
+      return new Response(null, { status: 200 });
+    }
+    return new Response('', { status: 405 });
+  };
+  const client = createS3VolumeClient(s3, { fetchImpl, now: () => now });
+  assert.deepEqual(await client.getObject('providers.json'), Buffer.from('encrypted'));
+  assert.equal(await client.getObject('missing.json'), null);
+  await client.putObject('providers.json.bak', Buffer.from('backup'));
+  assert.deepEqual(objects.get('providers.json.bak'), Buffer.from('backup'));
+  assert.match(requests[0].options.headers.authorization, /^AWS4-HMAC-SHA256 Credential=AKIATEST\//);
+});
+
+test('--replace provider 配置可跨卷挂载备份、恢复并通过健康校验', async () => {
+  const now = () => new Date('2026-12-20T05:00:00.000Z');
+  const serviceVolume = { kind: 'service', name: 'app', mountPath: '/', component: 'app' };
+  const dataVolume = { kind: 'volume', name: 'xpost-provider-data', mountPath: '/data', component: 'app' };
+  const makeFetch = (objects) => async (url, options = {}) => {
+    const key = new URL(url).pathname.split('/').slice(2).join('/');
+    const method = options.method ?? 'GET';
+    if (method === 'GET') {
+      if (!objects.has(key)) return new Response('', { status: 404 });
+      return new Response(objects.get(key), { status: 200 });
+    }
+    if (method === 'PUT') {
+      objects.set(key, Buffer.from(options.body));
+      return new Response(null, { status: 200 });
+    }
+    return new Response('', { status: 405 });
+  };
+  const keyRequests = [];
+  const getVolumeKeys = async (volume) => {
+    keyRequests.push(`${volume.kind}/${volume.name}`);
+    return {
+      s3: {
+        endpoint: 'https://s3.cloady.io', bucket: `bucket-${volume.name}`, region: 'auto',
+        forcePathStyle: true, accessKeyId: 'AK', secretAccessKey: 'SK',
+      },
+    };
+  };
+
+  const oldObjects = new Map([
+    ['providers.json', Buffer.from('encrypted-primary')],
+    ['providers.json.bak', Buffer.from('encrypted-backup')],
+  ]);
+  const backup = await readProviderBackup({
+    volumes: [serviceVolume, dataVolume],
+    storePath: '/data/providers.json',
+    getVolumeKeys,
+    fetchImpl: makeFetch(oldObjects),
+    now,
+  });
+  assert.equal(backup.volume.kind, 'volume');
+  assert.deepEqual(backup.entries.map((entry) => entry.role), ['primary', 'backup']);
+  assert.equal(backup.entries[0].sha256, sha256Hex(Buffer.from('encrypted-primary')));
+
+  const restoredObjects = new Map();
+  const restored = await restoreProviderBackup({
+    volumes: [serviceVolume, dataVolume],
+    storePath: '/data/providers.json',
+    entries: backup.entries,
+    getVolumeKeys,
+    fetchImpl: makeFetch(restoredObjects),
+    now,
+  });
+  assert.equal(restored.written.length, 2);
+  assert.deepEqual(restoredObjects.get('providers.json'), Buffer.from('encrypted-primary'));
+  assert.deepEqual(restoredObjects.get('providers.json.bak'), Buffer.from('encrypted-backup'));
+
+  const verified = await verifyProviderBackup({
+    volumes: [serviceVolume, dataVolume],
+    storePath: '/data/providers.json',
+    expected: backup.entries,
+    getVolumeKeys,
+    fetchImpl: makeFetch(restoredObjects),
+    now,
+  });
+  assert.equal(verified.verified.length, 2);
+  assert.equal(verified.verified[0].objectKey, 'providers.json');
+
+  await assert.rejects(
+    () => restoreProviderBackup({
+      volumes: [serviceVolume],
+      storePath: '/data/providers.json',
+      entries: backup.entries,
+      getVolumeKeys,
+      fetchImpl: makeFetch(restoredObjects),
+      now,
+    }),
+    /持久卷/,
+  );
+
+  // Old app created before compose had a service filesystem mounted at "/".
+  const legacyObjects = new Map([['data/providers.json', Buffer.from('legacy-encrypted')]]);
+  const legacy = await readProviderBackup({
+    volumes: [serviceVolume],
+    storePath: '/data/providers.json',
+    getVolumeKeys,
+    fetchImpl: makeFetch(legacyObjects),
+    now,
+  });
+  assert.equal(legacy.volume.kind, 'service');
+  assert.equal(legacy.entries.length, 1);
+  assert.equal(legacy.entries[0].sourceKey, 'data/providers.json');
+  assert.deepEqual(legacy.entries[0].bytes, Buffer.from('legacy-encrypted'));
+  assert.ok(keyRequests.includes('volume/xpost-provider-data'));
+  assert.ok(keyRequests.includes('service/app'));
+});
+
+test('Go build 标识来自稳定的打包内容哈希', () => {
+  const files = {
+    'go/main.go': new TextEncoder().encode('package main'),
+    'public/tweet.js': new TextEncoder().encode('const version = 1;'),
+  };
+  const first = goBuildId(files, '');
+  assert.match(first, /^go-[0-9a-f]{12}$/);
+  assert.equal(hashPackageFiles(files), hashPackageFiles({ ...files }));
+  assert.equal(goBuildId({ ...files }, ''), first);
+  assert.notEqual(goBuildId({ ...files, 'go/main.go': new TextEncoder().encode('package main ') }, ''), first);
+  assert.notEqual(goBuildId({ ...files, 'public/tweet.js': new TextEncoder().encode('const version = 2;') }, ''), first);
+  assert.equal(goBuildId(files, 'custom-build'), 'custom-build');
+});
+

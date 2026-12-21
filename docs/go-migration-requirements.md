@@ -18,8 +18,8 @@ XPost 把 x.com / twitter.com 的帖子转换成：
 
 当前生产/本地并存：
 
-- 旧 Node 实现：根目录 `server.js`、`lib/*.js`、`public/*`；保留作对照，不再作为生产入口。
-- 新 Go 实现：`go/`
+- 旧 Node 实现（`server.js`、`lib/*.js`）已移除；当前唯一实现为 `go/`；`public/*` 为浏览器静态资源。
+- Go 实现：`go/`
   - `cmd/xpostd/main.go`
   - `internal/app`：HTTP 路由、静态文件、Telegram webhook、卡片缓存
   - `internal/upstream`：FxTwitter → vxTwitter → fxtwitter fallback，文章反查
@@ -250,7 +250,7 @@ $env:CLOADY_REGION="usw1"
 node scripts/deploy.mjs --replace
 ```
 
-- `scripts/deploy.mjs` 已支持 `CLOADY_RUNTIME=go`：
+- `scripts/deploy.mjs` 仅支持 Go 部署（`CLOADY_RUNTIME` 已无作用）：
   - 打包 `Dockerfile`、`go/`、`assets/`、`public/`；
   - `startCmd=/xpostd`；
   - 设置 `PUBLIC_DIR=/app/public`、`FONT_FILE=/app/assets/fonts/NotoSansSC.ttf`、`BUILD`；
@@ -299,7 +299,7 @@ curl -H 'Range: bytes=0-1023' 'https://<app>/api/video?u=<encoded video>'
 | 卡片 POST/cover | 未实现 |
 | OG/文章页服务端渲染 | 未完整实现 |
 | HLS 重写 | 未实现 |
-| Node 旧代码/测试 | 保留；Node 测试 68/68；Telegraph 已移除 |
+| Node 旧代码/测试 | 已移除；Telegraph 已移除 |
 | Go 测试 | `go test ./...` 通过（在最新动画接入前） |
 | 自定义域名 fixx.cc.cd | TLS 连接重置，需重新申请证书/恢复 DNS |
 

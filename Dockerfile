@@ -2,7 +2,7 @@ FROM golang:1.27 AS build
 WORKDIR /app
 COPY go ./go
 # Only the fonts the renderer uses: the full assets/ directory is 56MB of
-# unused Noto fonts (kept in the repo for the legacy Node reference build).
+# unused Noto fonts.
 COPY assets/fonts/PingFangSC-Medium.ttf ./assets/fonts/
 COPY assets/fonts/PingFangSC-Semibold.ttf ./assets/fonts/
 COPY assets/fonts/NotoSansKR-Regular.ttf ./assets/fonts/

@@ -1,31 +1,31 @@
 # 测试
 
-Go 服务（`go/`）是当前生产实现与主要测试对象；旧 Node 实现保留单元/回归测试，仅作行为参考。浏览器 E2E 均构建并启动 Go `xpostd`。
+Go 服务（`go/`）是当前唯一生产实现与主要测试对象；Node 仅用于部署脚本单测与浏览器 E2E。浏览器 E2E 均构建并启动 Go `xpostd`。
 
 ## 命令
 
 ```bash
-npm run verify                    # 完整门禁：gofmt、Go 单测、race、Linux 构建、Node 单测、浏览器 E2E
-npm run verify -- --quick         # 快速门禁：gofmt、Go 单测、Node 单测（也可用 npm run verify:quick）
+npm run verify                    # 完整门禁：gofmt、Go 单测、race、Linux 构建、部署脚本单测、浏览器 E2E
+npm run verify -- --quick         # 快速门禁：gofmt、Go 单测、部署脚本单测（也可用 npm run verify:quick）
 npm run test:e2e                  # 单独跑 Go 导出图浏览器 E2E（需要 Chrome/Edge）
 node test/web-review.e2e.mjs      # 公网解析页审查 E2E：Go xpostd + mock 上游（only-dark token、布局、媒体、二维码）
 node test/admin-providers.e2e.mjs # AI Provider 管理页 E2E：Go 服务 + 临时加密 ProviderStore + PC/手机布局
 ```
 
-Node 单测、部署脚本与浏览器 E2E 依赖仓库根 `node_modules`；新 worktree 首次运行前先执行 `npm install`（`node_modules/` 已忽略）。`scripts/verify.mjs` 是本地/CI 统一入口，任一步失败即退出非 0：
+部署脚本单测与浏览器 E2E 依赖仓库根 `node_modules`；新 worktree 首次运行前先执行 `npm install`（`node_modules/` 已忽略）。`scripts/verify.mjs` 是本地/CI 统一入口，任一步失败即退出非 0：
 
 - **gofmt**：读取 `go/` 下所有 `.go` 文件，先归一化 CRLF→LF 再交给 `gofmt` 比较，因此在 Windows `core.autocrlf=true` 工作区也不会把换行误判为格式问题。
 - **Go 单测**：`cd go && go test ./...`。
 - **Go race**（仅完整模式）：`go test -race -count=1 ./internal/telegram ./internal/service ./internal/upstream ./internal/trace ./internal/translate`。
 - **Linux 构建**（仅完整模式）：`GOOS=linux CGO_ENABLED=0 go build ./...`。
-- **Node 单测**：`node --test test/xpost.test.js test/server-card.test.js test/edge-cases.test.js`（旧 Node 参考实现与部署工具测试）。
+- **部署脚本单测**：`node --test test/deploy-lib.test.js`（打包清单、Provider 持久卷迁移、S3 SigV4 签名/备份恢复、build 标识与 webhook 开关）。
 - **浏览器 E2E**（仅完整模式且未设置 `SKIP_E2E=1`）：依次 `test/export.e2e.mjs`、`test/web-review.e2e.mjs`（存在时）、`test/admin-providers.e2e.mjs`（存在时）。
 
 `--quick` 跳过 race、Linux 构建与浏览器 E2E。设置 `SKIP_E2E=1` 时完整模式会跳过 export、web-review 与 admin-providers 三个浏览器 E2E 并打印说明。
 
 ### 浏览器 E2E
 
-- `test/export.e2e.mjs` 使用 `@napi-rs/canvas` 与 `playwright-core`：本地构建并启动 Go `xpostd`（不是旧 `server.js`），配合 `test/mock-upstream.mjs` 假上游完成浏览器导出、下载、二维码解码和 JPEG 分页。临时目录 `xpost-e2e-*` 在结束时清理。找不到 Chrome/Edge 时失败（可通过 `CHROME_PATH` 指定）；显式 `SKIP_E2E=1` 才跳过。
+- `test/export.e2e.mjs` 使用 `@napi-rs/canvas` 与 `playwright-core`：本地构建并启动 Go `xpostd`，配合 `test/mock-upstream.mjs` 假上游完成浏览器导出、下载、二维码解码和 JPEG 分页。临时目录 `xpost-e2e-*` 在结束时清理。找不到 Chrome/Edge 时失败（可通过 `CHROME_PATH` 指定）；显式 `SKIP_E2E=1` 才跳过。
 - `test/admin-providers.e2e.mjs` 构建并启动 Go `xpostd`，显式设置临时管理员环境变量 `ADMIN_PASSWORD`、`PROVIDER_STORE_PATH`、`PROVIDER_CONFIG_KEY` 与 `ALLOW_PRIVATE_AI_BASE=1`，使用本地 mock Provider（`POST /v1/chat/completions` 与 `GET /v1/models` 成功/空/401/429/5xx/畸形/超时）验证登录/限流/404、Provider 与分组 CRUD/排序/启停、密钥只写不回显、单 Provider 测试（慢请求期间切换 Provider/保存/重载/退出均不串结果，旧会话延迟 401 不登出新会话；连接字段变更清旧结果）、模型拉取 UI（loading/error+重试/empty/success 可搜索列表选择/手动输入/未保存禁用“先保存再拉取”/本地 429 Retry-After/切换 Provider 丢弃旧响应/不泄漏密钥或上游正文）、整链成功结果与失败 attempt/category/errorClass 展示、Provider 存储未就绪（如缺少 `PROVIDER_CONFIG_KEY`）的友好提示、版本冲突重载、退出失效、PC 1440 与手机 390 布局以及无公开入口；同时断言请求/响应/页面文本/日志不泄露 API key 或上游原始响应。临时加密存储、临时目录 `xpost-admin-e2e-*` 与 mock 在结束时清理；最终验收截图保存在 `test-results/admin-providers/`（`desktop-1440.png`、`mobile-390.png`）。需要 Chrome/Edge（`CHROME_PATH` 可指定），找不到时失败，`SKIP_E2E=1` 时跳过。
 - `test/web-review.e2e.mjs` 本地构建并启动 Go `xpostd`（临时目录 `xpost-web-review-*` 结束时清理），配置 `PUBLIC_DIR`、字体变量与 `test/mock-upstream.mjs` 假上游，并校验 `/api/version` 运行在 Go 构建 `web-review` 上。覆盖 only-dark 语义 token（`:root` 深色 token、`color-scheme: only dark`、无浅色/主题切换控件、卡片/二维码/按钮非纯黑）、`focus-visible` 焦点环、首页居中与手机输入区布局、解析页二维码可解码/深底浅色/标签顺序与颜色、PC 双栏/sticky 侧栏、手机二维码前置/底部固定操作栏/≥44px 触控、媒体完整展示、父帖/引用/嵌套引用、查看器/导出预览与复制/重试行为；截图输出到 `test-results/web-review/`（含 `desktop-home.png`、`mobile-home.png`、`desktop-300-qr-labels-actions.png`、`mobile-300-qr-labels-actions.png`、`desktop-media-9.png`、`mobile-media-9.png` 等）。找不到 Chrome/Edge 时它会退出 0（跳过），与 export/admin-providers E2E 的行为不同。
 - `test-results/` 已被 `.gitignore` 忽略；本地跑完 E2E 后可删除其中产物。
@@ -57,7 +57,7 @@ cd go && go test -count=1 ./...
 cd go && go test -race -count=1 ./internal/telegram ./internal/service ./internal/upstream ./internal/trace ./internal/translate
 cd go && go test -race -count=1 ./internal/admin ./internal/provider ./internal/app
 cd go && GOOS=linux CGO_ENABLED=0 go build ./...
-npm test
+npm test                          # 部署脚本单测（test/deploy-lib.test.js）
 node --check scripts/deploy.mjs scripts/deploy-lib.mjs scripts/verify.mjs
 node test/admin-providers.e2e.mjs # AI Provider 管理页浏览器 E2E（需要 Chrome/Edge）
 SKIP_E2E=1 npm run verify          # 完整门禁但显式跳过三个浏览器 E2E
