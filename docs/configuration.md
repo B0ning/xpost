@@ -26,7 +26,7 @@
 | `LOG_FORMAT` | `json` | 结构化 slog 输出格式：`json` 或 `text` |
 | `TELEGRAM_BOT_TOKEN` | 空 | Bot token；缺失时 `POST /tg/webhook` 返回 `401`，应用不设置 webhook/不发送部署日志 |
 | `TELEGRAM_BOT_USERNAME` | 未设置 | 可选 bot username 覆盖（可带 `@`，大小写不敏感）；未设置时通过 Bot API `getMe` 获取并进程内缓存，用于群/超级群显式 @BOT 与 `/start@bot`/`/help@bot` 识别 |
-| `TELEGRAM_GUEST_QUERIES` | 未设置（开启） | Telegram Guest Mode 开关：`0`/`false`/`off`/`no`（忽略大小写/空白）关闭，其他值或未设置默认开启。关闭后忽略 guest 更新、跳过启动时的 `setMySettings`/能力核对，`/api/health.telegramGuest` 为 `disabled` 且不降级；Go 应用启动的 `SetWebhook` 会省略 `guest_message`（部署脚本仍会写入订阅，最终以 `getWebhookInfo` 为准，guest 更新由 handler 忽略）。开启时启动在 webhook 成功后调用 `setMySettings({"supports_guest_queries":true})` 并独立 `getMe` 核对；失败只告警并降级，不阻塞 webhook/inline/member。也可在 BotFather 的 Bot Settings → Guest Mode 开启 |
+| `TELEGRAM_GUEST_QUERIES` | 未设置（开启） | Telegram Guest Mode 开关：`0`/`false`/`off`/`no`（忽略大小写/空白）关闭，其他值或未设置默认开启。关闭后忽略 guest 更新、跳过启动时的 `getMe` 预检/`setMySettings`/能力核对，`/api/health.telegramGuest` 为 `disabled` 且不降级；Go 应用启动的 `SetWebhook` 会省略 `guest_message`（部署脚本仍会写入订阅，最终以 `getWebhookInfo` 为准，guest 更新由 handler 忽略）。开启时启动在 webhook 成功后先独立 `getMe` 预检 `supports_guest_queries`（true 则直接 `enabled`，不调用 `setMySettings`）；否则调用 `setMySettings({"supports_guest_queries":true})` 并在成功后再次 `getMe` 核对；失败只告警并降级（日志记录脱敏后的 API status/description 或 outcome），不阻塞 webhook/inline/member。也可在 BotFather 的 Bot Settings → Guest Mode 开启 |
 | `TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN` | `6` | inline `fy` 文本翻译每 Telegram 用户（`from.id`）每分钟上限；`inline_query`/`chosen` 共享用户桶，超限不调用 Provider |
 | `TELEGRAM_TEXT_TRANSLATE_WORKERS` | `2` | `fy` chosen 专用 `fyTranslate` 队列 worker 数 |
 | `TELEGRAM_TEXT_TRANSLATE_QUEUE_LEN` | `32` | `fyTranslate` 队列容量；满时 `POST /tg/webhook` 返回 `503 BUSY`，不阻塞 inline/普通/chosen 队列 |
@@ -167,7 +167,7 @@ node scripts/deploy.mjs --replace
 2. 上传 zip；已有应用按来源决定原地部署或 `--replace` 删除重建。
 3. 删除前读取变量/域名（Go 另备份 Provider 卷）；创建新应用并等待运行（`/data` 持久卷就绪）。
 4. 如为 Go：恢复 Provider 文件、写入 `PROVIDER_STORE_PATH`、`TELEGRAM_PUBLIC_BASE`、`PUBLIC_ASSET_BASE`、刷新本地 bot token；等待变量生效并重启 app，必要时再重启一次。
-5. 恢复自定义域名（不申请证书）；设置 Telegram webhook（`allowed_updates` 为 `message, inline_query, callback_query, chosen_inline_result, guest_message`；部署脚本当前始终包含 `guest_message`，Go 应用启动的 `SetWebhook` 在 `TELEGRAM_GUEST_QUERIES` 关闭时省略它，最终以 `getWebhookInfo` 为准，默认不丢 pending updates），再轮询 `/api/version` 校验 `startedAt`/`build`。应用启动在 `SetWebhook` 成功后异步调用 `setMySettings({"supports_guest_queries": true})`，并用独立 `getMe` 核对 `supports_guest_queries`。
+5. 恢复自定义域名（不申请证书）；设置 Telegram webhook（`allowed_updates` 为 `message, inline_query, callback_query, chosen_inline_result, guest_message`；部署脚本当前始终包含 `guest_message`，Go 应用启动的 `SetWebhook` 在 `TELEGRAM_GUEST_QUERIES` 关闭时省略它，最终以 `getWebhookInfo` 为准，默认不丢 pending updates），再轮询 `/api/version` 校验 `startedAt`/`build`。应用启动在 `SetWebhook` 成功后先以独立 `getMe` 预检 `supports_guest_queries`（true 则直接 `enabled`，不调用 `setMySettings`），未支持时再调用 `setMySettings({"supports_guest_queries": true})` 并在成功后再次 `getMe` 核对。
 6. Go 最终通过 Cloady 卷凭据读回校验 Provider 文件存在/可读/sha256 一致；发送/等待负责人部署日志（包含管理页完整地址）。
 
 中止条件包括：缺少 `CLOADY_TOKEN`；upload 来源无 `--replace`；目标应用和本地均没有 `TELEGRAM_BOT_TOKEN`；内存 `>1`；`PROVIDER_STORE_PATH` 不在 `/data/` 内或旧卷没有匹配挂载导致无法确认备份安全；旧卷无 Provider 文件且未显式允许空备份；8 分钟内未 running；`build` 不匹配或 Provider 恢复/校验失败。
@@ -226,7 +226,7 @@ curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
 | 线上 build 不匹配 | 上传包与本地源码不一致；检查 `BUILD_ID`、部署是否用了旧包/旧端点 |
 | 机器人无回复 | `TELEGRAM_BOT_TOKEN`、`TELEGRAM_PUBLIC_BASE`、webhook secret、健康检查的 `telegramWebhook` 状态 |
 | 群回复 @BOT 无反应（Bot 在群内） | 群/超级群回复必须显式 @BOT（且被回复消息须为纯文字并含恰好一个受支持 X 链接）；默认隐私模式仅接收明确命令/回复/提及，必要时将 bot 设为管理员或按 BotFather 关闭隐私模式并重新加群；确认 `TELEGRAM_BOT_USERNAME` 或 `getMe` 可用 |
-| 群回复 @BOT 无反应（Bot 不在群内 / Guest Mode） | 确认 BotFather 的 Bot Settings → Guest Mode 已开启，或启动 `setMySettings` 成功；查看 `/api/health.telegramGuest`（`enabled` 正常，`failed` 查看 `telegram_guest_failed` 与启动告警，`disabled` 检查 `TELEGRAM_GUEST_QUERIES` 或 `getMe.supports_guest_queries`）；`getWebhookInfo.allowed_updates` 必须含 `guest_message`；内容保护（content protection）群不会产生 guest 事件；触发消息必须显式 @BOT，且被回复消息为同聊天纯文字并恰好一个受支持 X 链接；能力核对独立于 `TELEGRAM_BOT_USERNAME`；`answerGuestQuery` 过期/失败不会重试，也不会 fallback 到 `sendMessage` |
+| 群回复 @BOT 无反应（Bot 不在群内 / Guest Mode） | 确认 BotFather 的 Bot Settings → Guest Mode 已开启，或启动 `setMySettings` 成功；启动会先以独立 `getMe` 预检 `supports_guest_queries`（已开启时直接 `telegramGuest=enabled`，不再调用 `setMySettings`），未开启才调用 `setMySettings` 并在成功后复核。查看 `/api/health.telegramGuest`（`enabled` 正常，`failed` 查看 `telegram_guest_failed` 与启动告警中的脱敏 API `status`/`description`，`disabled` 检查 `TELEGRAM_GUEST_QUERIES` 或 `getMe.supports_guest_queries`）；若 `setMySettings` 返回 400/失败，可先在 BotFather → Bot Settings → Guest Mode 手动开启后重启（启动预检会直接通过）。`getWebhookInfo.allowed_updates` 必须含 `guest_message`；内容保护（content protection）群不会产生 guest 事件；触发消息必须显式 @BOT，且被回复消息为同聊天纯文字并恰好一个受支持 X 链接；能力核对独立于 `TELEGRAM_BOT_USERNAME`；`answerGuestQuery` 过期/失败不会重试，也不会 fallback 到 `sendMessage` |
 | chosen 后不编辑 | webhook `allowed_updates` 缺少 `chosen_inline_result`；查看 `/api/trace/{id}` 的 `bot.call` |
 | 翻译走旧 `TRANSLATE_*` 而非管理页配置 | 未配置管理员口令或 `PROVIDER_CONFIG_KEY`/store 打开失败；查看 `/admin/api/session` 的 `persistence` 与 `/api/health` |
 | 翻译全部失败（`all_providers_failed`） | 查看 `/api/trace/{id}` 中 `translate` 事件的 attempts/error_class/fallback，或管理页“整链测试”；检查启用分组/Provider、密钥、Base URL、冷却与超时 |
@@ -242,7 +242,7 @@ curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
 | `/admin/providers` 返回 404 | `PUBLIC_DIR` 缺少 `admin/providers.html`（静态资源未随包上传） |
 | 管理页保存后提示版本冲突 | 其他会话已写入新 revision；点击页面“重新加载”获取最新配置后重试 |
 
-Telegram 运维前提：BotFather 开启 inline 模式（`/setinline`）与 inline feedback（`/setinlinefeedback`）；群/超级群回复触发必须显式 @BOT。Bot 在群内时默认隐私模式仅接收明确命令/回复/提及，必要时可将 bot 设为管理员或关闭隐私模式并重新加群；Bot 不在群内时需开启 Guest Mode（BotFather 的 Bot Settings → Guest Mode 或启动 `setMySettings` 兜底），此时无需入群，但内容保护（content protection）群不会产生 guest 事件。`TELEGRAM_GUEST_QUERIES=0/false/off/no` 可显式关闭 Guest Mode；`getMe` 能力核对不受 `TELEGRAM_BOT_USERNAME` 覆盖影响。
+Telegram 运维前提：BotFather 开启 inline 模式（`/setinline`）与 inline feedback（`/setinlinefeedback`）；群/超级群回复触发必须显式 @BOT。Bot 在群内时默认隐私模式仅接收明确命令/回复/提及，必要时可将 bot 设为管理员或关闭隐私模式并重新加群；Bot 不在群内时需开启 Guest Mode（BotFather 的 Bot Settings → Guest Mode 或启动 `setMySettings` 兜底；启动先独立 `getMe` 预检，已开启则跳过 `setMySettings`），此时无需入群，但内容保护（content protection）群不会产生 guest 事件。`TELEGRAM_GUEST_QUERIES=0/false/off/no` 可显式关闭 Guest Mode；`getMe` 能力核对不受 `TELEGRAM_BOT_USERNAME` 覆盖影响。
 
 公网解析页 only-dark 改版（#48 已实现）不新增环境变量；详见 `docs/design/ui-read-frog-alignment.md` 与 `docs/testing.md`。
 

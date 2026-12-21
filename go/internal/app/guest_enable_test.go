@@ -24,10 +24,13 @@ type guestConfigAPICall struct {
 }
 
 type guestConfigAPI struct {
-	mu         sync.Mutex
-	calls      []guestConfigAPICall
-	failMethod string
-	supports   bool
+	mu              sync.Mutex
+	calls           []guestConfigAPICall
+	failMethod      string
+	failStatus      int
+	failDescription string
+	supports        bool
+	getMeSupports   []bool
 }
 
 func (api *guestConfigAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -37,13 +40,28 @@ func (api *guestConfigAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	api.mu.Lock()
 	api.calls = append(api.calls, guestConfigAPICall{method: method, payload: payload})
 	fail := api.failMethod == method
+	failStatus := api.failStatus
+	if failStatus == 0 {
+		failStatus = http.StatusInternalServerError
+	}
+	failDescription := api.failDescription
+	if failDescription == "" {
+		failDescription = "Internal Server Error"
+	}
 	supports := api.supports
+	if method == "getMe" && len(api.getMeSupports) > 0 {
+		supports = api.getMeSupports[0]
+		api.getMeSupports = api.getMeSupports[1:]
+	}
 	api.mu.Unlock()
 
 	w.Header().Set("content-type", "application/json")
 	if fail {
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = io.WriteString(w, `{"ok":false,"error_code":500,"description":"Internal Server Error"}`)
+		w.WriteHeader(failStatus)
+		body, _ := json.Marshal(map[string]any{
+			"ok": false, "error_code": failStatus, "description": failDescription,
+		})
+		_, _ = w.Write(body)
 		return
 	}
 	switch method {
@@ -141,7 +159,7 @@ func guestConfigHealthBody(t *testing.T, s *server) map[string]any {
 }
 
 func TestConfigureTelegramGuestEnablement(t *testing.T) {
-	t.Run("success enables and verifies capability", func(t *testing.T) {
+	t.Run("getMe true skips setMySettings", func(t *testing.T) {
 		api := &guestConfigAPI{supports: true}
 		ts := httptest.NewServer(api)
 		defer ts.Close()
@@ -149,13 +167,12 @@ func TestConfigureTelegramGuestEnablement(t *testing.T) {
 		s.configureTelegram(newGuestConfigTestHandler(t, ts, false))
 
 		methods := api.methodList()
-		wantMethods := []string{"setWebhook", "getWebhookInfo", "setMySettings", "getMe"}
+		wantMethods := []string{"setWebhook", "getWebhookInfo", "getMe"}
 		if strings.Join(methods, ",") != strings.Join(wantMethods, ",") {
 			t.Fatalf("telegram API calls = %v, want %v", methods, wantMethods)
 		}
-		payload := api.lastPayload("setMySettings")
-		if payload == nil || len(payload) != 1 || payload["supports_guest_queries"] != true {
-			t.Fatalf("setMySettings payload = %#v", payload)
+		if calls := api.callCount("setMySettings"); calls != 0 {
+			t.Fatalf("setMySettings called %d time(s) when getMe already supported Guest Mode", calls)
 		}
 		webhookPayload := api.lastPayload("setWebhook")
 		allowed, _ := webhookPayload["allowed_updates"].([]any)
@@ -178,21 +195,51 @@ func TestConfigureTelegramGuestEnablement(t *testing.T) {
 		}
 	})
 
-	t.Run("setMySettings failure degrades without blocking webhook", func(t *testing.T) {
-		logs := captureGuestConfigLogs(t)
-		api := &guestConfigAPI{supports: true, failMethod: "setMySettings"}
+	t.Run("getMe false enables via setMySettings and verifies", func(t *testing.T) {
+		api := &guestConfigAPI{supports: true, getMeSupports: []bool{false, true}}
 		ts := httptest.NewServer(api)
 		defer ts.Close()
 		s := newGuestConfigTestServer(t, false)
 		s.configureTelegram(newGuestConfigTestHandler(t, ts, false))
 
 		methods := api.methodList()
-		wantMethods := []string{"setWebhook", "getWebhookInfo", "setMySettings"}
+		wantMethods := []string{"setWebhook", "getWebhookInfo", "getMe", "setMySettings", "getMe"}
 		if strings.Join(methods, ",") != strings.Join(wantMethods, ",") {
 			t.Fatalf("telegram API calls = %v, want %v", methods, wantMethods)
 		}
-		if api.callCount("getMe") != 0 {
-			t.Fatalf("getMe called after setMySettings failure: %v", methods)
+		payload := api.lastPayload("setMySettings")
+		if payload == nil || len(payload) != 1 || payload["supports_guest_queries"] != true {
+			t.Fatalf("setMySettings payload = %#v", payload)
+		}
+		if got := s.getGuestStatus(); got != "enabled" {
+			t.Fatalf("telegramGuest status = %q, want enabled", got)
+		}
+		cardReady, ready, degraded, reasons := s.healthStatus()
+		if !cardReady || !ready || degraded || len(reasons) != 0 {
+			t.Fatalf("health = cardReady:%v ready:%v degraded:%v reasons:%v", cardReady, ready, degraded, reasons)
+		}
+		body := guestConfigHealthBody(t, s)
+		if body["telegramGuest"] != "enabled" || body["degraded"] != false || body["ready"] != true {
+			t.Fatalf("health body = %#v", body)
+		}
+	})
+
+	t.Run("setMySettings 400 logs sanitized description and degrades", func(t *testing.T) {
+		logs := captureGuestConfigLogs(t)
+		const description = "Bad Request: can't parse settings"
+		api := &guestConfigAPI{
+			supports: false, failMethod: "setMySettings",
+			failStatus: http.StatusBadRequest, failDescription: description,
+		}
+		ts := httptest.NewServer(api)
+		defer ts.Close()
+		s := newGuestConfigTestServer(t, false)
+		s.configureTelegram(newGuestConfigTestHandler(t, ts, false))
+
+		methods := api.methodList()
+		wantMethods := []string{"setWebhook", "getWebhookInfo", "getMe", "setMySettings"}
+		if strings.Join(methods, ",") != strings.Join(wantMethods, ",") {
+			t.Fatalf("telegram API calls = %v, want %v", methods, wantMethods)
 		}
 		if webhook := s.getWebhookStatus(); !strings.Contains(webhook, "last_error=none") {
 			t.Fatalf("webhook status = %q, want ready", webhook)
@@ -212,15 +259,17 @@ func TestConfigureTelegramGuestEnablement(t *testing.T) {
 			t.Fatalf("health body = %#v", body)
 		}
 		out := logs.String()
-		if !strings.Contains(out, "telegram guest enable failed") {
-			t.Fatalf("missing guest failure warning: %s", out)
+		for _, want := range []string{"telegram guest enable failed", "status=400", description} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("guest failure log missing %q: %s", want, out)
+			}
 		}
-		if strings.Contains(out, guestConfigTestToken) {
-			t.Fatalf("bot token leaked into logs: %s", out)
+		if strings.Contains(out, guestConfigTestToken) || strings.Contains(out, ts.URL) {
+			t.Fatalf("guest failure log leaked token or URL: %s", out)
 		}
 	})
 
-	t.Run("getMe failure keeps enabled state", func(t *testing.T) {
+	t.Run("getMe failure still enables via setMySettings", func(t *testing.T) {
 		logs := captureGuestConfigLogs(t)
 		api := &guestConfigAPI{supports: true, failMethod: "getMe"}
 		ts := httptest.NewServer(api)
@@ -229,7 +278,7 @@ func TestConfigureTelegramGuestEnablement(t *testing.T) {
 		s.configureTelegram(newGuestConfigTestHandler(t, ts, false))
 
 		methods := api.methodList()
-		wantMethods := []string{"setWebhook", "getWebhookInfo", "setMySettings", "getMe"}
+		wantMethods := []string{"setWebhook", "getWebhookInfo", "getMe", "setMySettings", "getMe"}
 		if strings.Join(methods, ",") != strings.Join(wantMethods, ",") {
 			t.Fatalf("telegram API calls = %v, want %v", methods, wantMethods)
 		}
@@ -244,18 +293,23 @@ func TestConfigureTelegramGuestEnablement(t *testing.T) {
 		if !strings.Contains(out, "telegram guest capability check failed") {
 			t.Fatalf("missing capability warning: %s", out)
 		}
-		if strings.Contains(out, guestConfigTestToken) {
-			t.Fatalf("bot token leaked into logs: %s", out)
+		if strings.Contains(out, guestConfigTestToken) || strings.Contains(out, ts.URL) {
+			t.Fatalf("capability warning leaked token or URL: %s", out)
 		}
 	})
 
-	t.Run("getMe false surfaces disabled health state", func(t *testing.T) {
-		api := &guestConfigAPI{supports: false}
+	t.Run("getMe stays false after setMySettings disables", func(t *testing.T) {
+		api := &guestConfigAPI{supports: false, getMeSupports: []bool{false, false}}
 		ts := httptest.NewServer(api)
 		defer ts.Close()
 		s := newGuestConfigTestServer(t, false)
 		s.configureTelegram(newGuestConfigTestHandler(t, ts, false))
 
+		methods := api.methodList()
+		wantMethods := []string{"setWebhook", "getWebhookInfo", "getMe", "setMySettings", "getMe"}
+		if strings.Join(methods, ",") != strings.Join(wantMethods, ",") {
+			t.Fatalf("telegram API calls = %v, want %v", methods, wantMethods)
+		}
 		if got := s.getGuestStatus(); got != "disabled" {
 			t.Fatalf("telegramGuest status = %q, want disabled", got)
 		}

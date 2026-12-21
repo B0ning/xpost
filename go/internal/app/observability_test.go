@@ -287,8 +287,6 @@ func TestHealthHealthyWhenWebhookInfoOmitsLastError(t *testing.T) {
 			_, _ = io.WriteString(w, `{"ok":true,"result":true}`)
 		case strings.HasSuffix(r.URL.Path, "/getWebhookInfo"):
 			_, _ = io.WriteString(w, `{"ok":true,"result":{"url":"https://xpost.test/tg/webhook","pending_update_count":0}}`)
-		case strings.HasSuffix(r.URL.Path, "/setMySettings"):
-			_, _ = io.WriteString(w, `{"ok":true,"result":true}`)
 		case strings.HasSuffix(r.URL.Path, "/getMe"):
 			_, _ = io.WriteString(w, `{"ok":true,"result":{"id":123,"username":"xpost_bot","supports_guest_queries":true}}`)
 		default:
@@ -312,11 +310,10 @@ func TestHealthHealthyWhenWebhookInfoOmitsLastError(t *testing.T) {
 	if !strings.Contains(webhook, "last_error=none") || strings.Contains(webhook, "<nil>") {
 		t.Fatalf("webhook status = %q", webhook)
 	}
-	if len(methods) != 4 ||
+	if len(methods) != 3 ||
 		!strings.HasSuffix(methods[0], "/setWebhook") ||
 		!strings.HasSuffix(methods[1], "/getWebhookInfo") ||
-		!strings.HasSuffix(methods[2], "/setMySettings") ||
-		!strings.HasSuffix(methods[3], "/getMe") {
+		!strings.HasSuffix(methods[2], "/getMe") {
 		t.Fatalf("telegram API calls = %v", methods)
 	}
 	if got := s.getGuestStatus(); got != "enabled" {

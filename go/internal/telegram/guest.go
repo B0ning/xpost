@@ -2,7 +2,9 @@ package telegram
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"xpost/internal/logging"
@@ -72,6 +74,47 @@ func (h *Handler) GuestQueriesSupported(ctx context.Context) (bool, error) {
 	}
 	supported, _ := result["supports_guest_queries"].(bool)
 	return supported, nil
+}
+
+var (
+	guestErrorURLPattern      = regexp.MustCompile(`(?i)https?://[^\s"']+`)
+	guestErrorBotTokenPattern = regexp.MustCompile(`/bot[^/\s"']+`)
+)
+
+func sanitizeGuestErrorDescription(description, token string) string {
+	description = strings.TrimSpace(description)
+	if description == "" {
+		return ""
+	}
+	if token != "" {
+		description = strings.ReplaceAll(description, token, "[redacted]")
+	}
+	description = guestErrorURLPattern.ReplaceAllString(description, "[url]")
+	description = guestErrorBotTokenPattern.ReplaceAllString(description, "/bot[redacted]")
+	description = strings.Join(strings.Fields(description), " ")
+	if runes := []rune(description); len(runes) > 240 {
+		description = string(runes[:240]) + "…"
+	}
+	return description
+}
+
+// GuestErrorSummary returns a log-safe summary of a Guest Mode API failure.
+// It includes status and a sanitized description for Telegram API errors, or
+// a coarse outcome for other failures; it never includes request URLs, tokens,
+// payloads, or raw identifiers.
+func (h *Handler) GuestErrorSummary(err error) string {
+	if err == nil {
+		return ""
+	}
+	var api *apiError
+	if errors.As(err, &api) {
+		description := sanitizeGuestErrorDescription(api.description, h.cfg.Token)
+		if description == "" {
+			return fmt.Sprintf("api_error status=%d", api.status)
+		}
+		return fmt.Sprintf("api_error status=%d description=%s", api.status, description)
+	}
+	return "outcome=" + botOutcome(0, nil, err)
 }
 
 func guestPlaceholderResult() map[string]any {

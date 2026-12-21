@@ -12,7 +12,7 @@
 - 通过 `answerGuestQuery(guest_query_id, result)` **只回答一次**，取得 `SentGuestMessage.inline_message_id`；先发最小安全占位，再复用现有 `deliver(ctx, deliveryTarget{inlineMessageID,...})` 输出与 inline 完全相同的最终 X Rich 样式（进度、卡片、翻译、降级、失败 `#trace`）。
 - 所有 guest 场景（支持、拒绝、失败、过期）禁止向 guest `chat.id` 调用 `sendMessage`/`sendRichMessage`/`sendPhoto`；拒绝路径不创建业务 trace、不调用 `Service`/`Upstream`/`Translator`/`Card`、不下载媒体。
 - 保留 #45 member 路径；使用共享 `message:<chat.id>:<message_id>` 去重覆盖 member/guest 两种到达顺序，避免双回复。
-- 使用独立有界 `guest` 队列（默认 2 workers / 32 容量，满由 webhook 返回 503），暴露队列深度与能力状态；启动时通过 `setMySettings` 开启 Guest Mode、以独立 `getMe` 核对能力，并暴露 health/degraded 状态。
+- 使用独立有界 `guest` 队列（默认 2 workers / 32 容量，满由 webhook 返回 503），暴露队列深度与能力状态；启动时先以独立 `getMe` 预检 Guest Mode，未支持再通过 `setMySettings` 开启并复核，同时暴露 health/degraded 状态。
 
 ### 1.2 非目标
 - 不把直接 `@BOT <X link>` 作为 guest 解析入口（Owner 明确“不是把链接发给 Bot”）；guest 收到无回复或无效回复时统一返回固定错误；既有 member/direct 路径不被本文改动。
@@ -35,7 +35,7 @@
 - 更新入口与分发：`go/internal/telegram/telegram.go` 的 `Handle` 在 `update_id` 去重后优先处理 `raw["guest_message"]`（`DisableGuestQueries` 时直接忽略）；guest 分支在 `ensureTrace`/`logUpdateDetail` 前完成分类与拒绝处理。`update_id` 去重与 guest/member 共享触发去重共同覆盖重试与双路径到达。
 - 队列与 webhook：`go/internal/app/workers.go` 定义独立 `guest` 队列（2 workers / 32 容量）并在 `queueFor` 路由 `guest_message`；`app.go` 的 `updateKind`/webhook 按类型入队，满队列返回 503；`/api/health` 暴露 `guestQueue` 与 `telegramGuest`，`/metrics` 暴露 `xpost_guest_queue_depth`。
 - Guest handler：`go/internal/telegram/guest.go` 复用 #45 的 mention/链接/目标分类与固定错误，实现共享触发去重、单次 `answerGuestQuery` 纯文本占位/固定错误、`deliver` inline 复用与 guest 禁止 chat-id 发送；`EnableGuestQueries`/`GuestQueriesSupported` 封装启动能力调用。
-- 能力与健康：`go/internal/app/app.go` 的 `configureTelegram` 在 `SetWebhook` 成功后异步启用并核对 Guest Mode，保存 `unknown/enabled/failed/disabled` 状态；Go 应用启动时 `telegram.go` 的 `SetWebhook` 默认包含 `guest_message`（opt-out 时省略），`scripts/deploy.mjs` 当前始终包含；最终订阅以 `getWebhookInfo` 为准。
+- 能力与健康：`go/internal/app/app.go` 的 `configureTelegram` 在 `SetWebhook` 成功后先以独立 `getMe` 预检 Guest Mode（true 直接 `enabled`），否则启用并复核，保存 `unknown/enabled/failed/disabled` 状态；Go 应用启动时 `telegram.go` 的 `SetWebhook` 默认包含 `guest_message`（opt-out 时省略），`scripts/deploy.mjs` 当前始终包含；最终订阅以 `getWebhookInfo` 为准。
 - 审计与测试：`bot_audit.go` 对 `guest_query_id`/`answerGuestQuery`/`inline_message_id` 仅记 HMAC 指纹与分类；fake Bot API、触发/拒绝矩阵、单次 answer/过期、共享去重、能力启用/核对/opt-out 覆盖见 `guest_test.go`、`guest_enable_test.go` 与 `app/guest_enable_test.go`。
 
 ## 3. 触发语义与内容边界（V1）
@@ -159,11 +159,11 @@ sequenceDiagram
 
 ## 6. 能力开启、运维与文档
 
-- **开启**：`app.configureTelegram` 在 `SetWebhook` 成功后异步调用 `EnableGuestQueries(ctx)`，后者经 `request` 调用 `setMySettings({"supports_guest_queries": true})`（仅 token 存在且未 opt-out 时）。每次启动都会幂等调用；BotFather 的 Bot Settings → Guest Mode 是官方开启入口，`setMySettings` 作为启动兜底。失败只记录告警，保存 `telegramGuest=failed` 并增加 degraded reason `telegram_guest_failed`；不阻塞既有 webhook、inline、member 或普通消息路径，也不改变 `ready`。
-- **核对**：`GuestQueriesSupported(ctx)` 以独立 `getMe`（`trace.WithoutRecorder`、5s 超时）读取 `BotFullInfo.supports_guest_queries`，不经 mention username 缓存，也不受 `TELEGRAM_BOT_USERNAME` 覆盖影响。成功返回 `true` 时 `telegramGuest=enabled`；`getMe` 调用失败只写告警并保留 `enabled`；返回 `false` 时保存 `telegramGuest=disabled` 并增加 degraded reason `telegram_guest_disabled`。
+- **开启**：`app.configureTelegram` 在 `SetWebhook` 成功后调用 `configureGuestQueries`（仅 token 存在且未 opt-out 时）。先执行 `GuestQueriesSupported(ctx)` 独立 `getMe` 预检：返回 `true` 时直接保存 `telegramGuest=enabled` 并结束，不调用 `setMySettings`（兼容已经通过 BotFather 开启 Guest Mode 的 bot）；返回 `false` 或 `getMe` 失败（失败先记告警）时，才经 `EnableGuestQueries(ctx)` 调用 `setMySettings({"supports_guest_queries": true})`（幂等；BotFather 的 Bot Settings → Guest Mode 是官方入口，`setMySettings` 作为启动兜底）。`setMySettings` 失败记录告警（附脱敏错误摘要）并保存 `telegramGuest=failed` + degraded reason `telegram_guest_failed`，不阻塞既有 webhook、inline、member 或普通消息路径，也不改变 `ready`。
+- **核对与失败日志**：`GuestQueriesSupported(ctx)` 以独立 `getMe`（`trace.WithoutRecorder`、5s 超时）读取 `BotFullInfo.supports_guest_queries`，不经 mention username 缓存，也不受 `TELEGRAM_BOT_USERNAME` 覆盖影响。预检失败后仍会尝试 `setMySettings`；`setMySettings` 成功后先置 `enabled` 并再次 `GuestQueriesSupported`：`true` 保持 enabled；`false` 保存 `telegramGuest=disabled` 并增加 degraded reason `telegram_guest_disabled`；再次 `getMe` 失败只写告警并保留 `enabled`（预检失败但 `setMySettings` 成功、随后 `getMe` 不可用时同样保持 `enabled`）。失败日志只记录脱敏摘要：Telegram API 错误记录 `api_error status=<status> description=<sanitized>`，其他错误记录 `outcome=<...>`；token、URL 被移除/替换，不记录裸 query id 或用户内容。若 `setMySettings` 返回 400 或失败，可在 BotFather → Bot Settings → Guest Mode 手动开启后重启，下次启动的 `getMe` 预检会直接识别并跳过 `setMySettings`。
 - **opt-out**：`TELEGRAM_GUEST_QUERIES=0/false/off/no`（忽略大小写与空白）映射为 `app.Config.TelegramGuestDisabled`/`telegram.Config.DisableGuestQueries`；默认与零值保持开启。关闭时 `Handle` 忽略 `guest_message`、Go 应用启动的 `SetWebhook` 省略 `guest_message`、`configureTelegram` 跳过 `setMySettings`/`getMe`，health 为 `telegramGuest=disabled` 且不降级。
 - **allowed_updates**：Go 应用启动的 `SetWebhook` 默认包含 `guest_message`，opt-out 时省略；`scripts/deploy.mjs` 当前始终包含 `guest_message`（不按 `TELEGRAM_GUEST_QUERIES` 省略），且部署脚本在 app 重启后也会 `setWebhook`，因此 opt-out 时最终订阅以 `getWebhookInfo` 为准（可能仍含 `guest_message`，但 `Handle` 会忽略 guest 更新）。保留 `drop_pending_updates=false` 语义，部署后核对 `getWebhookInfo.allowed_updates`。
-- **部署与灰度**：handler/队列与能力开启在同一构建中，启动顺序固定为先 `SetWebhook` 成功再 `setMySettings`，因此旧版本不会提前收到 `guest_message`。如需灰度，先设置 `TELEGRAM_GUEST_QUERIES=0` 部署关闭态（Go 应用启动会跳过启用；即使部署脚本仍写入 `guest_message`，`Handle` 也会忽略），确认 handler 可用后再移除该变量重启启用。
+- **部署与灰度**：handler/队列与能力开启在同一构建中，启动顺序固定为先 `SetWebhook` 成功，再独立 `getMe` 预检并按需 `setMySettings`，因此旧版本不会提前收到 `guest_message`。如需灰度，先设置 `TELEGRAM_GUEST_QUERIES=0` 部署关闭态（Go 应用启动会跳过启用；即使部署脚本仍写入 `guest_message`，`Handle` 也会忽略），确认 handler 可用后再移除该变量重启启用。
 - **health/metrics**：`/api/health` 暴露 `telegramGuest`、`guestQueue` 与降级原因 `telegram_guest_failed`/`telegram_guest_disabled`；`ready` 仍只由卡片渲染器决定；`/metrics` 暴露 `xpost_guest_queue_depth`（固定 gauge）。
 - **帮助/文档**：`helpText` 已说明群内回复纯文字单 X 链接消息并 @BOT（开启 Guest Mode 时 Bot 无需入群）与固定错误，保留 member 私聊/群说明和 inline `fy` 帮助；README、SPEC、http-api、configuration、architecture、testing、docs/README 与本设计文档同步记录无需入群、content protection 限制、单次 answer 后编辑、固定错误、no-chat-send 与 `DEPLOY_NOTES.md` 用户更新说明。
 
@@ -188,7 +188,7 @@ fake 需扩展 `telegram_test.go:30-58`（或 `roundTripFake`）对 `answerGuest
 | `deliver` inline 复用 | 目标只有 `inlineMessageID`；`editInlineRich`/`editPhoto` 接收 `inline_message_id` 且带空 `reply_markup`；占位后用现有进度/最终/失败降级；不调用 `deliverMessageQuery`、不调用 `sendMessage` 到 guest `chat.id`。 |
 | 共享去重 | guest 先到/member 先到两种顺序均只响应一次；同一 `update_id`/`guest_query_id` 重复抑制；媒体组/重复 fixture 不重复 answer。 |
 | member 回归 | #45 群/私聊回复触发、直接链接、flags、帮助、`repliedRichMessage`/`commentOnDelivery` 不再进入、拒绝路径固定错误与 0 trace 全部保持通过；`getMe`/`TELEGRAM_BOT_USERNAME` mention 识别回归。 |
-| 能力/运维（#59） | fake `getMe` 返回 `supports_guest_queries:true/false`；启动 `setMySettings(supports_guest_queries:true)` 幂等；失败不阻塞 webhook/inline/member，health 出现 guest degraded 状态；`TELEGRAM_GUEST_QUERIES=0` 跳过启用；`SetWebhook` payload `allowed_updates` 含 `guest_message`；`scripts/deploy.mjs` 同步；`bot_audit` 对 `answerGuestQuery`/guest query id 仅记指纹/分类，不含裸 id/原文。 |
+| 能力/运维（#59/#63） | fake `getMe` 返回 `supports_guest_queries:true/false`；启动先 `getMe` 预检（true 跳过 `setMySettings`），否则 `setMySettings(supports_guest_queries:true)` 幂等并在成功后再次 `getMe` 核对；`setMySettings` 400/失败日志含脱敏 `status`/`description` 且不含 token/URL；失败不阻塞 webhook/inline/member，health 出现 guest degraded 状态；`TELEGRAM_GUEST_QUERIES=0` 跳过启用；`SetWebhook` payload `allowed_updates` 含 `guest_message`；`scripts/deploy.mjs` 同步；`bot_audit` 对 `answerGuestQuery`/guest query id 仅记指纹/分类，不含裸 id/原文。 |
 | no chat send 总约束 | 对所有 guest 成功/拒绝/失败/过期测试，扫描 fake 的所有调用：不得存在 `sendMessage`/`sendRichMessage`/`sendPhoto` 且 payload 带 guest `chat.id`；允许的方法仅 `answerGuestQuery`、`editMessageText`、`editMessageMedia`（无按钮 V1）。 |
 
 命令：
