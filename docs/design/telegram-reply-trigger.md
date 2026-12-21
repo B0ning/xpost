@@ -2,6 +2,7 @@
 
 > 状态：已实现（issue #45）；Owner 决策 2026-12-21。本文记录行为契约与验收矩阵。
 > 范围：Telegram 群/超级群/私聊中，用户回复某条消息并 @BOT 触发 X 帖子解析；非支持内容固定错误与严格拦截。
+> Guest Mode（bot 无需入群）设计见 [telegram-guest-mode.md](./telegram-guest-mode.md)（issues #57–#59）；本文只定义 #45 member 路径，guest 设计不改变本文行为。
 > 依赖：设计文档 #43；与 #44 仅按同文件修改顺序合并；与 #46–#48 无代码依赖。
 
 ## 1. 目标与非目标
@@ -140,6 +141,7 @@
   - `docs/architecture.md`、`docs/http-api.md`、`docs/configuration.md`、`docs/testing.md`、`README.md`、`SPEC.md`。
 - 与 #44 的接口：仅共享 `telegram.go` handler 分发，不复用 `fy` 文本翻译队列/渲染；仅按同文件修改顺序合并。
 - 与 #46–#48 独立，可并行；文档冲突由 #43 约定章节归属。
+- Guest Mode：见 [telegram-guest-mode.md](./telegram-guest-mode.md)（#57–#59）；复用本文 mention、受支持 X 链接与目标分类，但使用独立 guest handler/队列/单次 `answerGuestQuery`，不改变本文 #45 member 路径。
 
 ## 9. 待 Owner 确认/实现细节
 - 受支持域名是否包含 `mobile.`/`www.`、是否允许镜像域名（本文建议仅 x.com/twitter.com 及 www/mobile；镜像不支持）。

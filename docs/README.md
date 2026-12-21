@@ -20,6 +20,12 @@ XPost 把 x.com / twitter.com 的帖子转换成可分享的网页解析页、�
 | [design/provider-model-list.md](./design/provider-model-list.md) | #46 Admin 模型拉取 API 契约、安全/限流/错误与验收 |
 | [design/ui-read-frog-alignment.md](./design/ui-read-frog-alignment.md) | #47 Admin UI 与 #48 公网解析页的 Read Frog clean-room 视觉/UX 对齐 |
 
+### 计划中设计（#57–#59，设计定稿待实现）
+
+| 设计文档 | 对应 issue / 内容 |
+| --- | --- |
+| [design/telegram-guest-mode.md](./design/telegram-guest-mode.md) | #57–#59 Telegram Guest Mode：无需入群回复 @BOT 解析、单次 `answerGuestQuery`、独立队列、能力开启/运维与验收；#57 设计、#58 handler、#59 能力/运维 |
+
 ## 快速开始（Go）
 
 ```bash
