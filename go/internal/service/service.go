@@ -376,7 +376,10 @@ func projectTweetTranslation(tweet *model.Tweet) {
 		// An empty source body has nothing to translate; in particular a
 		// photo-only post must not acquire a synthetic text block.
 		tweet.Text = ""
-	case translated != "" && translated != original:
+	case translated != "":
+		// A successful translation that equals the source (brands, proper
+		// names, non-prose) is still a successful translation: keep the text
+		// instead of replacing it with the unavailable notice.
 		tweet.Text = translated
 	case translate.ShouldTranslate(original, tweet.Lang):
 		tweet.Text = model.TranslationUnavailable

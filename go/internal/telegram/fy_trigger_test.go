@@ -447,11 +447,12 @@ func TestPrivateTranslationDedup(t *testing.T) {
 
 func TestGroupFyReplyTranslatesTarget(t *testing.T) {
 	cases := []struct {
-		name      string
-		command   string
-		target    func() map[string]any
-		expected  string
-		expectURL string
+		name       string
+		command    string
+		target     func() map[string]any
+		expected   string
+		expectURL  string
+		noProvider bool
 	}{
 		{
 			name:     "text",
@@ -477,11 +478,11 @@ func TestGroupFyReplyTranslatesTarget(t *testing.T) {
 			expected: "Caption in group",
 		},
 		{
-			name:      "X link is translated as text",
-			command:   "/fy",
-			target:    func() map[string]any { return replyTarget("1001", "-1001", "https://x.com/alice/status/123456") },
-			expected:  "[[XPOST_URL_0]]",
-			expectURL: "https://x.com/alice/status/123456",
+			name:       "X link stays original without provider",
+			command:    "/fy",
+			target:     func() map[string]any { return replyTarget("1001", "-1001", "https://x.com/alice/status/123456") },
+			expectURL:  "https://x.com/alice/status/123456",
+			noProvider: true,
 		},
 	}
 	for _, tc := range cases {
@@ -506,7 +507,11 @@ func TestGroupFyReplyTranslatesTarget(t *testing.T) {
 				t.Fatalf("placeholder reply target = %#v", sends[0].payload["reply_parameters"])
 			}
 			sources := env.translatorProvider.sourceSnapshot()
-			if len(sources) != 1 || sources[0] != tc.expected {
+			if tc.noProvider {
+				if len(sources) != 0 {
+					t.Fatalf("non-prose reply called provider: %#v", sources)
+				}
+			} else if len(sources) != 1 || sources[0] != tc.expected {
 				t.Fatalf("provider sources = %#v, want %q", sources, tc.expected)
 			}
 			if env.upstreamHits.Load() != 0 {
@@ -517,7 +522,11 @@ func TestGroupFyReplyTranslatesTarget(t *testing.T) {
 				t.Fatalf("group final translation = %#v", final)
 			}
 			html := richHTML(final)
-			if !strings.Contains(html, "群组译文") {
+			if tc.noProvider {
+				if strings.Contains(html, "群组译文") {
+					t.Fatalf("non-prose reply was replaced by a translation: %#v", final)
+				}
+			} else if !strings.Contains(html, "群组译文") {
 				t.Fatalf("group final translation = %#v", final)
 			}
 			if tc.expectURL != "" && !strings.Contains(html, tc.expectURL) {
@@ -753,9 +762,8 @@ func TestInlineFyLinkWithTrailingCJKPunctuation(t *testing.T) {
 	if err := chooseFYCandidate(handler, candidate, query, "42", "im-fy-cjk-punct"); err != nil {
 		t.Fatal(err)
 	}
-	sources := provider.sourceSnapshot()
-	if len(sources) != 1 || sources[0] != "[[XPOST_URL_0]]。" {
-		t.Fatalf("provider sources = %#v", sources)
+	if sources := provider.sourceSnapshot(); len(sources) != 0 {
+		t.Fatalf("URL-only fy query called provider: %#v", sources)
 	}
 	html := richHTML(fake.last("editMessageText"))
 	if !strings.Contains(html, "https://x.com/alice/status/123456。") || strings.Contains(html, "XPOST_URL") {

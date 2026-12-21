@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,7 +33,7 @@ func TestOutputValidationLogsAndTraceSafeFields(t *testing.T) {
 		urls   int
 	}{
 		{"empty translation", sourceSecret + " English sentence", "", validationCodeEmptyTranslation, 0},
-		{"prompt echo", sourceSecret + " English sentence", "翻译引擎 " + outputSecret, validationCodePromptEcho, 0},
+		{"prompt echo", sourceSecret + " English sentence", explicitTranslationPrompt + outputSecret, validationCodePromptEcho, 0},
 		{"translation too long", sourceSecret + " English sentence", longOutput, validationCodeTooLong, 0},
 		{"not chinese", sourceSecret + " English sentence", outputSecret + " still English.", validationCodeNotChinese, 0},
 		{"missing url placeholder", sourceSecret + " Read " + urlSecret, outputSecret + " 新版本已上线。", validationCodeMissingURL, 1},
@@ -132,9 +133,43 @@ func TestIsTranslation(t *testing.T) {
 	if isTranslation(english, "slop research existed before AI（人工智能）.") {
 		t.Fatal("bare annotation must be rejected")
 	}
-	// A CJK source is exempt: kana/hangul legitimately survive translation.
+	// Japanese sources are not exempt any more: a Chinese rendering is still
+	// required, and echoing the kana source back is not a translation.
 	if !isTranslation("これはテストです", "这是一个测试") {
-		t.Fatal("cjk source must be accepted")
+		t.Fatal("japanese translation must be accepted")
+	}
+	if isTranslation("これはテストです", "これはテストです") {
+		t.Fatal("japanese echo must be rejected")
+	}
+}
+
+func TestIsTranslationProperNamesAndMentions(t *testing.T) {
+	brandList := "Claude Opus, GPT-5, Gemini Pro, Grok and Llama"
+	if got := translationNeedHan(brandList); got != 1 {
+		t.Fatalf("translationNeedHan(brand list) = %d, want 1", got)
+	}
+	if !isTranslation(brandList, "Claude Opus、GPT-5、Gemini Pro、Grok 和 Llama") {
+		t.Fatal("proper-name list with a translated connective must be accepted")
+	}
+	if isTranslation(brandList, brandList) {
+		t.Fatal("proper-name list echo must be rejected")
+	}
+	mentions := "@sama @elonmusk @karpathy @ylecun congrats!"
+	if got := translationNeedHan(mentions); got != 1 {
+		t.Fatalf("translationNeedHan(mentions) = %d, want 1", got)
+	}
+	if !isTranslation(mentions, "@sama @elonmusk @karpathy @ylecun 恭喜！") {
+		t.Fatal("mention post with translated text must be accepted")
+	}
+	if isTranslation(mentions, mentions) {
+		t.Fatal("mention post echo must be rejected")
+	}
+	long := "This release ships a new translation pipeline that validates every provider response before showing it to readers."
+	if isTranslation(long, long) {
+		t.Fatal("long English sentence echo must be rejected")
+	}
+	if !isTranslation(long, "这次发布上线了新的翻译链路，会在展示给读者前校验每个提供方的响应。") {
+		t.Fatal("long English sentence translation must be accepted")
 	}
 }
 
@@ -205,6 +240,157 @@ func TestIsTranslationIgnoresLinks(t *testing.T) {
 	}
 }
 
+func TestTranslateSkipsNonProseWithoutProvider(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		writeTranslationJSON(w, "不应调用的中文译文。")
+	}))
+	defer server.Close()
+	tr := New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+	cases := []struct{ text, want string }{
+		{"12345", "12345"},
+		{"😀", "😀"},
+		{"@user https://example.com/status/1", "@user https://example.com/status/1"},
+		{"!!!???", "!!!???"},
+		{"", ""},
+		{"  \n\t ", ""},
+	}
+	for _, tc := range cases {
+		got, err := tr.Translate(context.Background(), tc.text)
+		if err != nil {
+			t.Fatalf("Translate(%q) err = %v", tc.text, err)
+		}
+		if got != tc.want {
+			t.Fatalf("Translate(%q) = %q, want %q", tc.text, got, tc.want)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("provider calls = %d, want 0", calls.Load())
+	}
+	tr.mu.Lock()
+	cached, pending := len(tr.cache), len(tr.pending)
+	tr.mu.Unlock()
+	if cached != 0 || pending != 0 {
+		t.Fatalf("non-prose cached=%d pending=%d, want 0/0", cached, pending)
+	}
+	if attempts := tr.Metrics().Attempts; attempts != 0 {
+		t.Fatalf("provider attempts = %d, want 0", attempts)
+	}
+}
+
+func TestTranslateAcceptsTranslationEngineTerm(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTranslationJSON(w, "DeepL 是最好的翻译引擎")
+	}))
+	defer server.Close()
+	tr := New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+	got, err := tr.Translate(context.Background(), "DeepL is the best translation engine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "DeepL 是最好的翻译引擎" {
+		t.Fatalf("translation = %q", got)
+	}
+}
+
+func TestTranslateRejectsPromptLeakAndFrameworkPrefixes(t *testing.T) {
+	systemFragment := string([]rune(systemPrompt)[:promptEchoMinRunes])
+	replies := []struct{ name, reply string }{
+		{"here is the translation", "Here is the translation: 这是译文"},
+		{"here's the translation", "Here's the translation: 这是译文"},
+		{"here is your translation", "Here is your translation: 这是译文"},
+		{"translation colon", "Translation: 这是译文"},
+		{"the translation is", "The translation is 这是译文"},
+		{"translation yiwen fullwidth", "译文：这是译文"},
+		{"translation yiwen ascii", "译文:这是译文"},
+		{"translation fanyi fullwidth", "翻译：这是译文"},
+		{"translation fanyi ascii", "翻译:这是译文"},
+		{"yixia fanyi", "以下是翻译：这是译文"},
+		{"yixia yiwen", "以下是译文：这是译文"},
+		{"zhongwen fanyi fullwidth", "中文翻译：这是译文"},
+		{"zhongwen fanyi ascii", "中文翻译:这是译文"},
+		{"system prompt fragment", "这是结果 " + systemFragment},
+		{"explicit prompt fragment", strings.TrimSpace(explicitTranslationPrompt)},
+	}
+	for _, tc := range replies {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writeTranslationJSON(w, tc.reply)
+			}))
+			defer server.Close()
+			tr := New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+			_, err := tr.chat(context.Background(), "Hello world", false)
+			var validation *outputValidationError
+			if !errors.As(err, &validation) {
+				t.Fatalf("chat error = %v, want validation error", err)
+			}
+			if validation.code != validationCodePromptEcho || validation.reason != "prompt echo rejected" {
+				t.Fatalf("validation = %+v, want prompt echo", validation)
+			}
+		})
+	}
+	// A normal Chinese rendering that mentions 翻译引擎 or starts with a
+	// non-framework phrase must not be mistaken for a prompt echo.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTranslationJSON(w, "最好的翻译引擎是 DeepL")
+	}))
+	defer server.Close()
+	tr := New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+	got, err := tr.chat(context.Background(), "The best translation engine is DeepL", false)
+	if err != nil || got != "最好的翻译引擎是 DeepL" {
+		t.Fatalf("chat = %q, err=%v", got, err)
+	}
+}
+
+func TestTranslateRejectsLengthFinishReason(t *testing.T) {
+	for _, finish := range []string{"length", " Length ", "LENGTH"} {
+		t.Run(finish, func(t *testing.T) {
+			const reply = "这是一段被截断的中文译文"
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("content-type", "application/json")
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"` + reply + `"},"finish_reason":"` + finish + `"}]}`))
+			}))
+			defer server.Close()
+			t.Setenv(logging.LevelEnv, "warn")
+			t.Setenv(logging.FormatEnv, "json")
+			var logs bytes.Buffer
+			previous := logging.Default()
+			logging.SetDefault(logging.New(&logs))
+			t.Cleanup(func() { logging.SetDefault(previous) })
+			tr := New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+			_, err := tr.chat(context.Background(), "A sentence that should be translated.", false)
+			var validation *outputValidationError
+			if !errors.As(err, &validation) {
+				t.Fatalf("chat error = %v, want validation error", err)
+			}
+			if validation.code != validationCodeOutputTruncated || validation.reason != "translation truncated" {
+				t.Fatalf("validation = %+v, want truncated", validation)
+			}
+			logText := logs.String()
+			for _, want := range []string{`"msg":"translate output rejected"`, `"code":"output_truncated"`} {
+				if !strings.Contains(logText, want) {
+					t.Fatalf("logs missing %q: %s", want, logText)
+				}
+			}
+			if strings.Contains(logText, reply) {
+				t.Fatalf("logs leaked output body: %s", logText)
+			}
+		})
+	}
+	// A normal stop finish reason is still accepted.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"正常中文译文。"},"finish_reason":"stop"}]}`))
+	}))
+	defer server.Close()
+	tr := New(Config{Base: server.URL, Key: "test", Model: "m", Timeout: time.Second, Client: server.Client()})
+	got, err := tr.chat(context.Background(), "Hello world", false)
+	if err != nil || got != "正常中文译文。" {
+		t.Fatalf("stop finish chat = %q, err=%v", got, err)
+	}
+}
+
 func TestTranslateKeepsNaturalModelOutput(t *testing.T) {
 	const expected = "GPT-6.3 Astra 终于上线了！"
 	var systemPrompt string
@@ -271,6 +457,30 @@ func TestShouldTranslateChineseEvenWhenUpstreamSaysJapanese(t *testing.T) {
 	for _, tc := range cases {
 		if got := ShouldTranslate(tc.text, tc.lang); got != tc.want {
 			t.Errorf("ShouldTranslate(%q, %q) = %v, want %v", tc.text, tc.lang, got, tc.want)
+		}
+	}
+}
+
+func TestShouldTranslateSkipsNonProse(t *testing.T) {
+	cases := []struct {
+		text string
+		want bool
+	}{
+		{"12345", false},
+		{"😀", false},
+		{"😀😀", false},
+		{"!!!???", false},
+		{"-1 2 3", false},
+		{"@user https://example.com/status/1", false},
+		{"https://example.com/status/1", false},
+		{"@user #tag $TSLA", false},
+		{"hello", true},
+		{"今日はとても暑いですね", true},
+		{"안녕하세요", true},
+	}
+	for _, tc := range cases {
+		if got := ShouldTranslate(tc.text, "en"); got != tc.want {
+			t.Errorf("ShouldTranslate(%q, %q) = %v, want %v", tc.text, "en", got, tc.want)
 		}
 	}
 }
@@ -369,13 +579,18 @@ func TestIsTranslationEdgeInputs(t *testing.T) {
 		{"one Han greeting", "hi", "嗨", true},
 		{"han source exempt", "你好世界", "hello world", true},
 		{"han source echo", "你好世界", "你好世界", true},
-		{"kana with han source exempt", "これは日本語です", "this is Japanese", true},
-		{"kana short echo", "これはテストです", "これはテストです", true},
+		{"kana with han source needs translation", "これは日本語です", "this is Japanese", false},
+		{"kana short echo rejected", "これはテストです", "これはテストです", false},
 		{"kana translation", "これはテストです", "这是一个测试", true},
+		{"japanese echo rejected", "今日はとても暑いですね", "今日はとても暑いですね", false},
+		{"japanese leftover hiragana rejected", "今日はとても暑いですね", "今天は很热", false},
+		{"japanese translation", "今日はとても暑いですね", "今天非常热", true},
+		{"katakana name allowed", "これはテストです", "这是测试（テスト）", true},
 		{"long kana echo rejected", strings.Repeat("あ", 33), strings.Repeat("あ", 33), false},
 		{"long kana accepts four han", strings.Repeat("あ", 33), strings.Repeat("汉", 4), true},
 		{"long kana rejects three han", strings.Repeat("あ", 33), strings.Repeat("汉", 3), false},
-		{"hangul short echo", "안녕하세요", "안녕하세요", true},
+		{"hangul short echo rejected", "안녕하세요", "안녕하세요", false},
+		{"hangul leftover rejected", "안녕하세요", "안녕하세요 你好", false},
 		{"long hangul echo rejected", strings.Repeat("한", 33), strings.Repeat("한", 33), false},
 		{"hangul translation", strings.Repeat("한", 33), strings.Repeat("汉", 4), true},
 		{"cyrillic short echo", "Привет", "Привет", true},
@@ -399,9 +614,10 @@ func TestTranslateOutputValidationReasons(t *testing.T) {
 		name, source, response, reason string
 	}{
 		{"empty", "hello", "   ", "empty translation"},
-		{"prompt echo", "hello", "只输出译文，不要解释", "prompt echo rejected"},
+		{"prompt echo", "hello", explicitTranslationPrompt + "你好", "prompt echo rejected"},
 		{"too long", "hi", strings.Repeat("汉", 4001), "translation too long"},
 		{"english echo", strings.Repeat("a", 33), strings.Repeat("a", 33), "translation not in Chinese"},
+		{"japanese echo", "今日はとても暑いですね", "今日はとても暑いですね", "untranslated output"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

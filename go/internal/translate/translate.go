@@ -154,9 +154,10 @@ func ShouldTranslate(text, lang string) bool {
 	}
 	// Mentions, hashtags, cashtags and links are metadata, not prose. A short
 	// Chinese post that opens with an @handle must not look English, and a
-	// post made only of metadata has nothing to translate.
+	// post made only of metadata has nothing to translate. Numbers, emoji and
+	// punctuation alone are not prose either.
 	prose := strings.TrimSpace(stripMetadata(value))
-	if prose == "" {
+	if !containsLetter(prose) {
 		return false
 	}
 	han, kana, hangul, latin := scriptCounts(prose)
@@ -200,6 +201,11 @@ func (t *Translator) Translate(ctx context.Context, text string) (string, error)
 	value := strings.TrimSpace(text)
 	if value == "" {
 		return "", nil
+	}
+	if !hasChunkProse(value) {
+		// Numbers, emoji, punctuation, mentions and links translate to
+		// themselves: display the source without calling a provider or caching.
+		return value, nil
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -291,6 +297,7 @@ func retryableOutput(err error) bool {
 	return strings.Contains(message, "not in Chinese") ||
 		strings.Contains(message, "empty translation") ||
 		strings.Contains(message, "prompt echo") ||
+		strings.Contains(message, "untranslated") ||
 		strings.Contains(message, "url placeholder")
 }
 
@@ -387,6 +394,7 @@ func (t *Translator) chatProvider(ctx context.Context, entry chainCandidate, tex
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(raw, &result); err != nil {
@@ -395,11 +403,15 @@ func (t *Translator) chatProvider(ctx context.Context, entry chainCandidate, tex
 	if len(result.Choices) == 0 {
 		return "", rejectTranslationOutput(ctx, validationCodeEmptyTranslation, "empty translation", text, "", len(urls))
 	}
-	output := strings.TrimSpace(result.Choices[0].Message.Content)
+	choice := result.Choices[0]
+	output := strings.TrimSpace(choice.Message.Content)
+	if strings.EqualFold(strings.TrimSpace(choice.FinishReason), "length") {
+		return "", rejectTranslationOutput(ctx, validationCodeOutputTruncated, "translation truncated", text, output, len(urls))
+	}
 	if output == "" {
 		return "", rejectTranslationOutput(ctx, validationCodeEmptyTranslation, "empty translation", text, "", len(urls))
 	}
-	if strings.Contains(output, "翻译引擎") || strings.Contains(output, "只输出译文") || strings.Contains(output, "逐句对照") {
+	if responseHasFrameworkPrefix(output) {
 		return "", rejectTranslationOutput(ctx, validationCodePromptEcho, "prompt echo rejected", text, output, len(urls))
 	}
 	restored, err := restoreURLs(output, urls)
@@ -413,16 +425,82 @@ func (t *Translator) chatProvider(ctx context.Context, entry chainCandidate, tex
 		return "", err
 	}
 	output = restored
+	if responseLeaksPrompt(output) {
+		return "", rejectTranslationOutput(ctx, validationCodePromptEcho, "prompt echo rejected", text, output, len(urls))
+	}
 	if len([]rune(output)) > maxInt(4000, len([]rune(text))*6) {
 		return "", rejectTranslationOutput(ctx, validationCodeTooLong, "translation too long", text, output, len(urls))
 	}
 	// A translation shown next to its source must actually be in Chinese. The
 	// upstream model sometimes echoes English back (or only annotates a term),
 	// which produced a duplicate English block labelled 翻译.
-	if !isTranslation(text, output) {
-		return "", rejectTranslationOutput(ctx, validationCodeNotChinese, "translation not in Chinese", text, output, len(urls))
+	if validation := translationScriptError(text, output); validation != nil {
+		return "", rejectTranslationOutput(ctx, validation.code, validation.reason, text, output, len(urls))
 	}
 	return output, nil
+}
+
+const promptEchoMinRunes = 12
+
+var promptEchoSources = []string{
+	systemPrompt,
+	systemPrompt + urlPlaceholderInstruction,
+	urlPlaceholderInstruction,
+	explicitTranslationPrompt,
+	explicitTranslationURLPrompt,
+}
+
+var promptEchoFragments = func() map[string]struct{} {
+	fragments := make(map[string]struct{})
+	for _, prompt := range promptEchoSources {
+		runes := []rune(prompt)
+		for start := 0; start+promptEchoMinRunes <= len(runes); start++ {
+			fragments[string(runes[start:start+promptEchoMinRunes])] = struct{}{}
+		}
+	}
+	return fragments
+}()
+
+var frameworkPrefixes = []string{
+	"here is the translation",
+	"here's the translation",
+	"here is your translation",
+	"translation:",
+	"the translation is",
+	"译文：",
+	"译文:",
+	"翻译：",
+	"翻译:",
+	"以下是翻译",
+	"以下是译文",
+	"中文翻译：",
+	"中文翻译:",
+}
+
+// responseHasFrameworkPrefix rejects provider commentary that wraps the
+// translation in a framework prefix such as "Translation:".
+func responseHasFrameworkPrefix(output string) bool {
+	lowered := strings.ToLower(strings.TrimSpace(output))
+	for _, prefix := range frameworkPrefixes {
+		if strings.HasPrefix(lowered, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// responseLeaksPrompt rejects output that contains a long verbatim fragment of
+// the system or explicit retry prompt. It runs after URL placeholders are
+// restored so a legitimate placeholder never looks like the prompt's own
+// placeholder instruction.
+func responseLeaksPrompt(output string) bool {
+	runes := []rune(strings.TrimSpace(output))
+	for start := 0; start+promptEchoMinRunes <= len(runes); start++ {
+		if _, ok := promptEchoFragments[string(runes[start:start+promptEchoMinRunes])]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // rejectTranslationOutput records only fixed codes and sizes, never the source,
@@ -450,23 +528,59 @@ func logOutputRejected(ctx context.Context, code, source, output string, urls in
 }
 
 // isTranslation rejects outputs that are not a Chinese rendering of the source.
-// CJK sources are exempt: Japanese and Korean posts may legitimately translate
-// into Chinese that keeps kana or hangul names.
 func isTranslation(source, output string) bool {
+	return translationScriptError(source, output) == nil
+}
+
+// translationScriptError classifies why an output is not a Chinese rendering.
+// Japanese and Korean sources are not exempt: an exact echo or leftover
+// hiragana/hangul means the model did not translate, while katakana names may
+// survive a Chinese rendering.
+func translationScriptError(source, output string) *outputValidationError {
+	_, kana, hangul, _ := scriptCounts(source)
+	if kana > 0 || hangul > 0 {
+		if strings.TrimSpace(source) == strings.TrimSpace(output) ||
+			containsHiragana(output) || containsHangul(output) {
+			return &outputValidationError{reason: "untranslated output", code: validationCodeUntranslated}
+		}
+	}
 	if shortUnchangedEcho(source, output) {
-		return true
+		return nil
 	}
 	need := translationNeedHan(source)
 	if need == 0 {
-		return true
+		return nil
 	}
-	return hanCount(output) >= need
+	if hanCount(output) < need {
+		return &outputValidationError{reason: "translation not in Chinese", code: validationCodeNotChinese}
+	}
+	return nil
+}
+
+func containsHiragana(value string) bool {
+	for _, r := range value {
+		if unicode.Is(unicode.Hiragana, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsHangul(value string) bool {
+	for _, r := range value {
+		if unicode.Is(unicode.Hangul, r) {
+			return true
+		}
+	}
+	return false
 }
 
 // shortUnchangedEcho accepts an exact provider echo for short brand/proper-noun
-// snippets only; long English posts still need Han characters.
+// snippets only; long English posts still need Han characters, and Japanese or
+// Korean echoes are never accepted.
 func shortUnchangedEcho(source, output string) bool {
-	if hanCount(source) > 0 {
+	han, kana, hangul, _ := scriptCounts(source)
+	if han > 0 || kana > 0 || hangul > 0 {
 		return false
 	}
 	prose := urlPlaceholderPattern.ReplaceAllString(source, " ")
@@ -480,41 +594,98 @@ func shortUnchangedEcho(source, output string) bool {
 }
 
 // translationNeedHan returns the Han characters a translation must contain, or
-// zero when the source needs no script validation.
+// zero when the source needs no script validation. Pure Han sources stay
+// exempt; kana/hangul sources and other scripts are measured by their
+// translatable prose with obvious proper-name tokens excluded.
 func translationNeedHan(source string) int {
-	if hanCount(source) > 0 {
+	// Links dominate short posts ("OpenMouse Desktop 1.0.0 is out!\n\nhttps://…")
+	// and mentions are metadata: measure the translatable prose only.
+	prose := urlPlaceholderPattern.ReplaceAllString(source, " ")
+	prose = strings.TrimSpace(stripMetadata(prose))
+	if prose == "" {
 		return 0
 	}
-	// Links dominate short posts ("OpenMouse Desktop 1.0.0 is out!\n\nhttps://…")
-	// and used to inflate the requirement past the Han characters of a correct
-	// translation, which then got rejected as an English echo. Measure the
-	// prose only.
-	prose := urlPlaceholderPattern.ReplaceAllString(source, " ")
-	prose = stripURLs(prose)
-	trimmed := strings.TrimSpace(prose)
-	sourceLength := len([]rune(trimmed))
-	if sourceLength == 0 {
+	// Numbers, emoji, punctuation and symbols translate to themselves.
+	if !containsLetter(prose) {
+		return 0
+	}
+	han, kana, hangul, _ := scriptCounts(prose)
+	if han > 0 && kana == 0 && hangul == 0 {
 		return 0
 	}
 	// A single character has no translation to validate; the provider may
 	// legitimately return it unchanged.
-	if sourceLength == 1 {
-		return 0
-	}
-	// Numbers, emoji, punctuation and symbols translate to themselves.
-	if !containsLetter(trimmed) {
+	if len([]rune(prose)) == 1 {
 		return 0
 	}
 	// Chinese is far denser than English, so a good translation runs about a
-	// third of the source length. Demand at least an eighth in Han characters,
-	// with a floor of one so short words like "water" → "水" pass: enough to
-	// reject an English echo or a single bracket annotation, loose enough to
-	// accept a short idiomatic rendering.
-	need := sourceLength / 8
+	// third of the source length. Demand at least an eighth of the translatable
+	// content in Han characters, with a floor of one so short words like
+	// "water" → "水" pass: enough to reject an English echo or a single bracket
+	// annotation, loose enough to accept a short idiomatic rendering.
+	need := translatableContentLength(prose) / 8
 	if need < 1 {
 		need = 1
 	}
 	return need
+}
+
+var contentTokenPattern = regexp.MustCompile(`[\p{L}\p{N}]+`)
+
+// translatableContentLength counts the prose runes left after removing
+// obvious proper-name tokens, so brand lists like "Claude Opus, GPT-5, Gemini
+// Pro, Grok and Llama" only need Han for the connective words.
+func translatableContentLength(prose string) int {
+	matches := contentTokenPattern.FindAllStringIndex(prose, -1)
+	kept := prose
+	if len(matches) > 0 {
+		var out strings.Builder
+		out.Grow(len(prose))
+		last := 0
+		for _, match := range matches {
+			if !properNameToken(prose[match[0]:match[1]]) {
+				continue
+			}
+			out.WriteString(prose[last:match[0]])
+			last = match[1]
+		}
+		if last > 0 {
+			out.WriteString(prose[last:])
+			kept = out.String()
+		}
+	}
+	return len([]rune(strings.TrimSpace(kept)))
+}
+
+// properNameToken reports whether a Latin token is an obvious proper name:
+// capitalized, all uppercase, or containing digits (for example GPT-5).
+func properNameToken(token string) bool {
+	hasLatin := false
+	hasDigit := false
+	allUpper := true
+	for _, r := range token {
+		if unicode.IsDigit(r) {
+			hasDigit = true
+		}
+		if unicode.IsLetter(r) {
+			if unicode.Is(unicode.Latin, r) {
+				hasLatin = true
+			}
+			if !unicode.IsUpper(r) {
+				allUpper = false
+			}
+		}
+	}
+	if !hasLatin {
+		return false
+	}
+	if hasDigit || allUpper {
+		return true
+	}
+	for _, r := range token {
+		return unicode.IsUpper(r)
+	}
+	return false
 }
 
 func containsLetter(value string) bool {

@@ -53,6 +53,33 @@ func TestPresentTranslationOnlyDropsOriginalAndLabels(t *testing.T) {
 	}
 }
 
+func TestPresentTranslationOnlyKeepsEqualTranslation(t *testing.T) {
+	svc := New(Config{})
+	source := &model.Tweet{
+		ID: "1", Text: "OpenAI", Translation: "OpenAI", Lang: "en",
+		Author: model.Author{Name: "Sam", ScreenName: "sama"},
+		Quote:  &model.Tweet{ID: "2", Text: "Claude Opus", Translation: "Claude Opus", Lang: "en"},
+	}
+	projected := svc.Present(source, model.View{TranslationOnly: true})
+	if projected.Text != "OpenAI" {
+		t.Fatalf("equal translation projection = %q, want original", projected.Text)
+	}
+	if projected.Quote.Text != "Claude Opus" {
+		t.Fatalf("equal quote translation projection = %q, want original", projected.Quote.Text)
+	}
+	if projected.Translation != "" || source.Text != "OpenAI" || source.Translation != "OpenAI" {
+		t.Fatalf("projection mutated fields: projected=%#v source=%#v", projected, source)
+	}
+	// An empty translation for a foreign post still shows the explicit notice.
+	missing := &model.Tweet{
+		ID: "3", Text: "OpenAI", Lang: "en",
+		Author: model.Author{Name: "Sam", ScreenName: "sama"},
+	}
+	if got := svc.Present(missing, model.View{TranslationOnly: true}); got.Text != model.TranslationUnavailable {
+		t.Fatalf("missing translation projection = %q, want unavailable", got.Text)
+	}
+}
+
 func TestPresentTranslationOnlyFallsBackExplicitly(t *testing.T) {
 	svc := New(Config{})
 	tweet := &model.Tweet{
