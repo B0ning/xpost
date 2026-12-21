@@ -22,16 +22,23 @@ const (
 	textTranslateWindow        = time.Minute
 	textTranslateLimiterUsers  = 4096
 
-	textTranslateUsage         = "用法：@bot fy 待翻译文本"
-	textTranslateTooLong       = "文本超过 Telegram inline 256 字符上限，请缩短后重试。"
+	textTranslateUsage         = "用法：@bot <文本> 直接翻译（fy <文本> 仍兼容）；@bot X 链接可带 -T/-P 等参数解析；私聊或转发文本自动翻译，群组回复消息发送 /fy。"
+	textTranslateTooLong       = "文本超过 Telegram inline 256 字符上限，请缩短后重试；也可以私聊发送、转发消息，或回复某条消息发送 /fy 翻译。"
 	textTranslateRateLimited   = "翻译请求过于频繁，请稍后再试。"
 	textTranslateFailed        = "翻译失败，请稍后重试。"
 	textTranslateNeedsYourText = "翻译为中文"
 	textTranslateDescription   = "发送后自动翻译为中文"
+	textTranslateReplyEmpty    = "被回复的消息没有可翻译的文本或说明，请回复一条包含文字的消息再发送 /fy。"
+	textTranslateInputTooLong  = "文本过长，无法翻译。"
+	textTranslateChatWait      = "翻译中…"
+
+	maxTextTranslateSourceRunes    = 4096
+	maxCaptionTranslateSourceRunes = 1024
 )
 
 var (
 	textTranslateQueryPattern = regexp.MustCompile(`(?i)^fy(?:\s+|$)`)
+	fyReplyCommandPattern     = regexp.MustCompile(`(?i)^/fy(?:@([a-z0-9_]+))?(?:\s|$)`)
 	// Candidates embed the trace id and a short source hash:
 	// xpost-t<trace>.<hash> (or xpost-t.<hash> without a trace). The hash
 	// binds chosen queries to the original text without copying that text
@@ -47,6 +54,73 @@ func parseTextTranslateQuery(raw string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimSpace(raw[2:]), true
+}
+
+// textTranslateQuerySource resolves an inline/chosen query into its translation
+// source. Explicit `fy` keeps the legacy stripping behavior; otherwise a valid
+// X query never enters the text lane, and any other input is translated with
+// only outer whitespace removed.
+func textTranslateQuerySource(rawQuery string) (string, bool) {
+	if source, fy := parseTextTranslateQuery(rawQuery); fy {
+		return source, true
+	}
+	trimmed := strings.TrimSpace(rawQuery)
+	if trimmed == "" {
+		return "", true
+	}
+	if _, ok := parseInlineTarget(trimmed); ok {
+		return "", false
+	}
+	return trimmed, true
+}
+
+// parseFYReplyCommand recognizes `/fy` and `/fy@botusername` and returns the
+// lowercase username suffix ("" when the command has no @target).
+func parseFYReplyCommand(raw string) (string, bool) {
+	match := fyReplyCommandPattern.FindStringSubmatch(strings.TrimSpace(raw))
+	if match == nil {
+		return "", false
+	}
+	return strings.ToLower(match[1]), true
+}
+
+func (h *Handler) isTargetedFYReplyCommand(ctx context.Context, raw string) bool {
+	username, ok := parseFYReplyCommand(raw)
+	if !ok {
+		return false
+	}
+	if username == "" {
+		return true
+	}
+	return h.botUsernameForMention(ctx) == username
+}
+
+const (
+	translateSourceOK = iota
+	translateSourceEmpty
+	translateSourceTooLong
+)
+
+// translateSourceFromMessage extracts text or caption from a message, keeping
+// internal whitespace and newlines while trimming only the outer boundary.
+func translateSourceFromMessage(message map[string]any) (string, int) {
+	if message == nil {
+		return "", translateSourceEmpty
+	}
+	raw := text(message["text"])
+	limit := maxTextTranslateSourceRunes
+	if strings.TrimSpace(raw) == "" {
+		raw = text(message["caption"])
+		limit = maxCaptionTranslateSourceRunes
+	}
+	source := strings.TrimSpace(raw)
+	if source == "" {
+		return "", translateSourceEmpty
+	}
+	if len([]rune(source)) > limit {
+		return "", translateSourceTooLong
+	}
+	return source, translateSourceOK
 }
 
 func textTranslateHash(source string) string {
@@ -89,7 +163,7 @@ func textTranslateTarget(chosen map[string]any, resultID string) (inlineTarget, 
 	if len([]rune(rawQuery)) >= maxInlineQuery {
 		return inlineTarget{}, false
 	}
-	source, matched := parseTextTranslateQuery(rawQuery)
+	source, matched := textTranslateQuerySource(rawQuery)
 	if !matched || source == "" {
 		return inlineTarget{}, false
 	}
@@ -348,8 +422,32 @@ func isTextTranslateRichFallback(err error) bool {
 // falls back to plain text when Telegram rejects the rich shape. Every path
 // clears the temporary keyboard.
 func (h *Handler) editTextTranslateFinal(ctx context.Context, inlineMessageID, richDocument, plain string) error {
+	return h.editTextTranslateWith(ctx, richDocument, plain,
+		func(editCtx context.Context, html string) error {
+			return h.editInlineRich(editCtx, inlineMessageID, html)
+		},
+		func(editCtx context.Context, text string) error {
+			return h.editInlineText(editCtx, inlineMessageID, text)
+		})
+}
+
+func (h *Handler) editChatTextTranslateFinal(ctx context.Context, chatID, messageID, richDocument, plain string) error {
+	return h.editTextTranslateWith(ctx, richDocument, plain,
+		func(editCtx context.Context, html string) error {
+			return h.editChatRich(editCtx, chatID, messageID, html)
+		},
+		func(editCtx context.Context, text string) error {
+			return h.editChatText(editCtx, chatID, messageID, text)
+		})
+}
+
+// editTextTranslateWith writes the final rich document and falls back to plain
+// text when Telegram rejects the rich shape. Rate limits are retried once; every
+// edit path clears the temporary keyboard.
+func (h *Handler) editTextTranslateWith(ctx context.Context, richDocument, plain string,
+	editRich, editPlain func(context.Context, string) error) error {
 	if richDocument != "" {
-		err := h.editInlineRich(ctx, inlineMessageID, richDocument)
+		err := editRich(ctx, richDocument)
 		if err == nil || isNotModified(err) {
 			return nil
 		}
@@ -357,7 +455,7 @@ func (h *Handler) editTextTranslateFinal(ctx context.Context, inlineMessageID, r
 			if !waitTextTranslate(ctx, wait) {
 				return err
 			}
-			err = h.editInlineRich(ctx, inlineMessageID, richDocument)
+			err = editRich(ctx, richDocument)
 			if err == nil || isNotModified(err) {
 				return nil
 			}
@@ -373,12 +471,12 @@ func (h *Handler) editTextTranslateFinal(ctx context.Context, inlineMessageID, r
 		}
 		trace.Log(ctx, "fy", "rich rejected, falling back to text")
 	}
-	err := h.editInlineText(ctx, inlineMessageID, plain)
+	err := editPlain(ctx, plain)
 	if err == nil || isNotModified(err) {
 		return nil
 	}
 	if wait, limited := rateLimitWait(err); limited && waitTextTranslate(ctx, wait) {
-		err = h.editInlineText(ctx, inlineMessageID, plain)
+		err = editPlain(ctx, plain)
 		if err == nil || isNotModified(err) {
 			return nil
 		}
@@ -408,4 +506,114 @@ func (h *Handler) editTextTranslateFailure(ctx context.Context, inlineMessageID,
 		plain += "\n\n#" + traceID
 	}
 	return h.editTextTranslateFinal(failCtx, inlineMessageID, richDocument, plain)
+}
+
+func (h *Handler) editChatTextTranslateFailure(ctx context.Context, chatID, messageID, message, traceID string) error {
+	timeout := h.cfg.FailureReserve
+	if timeout <= 0 {
+		timeout = failureSendTimeout
+	}
+	failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	richDocument := "<p>❌ " + html.EscapeString(message) + "</p>" + progressFooter("", traceID)
+	plain := message
+	if traceID != "" {
+		plain += "\n\n#" + traceID
+	}
+	return h.editChatTextTranslateFinal(failCtx, chatID, messageID, richDocument, plain)
+}
+
+func (h *Handler) handleMessageTranslateDirect(ctx context.Context, message map[string]any, plan messagePlan) error {
+	source, status := translateSourceFromMessage(message)
+	switch status {
+	case translateSourceEmpty:
+		return nil
+	case translateSourceTooLong:
+		_, err := h.sendMessage(ctx, plan.chatID, plan.messageID, textTranslateInputTooLong)
+		return err
+	}
+	return h.handleMessageTranslate(ctx, plan.chatID, plan.messageID, updateUserKey(message), source)
+}
+
+func (h *Handler) handleMessageTranslateReply(ctx context.Context, message map[string]any, plan messagePlan) error {
+	target := mapField(message["reply_to_message"])
+	source, status := translateSourceFromMessage(target)
+	switch status {
+	case translateSourceEmpty:
+		_, err := h.sendMessage(ctx, plan.chatID, plan.messageID, textTranslateReplyEmpty)
+		return err
+	case translateSourceTooLong:
+		_, err := h.sendMessage(ctx, plan.chatID, plan.messageID, textTranslateInputTooLong)
+		return err
+	}
+	return h.handleMessageTranslate(ctx, plan.chatID, plan.messageID, updateUserKey(message), source)
+}
+
+// handleMessageTranslate delivers a translated text/caption into a chat. It
+// sends a rich progress placeholder first, then edits that message into the
+// final rich text (falling back to plain text when Telegram rejects rich).
+func (h *Handler) handleMessageTranslate(ctx context.Context, chatID, replyTo, userKey, source string) error {
+	if strings.TrimSpace(source) == "" {
+		return nil
+	}
+	if !h.fyLimiter.Allow(userKey) {
+		trace.Log(ctx, "fy", "chat rate limited")
+		_, err := h.sendMessage(ctx, chatID, replyTo, textTranslateRateLimited)
+		return err
+	}
+	if h.svc == nil || h.svc.Translator() == nil {
+		trace.Log(ctx, "fy", "translator unavailable")
+		_, err := h.sendMessage(ctx, chatID, replyTo, textTranslateFailed)
+		return err
+	}
+	if trace.ID(ctx) == "" {
+		ctx, _ = h.ensureTrace(ctx)
+	}
+	traceID := trace.ID(ctx)
+	hash := textTranslateHash(source)
+	style := styleFor(hash)
+	placeholder, err := h.sendRich(ctx, chatID, replyTo, progressHTML(style, 0.12, "", traceID))
+	placeholderID := text(placeholder["message_id"])
+	if err != nil || placeholderID == "" {
+		trace.Log(ctx, "fy", "chat placeholder rich failed; trying text")
+		logging.Warn(ctx, "text translate placeholder failed")
+		placeholder, err = h.sendMessage(ctx, chatID, replyTo, textTranslateChatWait)
+		if err != nil {
+			return err
+		}
+		placeholderID = text(placeholder["message_id"])
+		if placeholderID == "" {
+			return nil
+		}
+	}
+	runner := h.newProgress(ctx, style, "", traceID, func(value string) error {
+		editCtx, cancel := context.WithTimeout(ctx, progressEditTimeout)
+		defer cancel()
+		return h.editChatRich(editCtx, chatID, placeholderID, value)
+	})
+	runner.set(0.5)
+	trace.Log(ctx, "fy", "chat translate started runes=%d", len([]rune(source)))
+	translated, translateErr := func() (string, error) {
+		defer runner.stop()
+		return h.svc.Translator().Translate(ctx, source)
+	}()
+	if translateErr != nil || strings.TrimSpace(translated) == "" {
+		trace.Log(ctx, "fy", "translate failed")
+		logging.Warn(ctx, "text translate failed")
+		return h.editChatTextTranslateFailure(ctx, chatID, placeholderID, textTranslateFailed, traceID)
+	}
+	richDocument := rich.BuildTextTranslation(source, translated)
+	if len(richDocument) > maxRichBytes || len([]rune(richDocument)) > maxRichChars {
+		trace.Log(ctx, "fy", "rich output over budget")
+		richDocument = ""
+	}
+	plain := rich.BuildTextTranslationPlain(source, translated)
+	editErr := h.editChatTextTranslateFinal(ctx, chatID, placeholderID, richDocument, plain)
+	if editErr != nil {
+		trace.Log(ctx, "fy", "edit failed")
+		logging.Warn(ctx, "text translate edit failed")
+		return editErr
+	}
+	trace.Log(ctx, "fy", "delivered")
+	return nil
 }

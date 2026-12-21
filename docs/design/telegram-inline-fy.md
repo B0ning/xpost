@@ -1,22 +1,22 @@
 # Inline 文本翻译（`fy`）设计
 
-> 状态：已实现（issue #44）；Owner 决策 2026-12-21。本文保留契约与验收口径，当前实现见 `go/internal/telegram/fy.go`、`go/internal/rich/rich.go` 与 `go/internal/app/workers.go`。
-> 范围：Telegram inline `@bot fy <text>` 文本翻译、消息样式、队列/限流、测试与文档同步；不包含回复任意文本翻译、目标语种选择、导出卡。
-> 依赖：无实现前置；与 #45 仅共享 Telegram handler 分发边界，#45 不复用本文文本翻译渲染/队列；仅按同文件修改顺序合并。
+> 状态：已实现（issue #44 + #76 混合触发改版）；Owner 决策 2026-12-21。本文保留契约与验收口径，当前实现见 `go/internal/telegram/fy.go`、`go/internal/telegram/reply_trigger.go`、`go/internal/rich/rich.go` 与 `go/internal/app/workers.go`。
+> 范围：Telegram inline/私聊/群组混合文本翻译（零关键字 + `fy` 兼容）、消息样式、队列/限流、测试与文档同步；不包含目标语种选择、导出卡、群组普通消息自动翻译。
+> 依赖：与 #45 共享 Telegram handler 分发边界；本文文本翻译渲染/队列与 #45 保持独立，仅按同文件修改顺序合并。
 
 ## 1. 目标与非目标
 
 ### 1.1 目标
-- 为没有内置翻译的 Telegram 客户端提供 `@bot fy <待翻译文本>`，默认且固定翻译为简体中文。
+- 为没有内置翻译的 Telegram 客户端提供混合触发文本翻译（默认且固定翻译为简体中文）：inline `@bot <文本>` 直接翻译（`fy <文本>` 仍兼容）；私聊直接发送/转发的文本或媒体 caption 自动翻译；群组回复消息发送 `/fy` 或 `/fy@bot` 翻译被回复消息的 text/caption。
 - 复用现有 Provider 分组回退链、失败冷却、重试/errorClass、翻译缓存/单飞、revision 隔离、trace 与 `/metrics`。
 - `inline_query` 必须立即返回候选，不阻塞 Telegram inline 快速队列；真正翻译在 `chosen_inline_result` 后异步完成并编辑消息。
 - 输出统一为译文可见 + 原文折叠，不带 X 导出卡。
 
 ### 1.2 非目标
 - 不提供目标语种选择或其他翻译命令。
-- 不自动翻译普通回复文本（回复触发仅做 X 链接解析，见 `telegram-reply-trigger.md`）。
+- 不自动翻译群组普通消息；群组仅在显式回复消息并发送 `/fy` 时翻译被回复消息（其余回复触发仍做 X 链接解析，见 `telegram-reply-trigger.md`）。
 - 不为纯文本生成 `/api/card` 导出卡、不缓存卡片、不写磁盘。
-- 不改变现有 X 链接解析、`-f/-s/-t/-p/-r` 语义与 `via`/trace 行为。
+- 不改变现有 X 链接解析、`-f/-s/-t/-T/-p/-r` 语义与 `via`/trace 行为；未带 `fy` 的 inline 查询先按既有 X 解析（含 flags/纯数字 ID/article）判断，命中时始终不进入文本翻译。
 
 ## 2. 参考与现有实现证据
 
@@ -39,11 +39,13 @@
 | --- | --- |
 | `fy hello world` / `FY Hello` | 触发；大小写不敏感；正文 = 首尾 trim 后的 `hello world` / `Hello` |
 | `fy\nline1\nline2` / `fy  a   b  ` | 触发；保留内部空白与换行，仅 trim 首尾空白 |
-| `fy`、`fy   ` | 不调用 Provider；返回固定用法提示候选（`用法：@bot fy 待翻译文本`） |
-| `fyodor`、`fylight` | 不触发；作为普通 inline query 返回空结果（保持现有无效查询行为） |
-| `fy -f 123456` | 作为文本翻译，`-f` 是待翻译内容，不解析为 X flag |
-| `fy https://x.com/alice/status/123` | 作为文本翻译，不进入 X 链接解析（显式 `fy` 优先于链接/纯 ID） |
-| 整个 query 长度 `>=256`（含 `fy `） | 按 Telegram 截断处理：返回截断提示候选，不调用 Provider（现有 `telegram.go:359-362` 同一策略） |
+| `fy`、`fy   `、空 query | 不调用 Provider；返回固定用法提示候选（说明 X 链接可带 `-T`/`-P` 等参数解析，或直接输入任意文本翻译；`fy ` 仍兼容） |
+| 无 `fy` 的 `Hello world`、`fyodor`、`fylight` | 非有效 X 查询：按文本自动翻译，作为翻译候选（仅 trim 外层空白，保留内部空白/换行） |
+| `-T https://x.com/...`、`-P https://...`、`-fst https://...`、`-t 123456`、`https://x.com/... -p` | 先经 `parseInlineTarget`/`splitQueryFlags` 命中 X 查询：走原卡片候选渠道，不进入文本翻译 |
+| `fy -f 123456`、`fy -T https://...` | 显式 `fy` 作为文本翻译，`-f`/`-T` 是待翻译内容，不解析为 X flag/卡片 |
+| 整个 query 长度 `>=256`（含 `fy ` 或无前缀） | 按 Telegram 截断处理：返回缩短提示候选（说明可私聊发送/转发或回复 `/fy`），不调用 Provider、不静默截断 |
+| 私聊文本/转发/媒体 caption | 非 `/start`/`/help` 且非有效 X 查询（`directMessageQuery` 复用 flags 解析）时自动翻译；有效 X 查询仍解析卡片 |
+| 群组消息 | 普通消息不自动翻译；仅显式回复消息并发送 `/fy`（或 `/fy@botusername`，大小写不敏感且匹配本 Bot）时翻译被回复消息的 text/caption；无文本/caption 回复简短提示；非回复 `/fy` 忽略 |
 
 实现建议：解析函数独立于 `parseInlineTarget`/`splitQueryFlags`，接收**原始** `inline["query"]`（不要先做会折叠空白的 `splitQueryFlags`）；判断 `(?i)^fy(?:\s+|$)` 边界。空文本提示候选只包含静态文本，不创建翻译任务。
 
@@ -68,10 +70,10 @@ sequenceDiagram
   F->>TG: editMessageText(rich final, empty reply_markup)
 ```
 
-1. `handleInline` 识别 `fy` 后**不调用** `Translator`；立即构造占位 Article 结果并 `answerInlineQuery`。保持 `cache_time:0`、`is_personal:true`。
+1. `handleInline` 按 `textTranslateQuerySource` 判定：显式 `fy` 命中文本翻译；否则有效 X 查询走原卡片渠道；其余文本进入翻译。文本翻译**不调用** `Translator`，立即构造占位 Article 结果并 `answerInlineQuery`。保持 `cache_time:0`、`is_personal:true`。
 2. 占位消息附临时 inline keyboard（无业务副作用的按钮，例如 `callback_data` 固定 noop）以取得 `inline_message_id`；首次内容编辑继续携带空 `reply_markup` 一并清除，不单独调用 `editMessageReplyMarkup`（沿用 `telegram.go:1280-1290` 约束）。若 BotFather 未开启 inline feedback，`chosen_inline_result` 不会到达，需在运维文档中列为前提。
-3. `chosen_inline_result` 重新从 `chosen["query"]` 解析源文本（校验 hash/长度/边界），不要把原文写入 trace/log/result id；result id 使用独立前缀（如 `xpost-t<trace>`），`chosenTarget` 增加文本类型分支。
-4. **入队前路由**：`go/internal/app/workers.go:183-191` 的 `queueFor` 在现有 `chosen_inline_result` 分支必须先按 `chosen_inline_result.query`（下文 `chosen.query`）的 `(?i)^fy(?:\s+|$)` 前缀（或 `result_id` 的独立前缀）识别 `fy`，直接投递独立 `fyTranslate` 队列（专用 worker 池/队列，建议 2 workers/32 容量，可配置）；不得先进入现有 `chosen` 2/32 队列再二次转发。仅非 `fy` chosen 进入现有 `chosen` 队列。`fyTranslate` 满时沿用 webhook 503 重试语义，不阻塞 inline/普通/chosen 队列。
+3. `chosen_inline_result` 重新从 `chosen["query"]` 解析源文本（校验 hash/长度/边界）：有 `fy` 前缀则去掉前缀，无前缀则整段 trim 且必须是无效 X 查询；hash 仍绑定 source，伪造 hash/串 query 拒绝；不要把原文写入 trace/log/result id；result id 使用独立前缀（如 `xpost-t<trace>`），`chosenTarget` 增加文本类型分支。
+4. **入队前路由**：`go/internal/app/workers.go` 的 `queueFor` 在 `chosen_inline_result` 分支按 `IsTextTranslateChosen`（`result_id` 以 `xpost-t` 开头，或 `query` 以 `fy` 开头）识别文本翻译，直接投递独立 `fyTranslate` 队列（2 workers/32 容量，可配置）；不得先进入现有 `chosen` 2/32 队列再二次转发。仅非文本翻译 chosen 进入现有 `chosen` 队列。`fyTranslate` 满时沿用 webhook 503 重试语义，不阻塞 inline/普通/chosen 队列。
 5. 调用 `h.svc.Translator().Translate(ctx, source)`：
    - 复用 Provider 回退/冷却/重试/errorClass、500 条缓存、pending 单飞、revision 清理；不调用 `ShouldTranslate` 跳过显式 `fy`。
    - 不重试输出校验以外的逻辑；Provider 层按既有规则重试。
@@ -101,7 +103,8 @@ sequenceDiagram
 
 ### 5.2 失败样式
 - Provider 全链失败、超时、校验失败、限流：编辑消息为固定可读错误，例如 `翻译失败，请稍后重试。`；保留可诊断 `#trace`（如 `#ABCD1234`），不包含 Provider 原文/key/URL/用户原文。
-- 超长/空文本/截断：`文本超过 Telegram inline 256 字符上限，请缩短后重试。`（空文本用用法提示）。
+- 超长/空文本/截断：inline ≥256 字符返回 `文本超过 Telegram inline 256 字符上限，请缩短后重试；也可以私聊发送、转发消息，或回复某条消息发送 /fy 翻译。`（空 query 用用法提示，不静默截断）。私聊/群组 `/fy` 输入上限 text ≤4096 / caption ≤1024 rune，超限给简短提示；被回复消息无文本/caption 回复简短提示。
+- 私聊/群组投递：翻译前按 `from.id` 通过共享 `fyLimiter` 限流（超限/Translator 不可用给简短脱敏 `sendMessage` 回复）；成功后先 `sendRich` 12% 占位（回复触发消息），完成后 `editChatRich` 写最终译文并清空键盘，rich 被拒（400）降级 `editChatText` 纯文本；翻译失败用固定错误 + `#trace`（不含原文/链接/key），消息级 `begin/end` 与 `update_id` 去重。
 - 不返回纯色/占位图；失败不写翻译缓存。
 
 ## 6. 可观测性、隐私与安全
@@ -115,7 +118,7 @@ sequenceDiagram
 ## 7. 测试与验收（issue #44）
 
 ### 7.1 Go 单测（`go/internal/telegram`、`go/internal/rich`、`go/internal/app`）
-- 语法表：大小写、空白/换行、空文本、`fyodor`、`fy -f`、`fy 123456`、`fy x.com 链接`、长度 255/256/257、截断提示不调用 Translator。
+- 语法表：大小写、空白/换行、空 query/空 `fy`、`fyodor`（新行为自动翻译）、`fy -f`、`fy -T https://...`、无 `fy` 的 X 参数查询优先走卡片、长度 255/256/257、截断提示引导私聊/转发/`/fy` 且不调用 Translator；无前缀 chosen 成功与伪造 hash 拒绝；私聊文本/转发/caption 自动翻译（占位→编辑/样式 C/B/限流/失败/plain 降级/去重/X 查询仍走卡片/help 不翻译）；群组回复 `/fy`、`/fy@bot`、caption、空目标提示、非回复与 `/fy@other` 忽略。
 - `handleInline`：立即 `answerInlineQuery`，断言 Translator 调用次数为 0；占位带临时键盘；`cache_time:0`/`is_personal:true`。
 - `handleChosen`：正确解析源文本并调用 Translator 一次；短原文最终 `editMessageText` 为样式 C（`<p><b>译文</b></p>` + 译文 + `<hr/>` + `<p><b>原文</b></p>` + 原文），长原文为样式 B（`<details><summary>原文（<源语言>）</summary>`），清空键盘；成功无 via/#trace；原文=译文只显示一份；Rich 拒绝时降级纯文本（短 `译文：`/`原文：`，长 `原文（<源语言>）：`）。
 - 翻译失败/超时/全链失败：固定错误、无原文/key、可选 #trace；不写缓存。

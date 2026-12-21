@@ -25,7 +25,7 @@
 - `go/internal/translate`：翻译客户端、Provider 分组回退链（冷却/重试/errorClass/revision 隔离）、ChainTest 临时引擎、缓存/单飞、校验重试与回显/非中文检测。
 - `go/internal/card`：Go Canvas 导出卡（`fogleman/gg`、`skip2/go-qrcode`、`golang.org/x/image`）。
 - `go/internal/rich`：Telegram Rich Message HTML、长文章 teaser、媒体/转义。
-- `go/internal/telegram`：inline/chosen/callback/私聊、inline `fy` 文本翻译、回复 @BOT 触发与严格消息分类、Guest Mode（`guest_message`/`answerGuestQuery`/共享去重/能力开启）、进度条、交付降级链、去重。
+- `go/internal/telegram`：inline/chosen/callback/私聊、inline/私聊/群组混合文本翻译（零关键字 + `fy` 兼容）、回复 @BOT 触发与严格消息分类、Guest Mode（`guest_message`/`answerGuestQuery`/共享去重/能力开启）、进度条、交付降级链、去重。
 - `go/internal/textutil`、`internal/logging`、`internal/trace`、`internal/metrics`、`internal/model`：共用排版、结构化日志脱敏、追踪与 Prometheus 指标。
 - 根 `Dockerfile`：Go 多阶段构建 → distroless，复制 `public/` 与所需字体；`docker-compose.yml` 声明 `/data` 持久卷。
 - `public/`：浏览器解析页、样式、浏览器导出与二维码编码器；`public/admin/`：AI Provider 独立管理页（`providers.html/.css/.js`）。
@@ -102,12 +102,12 @@ Tweet 数据要求：
 
 - `inline_query` 立即返回 12% 进度候选（24 字符进度条、5 种样式、灰色 footer + 追踪码），不等待上游解析；候选临时带「查看原帖」URL 按钮仅为获取 `inline_message_id`，选中后自动开始解析，无需点击按钮。Inline 最终 Rich 成功后约 2 秒触发一次 distinct reassert：仅在 `<footer>` 内容开头插入不可见零宽标记使 Telegram 接受为不同编辑，不改变任何卡片/媒体 URL（图片不会重载），footer 的 `via`/追踪码/链接仍可正常复制；`-p` photo 只做最终一次 photo edit，不做延迟 reassert；无 footer 的消息不 reassert。
 - `chosen_inline_result` 进入独立队列（2 worker/32 队列），首次内容编辑携带空 `reply_markup` 一并清除临时按钮，不单独发送清键盘请求；慢解析更新进度，停止进度后才写最终 Rich Message；快速解析直接写结果。
-- `inline_query`/`callback_query` 走快速队列（4/64），`message` 等走普通队列（4/64），`chosen_inline_result` 走 2/32，`guest_message` 走独立 `guest` 队列（2/32）；显式 `fy` 的 `chosen_inline_result` 走独立 `fyTranslate` 队列（默认 2/32，环境变量可调），队列满 503；单条 240s 截止并捕获 panic；同 `update_id`、同用户消息与 guest/member 共享触发键去重。
-- Inline 文本翻译：`@bot fy <待翻译文本>` 大小写不敏感，立即返回固定占位候选 + noop 键盘，不调用 Provider；chosen 后重新校验 query 边界/hash/长度，在 `fyTranslate` 队列异步调用现有 Translator；成功样式按原文估算显示行数切换（每行约 22 全角/44 半角，硬换行+自动换行）：≤5 行为样式 C（`<p><b>译文</b></p>` + 译文 + `<hr/>` + `<p><b>原文</b></p>` + 原文，双语完整展开）；>5 行为样式 B（译文段落直接显示、无“译文”标签，原文折叠为 `<details><summary>原文（<源语言>）</summary>`，源语言按原文动态识别本地写法如 English/日本語/한국어/中文，无法判定时 summary 为 `原文`）；原文=译文只显示一份；无导出卡、无 via、成功无 #trace；Rich 被拒降级纯文本（短 `译文：`/`原文：`，长 `原文（<源语言>）：`），失败/限流为固定错误 + `#trace` 且不泄露原文/key；按 Telegram 用户限流，默认 6 次/分钟（`TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN`）。
-- 直接消息：`/start`、`/help`（含 `/start@bot`、`/help@bot`）返回说明；非回复的链接/纯 ID 先发 12% 占位再更新为 Rich Message；支持 `-f`、`-s`、`-t`/`-T` 等参数；链接后的文字仍作为评论。
+- `inline_query`/`callback_query` 走快速队列（4/64），`message` 等走普通队列（4/64），`chosen_inline_result` 走 2/32，`guest_message` 走独立 `guest` 队列（2/32）；文本翻译的 `chosen_inline_result`（`result_id` 以 `xpost-t` 开头或 `query` 以 `fy` 开头）走独立 `fyTranslate` 队列（默认 2/32，环境变量可调），队列满 503；单条 240s 截止并捕获 panic；同 `update_id`、同用户消息与 guest/member 共享触发键去重。
+- Inline 文本翻译（混合触发）：显式 `@bot fy <文本>`（大小写不敏感）仍按文本翻译（含 `fy https://...` 与 `fy -T ...`，不解析卡片）；未带 `fy` 时先复用 X 查询解析（`-T`/`-P`/`-f`/`-s`/`-r` 大小写不敏感、可组合、前置/后置、纯数字 ID、article 链接），解析成功始终走原卡片渠道；其余非空 query 自动作为文本翻译（保留内部空白/换行，仅去外层空白）。空 query 返回用法提示（说明 X 链接参数与文本翻译），整条 query ≥256 字符返回提示（引导私聊发送/转发或回复 `/fy`）。立即返回固定占位候选 + noop 键盘，不调用 Provider；chosen 后重新校验 query 边界/hash/长度（无前缀 query 也可选中，仍校验 source hash），在 `fyTranslate` 队列异步调用现有 Translator；成功样式按原文估算显示行数切换（每行约 22 全角/44 半角，硬换行+自动换行）：≤5 行为样式 C（`<p><b>译文</b></p>` + 译文 + `<hr/>` + `<p><b>原文</b></p>` + 原文，双语完整展开）；>5 行为样式 B（译文段落直接显示、无“译文”标签，原文折叠为 `<details><summary>原文（<源语言>）</summary>`，源语言按原文动态识别本地写法如 English/日本語/한국어/中文，无法判定时 summary 为 `原文`）；原文=译文只显示一份；无导出卡、无 via、成功无 #trace；Rich 被拒降级纯文本（短 `译文：`/`原文：`，长 `原文（<源语言>）：`），失败/限流为固定错误 + `#trace` 且不泄露原文/key；按 Telegram 用户限流，默认 6 次/分钟（`TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN`）。
+- 直接消息：`/start`、`/help`（含 `/start@bot`、`/help@bot`）返回说明；私聊中有效 X 查询（链接/参数前置参数/纯数字 ID/article 链接，支持 `-f`、`-s`、`-t`/`-T`、`-p`、`-r`）仍走原解析卡片流程（先发 12% 占位再更新为 Rich Message；链接后的文字仍作为评论）；私聊中非命令、非有效 X 查询的文本/转发消息/带 caption 的媒体消息自动翻译：先回复触发消息发送 rich 12% 占位，译完编辑为最终翻译样式（rich 被拒降级纯文本，清空键盘），失败/限流/Translator 不可用给简短脱敏回复；输入上限 text ≤4096 / caption ≤1024 rune；同一消息去重。群组普通消息不自动翻译；群组仅当用户显式回复某条消息并发送 `/fy`（或 `/fy@botusername`，大小写不敏感且需匹配本 Bot）时翻译被回复消息的 `text` 或 `caption`（可来自媒体/转发等），先回复该触发消息发送 rich 占位再编辑最终译文；被回复消息无文本/caption 时回复简短提示；非回复 `/fy` 忽略，不改变现有 help、X 回复解析与 unsupported reply 逻辑。
 - Member 回复 @BOT：Bot 在群内时，群/超级群必须显式 @BOT（`mention`/`text_mention`/`bot_command` 实体按 UTF-16 offset/length 识别；bot username 由 `getMe` 缓存或 `TELEGRAM_BOT_USERNAME` 覆盖），私聊可省略 @；仅当被回复消息为同聊天纯文字且恰好一个受支持 X 链接（`x.com`/`twitter.com` 及 `www.`/`mobile.`，受支持 status/article 路径，剥离 tracking query）时复用现有解析+翻译+卡片流程。非 X/空文本/多链接/不支持域或路径/媒体或 caption/相册/转发/频道/匿名/服务消息/`external_reply`/机器人或机器人富文本目标统一发送固定错误 `暂不支持该消息。请回复一条包含单个 X 链接的纯文字消息，并 @我。`（禁用 link preview，无原文/链接/via/#trace）；拒绝路径不调用 Service/Upstream/Translator/Card/Cache、不写业务 trace，仅允许最小去重与传输日志；非回复 service update 忽略；群无 @BOT 回复忽略（触发消息自身含直接 X 链接/纯 ID 时保留既有直接解析）；不扩展 `channel_post`，机器人富文本消息不再进入评论重渲染/删除流程。
 - Telegram Guest Mode：当 Bot 不在群里时，通过 `guest_message` 接收非 secret 私聊/群/超级群的显式 @BOT 回复（content protection 群不产生 guest 事件）；Bot 无需入群。触发条件与 member 路径一致：触发消息显式 @BOT、被回复消息为同聊天纯文字且恰好一个受支持 X 链接（不含 flags/评论）；否则通过单次 `answerGuestQuery` 返回纯文本固定错误，不进入解析且不创建业务 trace。支持路径仅回答一次 `answerGuestQuery`（单个 `InlineQueryResultArticle` 纯文本占位，禁用预览、无临时键盘），随后用返回的 `inline_message_id` 复用现有 `deliver` 进度/Rich/卡片/翻译/失败 `#trace` 流程编辑同一条消息；任何 guest 路径都不向 guest `chat.id` 调用 `sendMessage`/`sendRichMessage`/`sendPhoto`，`answerGuestQuery` 失败/过期不重试、不二次 answer；guest 与 member 共享 `message:<chat.id>:<message_id>` 去重，重复 `guest_query_id` 只回答一次；拒绝路径不调用 Service/Upstream/Translator/Card/缓存/下载。启用前提：Bot 需绑定 active 且未封禁的 Fragment 用户名（fragment.com 获取/分配给 Bot，可能一次性费用）；未开启时替代方案为 inline 模式（任意聊天 `@bot <X链接>` 选结果，无需入群）或把 Bot 拉进群并关闭隐私模式/设为管理员后用 member 回复触发。`/api/health` 另暴露 `guestQueue` 与 `telegramGuest`，`/metrics` 暴露 `xpost_guest_queue_depth`。
-- 长评论：inline 上限 256 字符（超出返回「评论过长」提示并提示缩短后重发）；不再支持通过回复机器人富文本消息追加评论；直接消息链接后的文字仍作为评论。
+- 长评论：inline 上限 256 字符（超出返回「评论过长」提示并提示缩短后重发或改走私聊/转发/回复 `/fy` 翻译）；不再支持通过回复机器人富文本消息追加评论；直接消息链接后的文字仍作为评论。
 - 进度阶段约 12% → 35% → 68%，最终写入结果（不再补写 90%）；进度与结果 footer 样式一致。
 
 ### Rich Message
@@ -116,7 +116,7 @@ Tweet 数据要求：
 - 视频使用 `/api/video?u=...` 代理 `<video>`；卡片使用 `<figure><img src="<public>/api/card/..."/></figure>`；富文本 >32KB 时按代码降级变体（去媒体/卡片、卡片兜底、纯文本/错误提示）逐级重试。
 - 长文章：短文章可组成正文；长文章折叠显示标题、via、按原始块顺序约 400 字 teaser 与完整 `x.com/i/article/...` 链接；不发布 Telegraph 页面。
 - 媒体降级：独立多图按规则保留折叠区原图/相册（受整条消息 50 媒体预算约束）；无法保留时使用 `?telegram=album&noFold=1` 提示查看原帖；优先保留折叠区照片再考虑卡片。
-- 所有 X 解析消息 footer 含原帖 `via` 链接与 `#<8位追踪码>`，与日志 `trace_id`、`/api/trace/{id}` 对应；inline `fy` 成功消息无 via/#trace，失败消息仅保留可诊断 `#trace`。
+- 所有 X 解析消息 footer 含原帖 `via` 链接与 `#<8位追踪码>`，与日志 `trace_id`、`/api/trace/{id}` 对应；文本翻译（inline/私聊/群组 `/fy`）成功消息无 via/#trace，失败消息仅保留可诊断 `#trace`。
 
 ### Webhook
 
