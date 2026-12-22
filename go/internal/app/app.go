@@ -2111,6 +2111,12 @@ func allowedVideoContentType(value string) bool {
 }
 
 func (s *server) hls(w http.ResponseWriter, r *http.Request) {
+	if !s.tryAdmission(s.videoSlots) {
+		w.Header().Set("retry-after", "1")
+		writeError(w, http.StatusServiceUnavailable, "BUSY", "媒体队列已满，请稍后重试")
+		return
+	}
+	defer s.releaseAdmission(s.videoSlots)
 	raw := strings.TrimSpace(r.URL.Query().Get("u"))
 	target, err := url.Parse(raw)
 	if err != nil || target.Scheme != "https" || !s.allowedHost(target.Hostname()) {

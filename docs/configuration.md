@@ -86,6 +86,7 @@ Go 服务不读取 `HOST`/`NODE_ENV`，端口由 `PORT` 控制。
 - 配置上限：20 个 Provider、10 个 Group、文档 ≤64 KiB；ID 为 1–64 位字母/数字/`_`/`-`；名称 1–100 字且唯一；模型 1–200 字；API key ≤4096 字节；`timeout_ms` 1000–120000；`max_attempts` 1–5；`temperature` 0–2。公网 Base URL 必须 HTTPS，禁止 userinfo/query/fragment，重定向最多 4 次且必须同源。
 - 仅当管理员环境变量已设置时才会打开 Provider 存储。文件不存在时用旧 `TRANSLATE_BASE/KEY/MODEL/TIMEOUT` 引导出默认 Provider（ID `legacy-translate`、默认 Group `legacy`，`max_attempts=2`、`temperature=0.4`）；文件一旦存在，存储内容优先于 `TRANSLATE_*`。
 - Provider 模型列表拉取（#46 API，#47 UI）：`POST /admin/api/providers/{id}/models` 读取已保存 Provider 的 BaseURL/APIKey，在服务端请求 OpenAI-compatible `<base_url>/models`；使用 `ALLOW_PRIVATE_AI_BASE` 等既有 SSRF/重定向策略，超时取 Provider `timeout_ms` 与内部 8s 上限的较小值，响应最多读取 1 MiB；不重试、不修改 ProviderStore schema/revision、不落盘、不写翻译缓存或模型缓存。与单 Provider 测试/整链测试共享 Admin 测试限流（10/IP/分钟、30 全局/分钟，本地限流 `429 RATE_LIMITED`/`rate_limit` + `Retry-After`）；上游 429 映射为本地 `502 MODELS_FETCH_FAILED` + `rate_limited`。
+- Provider 翻译和模型列表请求使用经目标 DNS/IP 校验的直连 transport，不读取 `HTTP_PROXY`/`HTTPS_PROXY`；依赖环境代理出网的部署需为服务配置允许的直接出网路径。显式 `ALLOW_PRIVATE_AI_BASE=1` 仍仅放宽普通私网地址，link-local、组播、未指定及 IPv4-mapped IPv6 地址始终拒绝。
 
 ### AI Provider 管理页
 
@@ -145,7 +146,7 @@ CLOADY_APP=xpost CLOADY_PORT=3000 CLOADY_REGION=usw1 \
 node scripts/deploy.mjs --replace
 ```
 
-- 当前应用来源是 **upload**，更新必须 `--replace`；git 来源会自动原地 redeploy。变更操作前获取 `data/deploy.lock` 单写锁（存活进程阻塞、2 小时/死 PID 视为陈旧回收）；失败退出时自动释放。
+- 当前应用来源是 **upload**，更新必须 `--replace`；git 来源会自动原地 redeploy。变更操作前以 `data/deploy.lock/` 锁目录获取单写锁；已有锁一律阻塞，需确认没有部署进程后人工清理陈旧锁（旧版遗留锁可能是同名文件），避免两个替换流程竞态；失败退出时自动释放，且只清理本进程所有者文件。
 - 打包内容：`Dockerfile`、`docker-compose.yml`、`go/`、`public/`（含 `public/admin/`）及 `assets/fonts/` 使用的字体；Go 入口 `/xpostd`，Docker 多阶段构建后为 distroless。
 - 根 Dockerfile 固定设置 `PORT=3000`、`PUBLIC_DIR=/app/public`、两条 PingFang 路径、`FONT_FILE_EMOJI` 和 `FONT_FILE_FALLBACKS`；构建阶段创建归属 `65532:65532` 的 `/data` 并复制到 distroless nonroot 镜像；`docker-compose.yml` 声明 `xpost-provider-data:/data` 持久卷。应用启动（`NewFileStore`）会对 Provider store 父目录做临时文件写入校验，不可写时以 `ProviderStoreErr` 暴露，不会等到保存才失败。
 - 部署脚本需要先在仓库根安装 Node 依赖（`npm install`，用于 `fflate` 等）；脚本注入 `PORT`、`BUILD`、`PUBLIC_DIR`、字体变量、`FONT_FILE_FALLBACKS`、`DEPLOY_LOG_CHAT`、`DEPLOY_NOTES`，随后写入 `TELEGRAM_PUBLIC_BASE`、`PUBLIC_ASSET_BASE`、`PROVIDER_STORE_PATH` 和 `TELEGRAM_BOT_TOKEN`（若本地提供；本地轮换 token 优先于旧应用变量，并用于后续 `setWebhook`/部署日志）。

@@ -314,10 +314,25 @@ func (t *Translator) chat(parent context.Context, text string, explicit bool) (s
 
 func (t *Translator) httpClient(entry chainCandidate) *http.Client {
 	if entry.legacy {
+		allowPrivate := provider.AllowPrivateFromEnv()
 		if t.cfg.Client != nil {
-			return t.cfg.Client
+			client := *t.cfg.Client
+			client.CheckRedirect = provider.CheckRedirect(allowPrivate)
+			if client.Transport == nil || client.Transport == http.DefaultTransport {
+				client.Transport = provider.NewTransport(allowPrivate)
+			} else if transport, ok := client.Transport.(*http.Transport); ok {
+				// Preserve injected test transport settings (for example TLS), but
+				// ignore environment proxy configuration on HTTP transports.
+				transport = transport.Clone()
+				transport.Proxy = nil
+				client.Transport = transport
+			}
+			return &client
 		}
-		return http.DefaultClient
+		return &http.Client{
+			CheckRedirect: provider.CheckRedirect(allowPrivate),
+			Transport:     provider.NewTransport(allowPrivate),
+		}
 	}
 	allowPrivate := false
 	if t.fixedSnapshot != nil {

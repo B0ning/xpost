@@ -19,48 +19,52 @@ export function resolveEffectiveBotToken(localToken, existingToken) {
 }
 
 /**
- * Single-writer deployment lock under data/. A live owner blocks a second
- * destructive --replace; stale locks (dead PID or older than staleMs) are
- * reclaimed once.
+ * Single-writer deployment lock under data/. Any existing lock blocks a second
+ * destructive --replace; stale locks are never removed automatically to avoid
+ * a race that could steal a live process's replacement lock.
  */
-export function acquireDeployLock(file, { now = Date.now(), staleMs = 2 * 60 * 60 * 1000, isAlive = defaultProcessAlive } = {}) {
+export function acquireDeployLock(file, { now = Date.now() } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tryCreate = () => {
-    const fd = fs.openSync(file, 'wx', 0o600);
-    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: new Date(now).toISOString() }));
-    fs.closeSync(fd);
-  };
+  const ownerId = crypto.randomUUID();
   try {
-    tryCreate();
+    fs.mkdirSync(file, { mode: 0o700 });
   } catch (e) {
     if (e?.code !== 'EEXIST') throw e;
     let holder = null;
-    try { holder = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* corrupt lock */ }
-    const created = Date.parse(holder?.createdAt ?? '');
-    const pid = Number(holder?.pid ?? 0);
-    const stale = !Number.isFinite(created) || now - created > staleMs || !Number.isInteger(pid) || pid <= 0 || !isAlive(pid);
-    if (!stale) {
-      throw new Error(`已有部署进程在运行（pid=${pid}，锁 ${file}）；请等待其结束或确认后手动删除锁文件`);
-    }
-    try { fs.unlinkSync(file); } catch { /* raced */ }
-    tryCreate();
+    try {
+      const stat = fs.statSync(file);
+      if (stat.isDirectory()) {
+        const ownerFile = fs.readdirSync(file).find((name) => name.endsWith('.json'));
+        if (ownerFile) holder = JSON.parse(fs.readFileSync(path.join(file, ownerFile), 'utf8'));
+      } else {
+        // Also report metadata from pre-directory lock files; never reclaim them.
+        holder = JSON.parse(fs.readFileSync(file, 'utf8'));
+      }
+    } catch { /* missing, corrupt, or concurrently removed lock */ }
+    throw new Error(`已有部署锁（pid=${holder?.pid ?? 'unknown'}，createdAt=${holder?.createdAt ?? 'unknown'}，${file}）；确认没有部署进程后手动清理部署锁`);
   }
+
+  const ownerFile = path.join(file, `${ownerId}.json`);
+  let fd;
+  try {
+    fd = fs.openSync(ownerFile, 'wx', 0o600);
+    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ownerId, createdAt: new Date(now).toISOString() }));
+  } catch (e) {
+    try { if (fd !== undefined) fs.closeSync(fd); } catch { /* close best effort */ }
+    try { fs.unlinkSync(ownerFile); } catch { /* absent */ }
+    try { fs.rmdirSync(file); } catch { /* replaced or not empty */ }
+    throw e;
+  }
+  fs.closeSync(fd);
+
   let released = false;
-  const release = () => {
+  return () => {
     if (released) return;
     released = true;
-    try { fs.unlinkSync(file); } catch { /* already gone */ }
+    // An owner-specific path cannot delete a replacement lock's metadata.
+    try { fs.unlinkSync(ownerFile); } catch { /* already removed or replaced */ }
+    try { fs.rmdirSync(file); } catch { /* another owner now holds the directory */ }
   };
-  return release;
-}
-
-function defaultProcessAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e?.code === 'EPERM';
-  }
 }
 
 /** Files/directories included in a deployment archive (Go is the only runtime). */
@@ -118,7 +122,12 @@ export function hashPackageFiles(files) {
 
 export function goBuildId(files, override = process.env.BUILD_ID) {
   const fixed = override === undefined || override === null ? '' : String(override).trim();
-  if (fixed) return fixed;
+  if (fixed) {
+    if (fixed.length > 64 || !/^[A-Za-z\d._-]+$/.test(fixed)) {
+      throw new Error('BUILD_ID must be 1-64 ASCII letters, digits, dot, underscore or hyphen');
+    }
+    return fixed;
+  }
   return `go-${hashPackageFiles(files).slice(0, 12)}`;
 }
 
