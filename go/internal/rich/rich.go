@@ -464,7 +464,7 @@ func pollStatus(poll *model.Poll) string {
 		return "已结束"
 	}
 	if ends := strings.TrimSpace(poll.EndsAt); ends != "" {
-		return "进行中 · " + ends + " 截止"
+		return "进行中 · " + html.EscapeString(ends) + " 截止"
 	}
 	return "进行中"
 }

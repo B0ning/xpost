@@ -17,6 +17,40 @@ import (
 	"xpost/internal/trace"
 )
 
+func TestLegacyHTTPClientDoesNotUseEnvironmentProxy(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxy.Close()
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	t.Setenv("HTTPS_PROXY", proxy.URL)
+	t.Setenv("http_proxy", proxy.URL)
+	t.Setenv("https_proxy", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	t.Setenv("ALLOW_PRIVATE_AI_BASE", "")
+
+	legacy := New(Config{Base: "https://legacy-provider.example/v1"})
+	transport, ok := legacy.httpClient(legacy.legacy).Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("legacy transport type = %T, want *http.Transport", legacy.httpClient(legacy.legacy).Transport)
+	}
+	if transport.Proxy != nil {
+		t.Fatal("legacy translator transport uses environment proxy")
+	}
+
+	customTransport := &http.Transport{Proxy: http.ProxyFromEnvironment}
+	injected := New(Config{Base: "https://legacy-provider.example/v1", Client: &http.Client{Transport: customTransport}})
+	injectedClient := injected.httpClient(injected.legacy)
+	injectedTransport, ok := injectedClient.Transport.(*http.Transport)
+	if !ok || injectedTransport == customTransport || injectedTransport.Proxy != nil {
+		t.Fatalf("injected HTTP transport was not safely cloned: %#v", injectedClient.Transport)
+	}
+	if customTransport.Proxy == nil {
+		t.Fatal("injected test transport was modified")
+	}
+}
+
 func TestOutputValidationLogsAndTraceSafeFields(t *testing.T) {
 	const (
 		sourceSecret = "SECRET-SOURCE"

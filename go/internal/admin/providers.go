@@ -355,7 +355,7 @@ func (h *Handler) handleProviderTest(w http.ResponseWriter, r *http.Request, sta
 	if !ok {
 		return
 	}
-	if allowed, wait := h.testLimiter.allow(clientIP(r), h.now().UTC()); !allowed {
+	if allowed, wait := h.testLimiter.allow(h.clientIP(r), h.now().UTC()); !allowed {
 		h.writeRateLimited(w, wait, started)
 		return
 	}
@@ -401,7 +401,7 @@ func (h *Handler) handleProviderModels(w http.ResponseWriter, r *http.Request, s
 	if !ok {
 		return
 	}
-	if allowed, wait := h.testLimiter.allow(clientIP(r), h.now().UTC()); !allowed {
+	if allowed, wait := h.testLimiter.allow(h.clientIP(r), h.now().UTC()); !allowed {
 		h.writeRateLimited(w, wait, started)
 		return
 	}
@@ -753,7 +753,7 @@ func (h *Handler) handleChainTest(w http.ResponseWriter, r *http.Request, starte
 		writeAPIError(w, http.StatusServiceUnavailable, "CHAIN_TESTER_UNAVAILABLE", "unavailable", started)
 		return
 	}
-	if allowed, wait := h.testLimiter.allow(clientIP(r), h.now().UTC()); !allowed {
+	if allowed, wait := h.testLimiter.allow(h.clientIP(r), h.now().UTC()); !allowed {
 		h.writeRateLimited(w, wait, started)
 		return
 	}

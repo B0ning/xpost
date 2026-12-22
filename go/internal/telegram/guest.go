@@ -117,6 +117,19 @@ func (h *Handler) GuestErrorSummary(err error) string {
 	return "outcome=" + botOutcome(0, nil, err)
 }
 
+// ErrorSummary returns a public-health-safe error summary. Transport errors
+// are reduced to an outcome code and API errors keep only status plus a
+// sanitized description; tokens, URLs and request details never pass through.
+func (h *Handler) ErrorSummary(err error) string {
+	return h.GuestErrorSummary(err)
+}
+
+// RedactText sanitizes an arbitrary upstream diagnostic string using the same
+// URL/token rules as GuestErrorSummary.
+func (h *Handler) RedactText(value string) string {
+	return sanitizeGuestErrorDescription(value, h.cfg.Token)
+}
+
 func guestPlaceholderResult() map[string]any {
 	return guestArticleResult(guestPlaceholderID, "XPost", guestPlaceholderText, guestPlaceholderText)
 }

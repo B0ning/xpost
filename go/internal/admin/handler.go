@@ -595,7 +595,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request, started ti
 		return
 	}
 	now := h.now().UTC()
-	if allowed, wait := h.loginLimiter.allow(clientIP(r), now); !allowed {
+	if allowed, wait := h.loginLimiter.allow(h.clientIP(r), now); !allowed {
 		h.writeRateLimited(w, wait, started)
 		return
 	}

@@ -26,9 +26,10 @@ func main() {
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		// No write deadline: a cold parse may legitimately take a minute, and the
-		// video proxy streams for longer than any fixed limit would allow.
-		WriteTimeout: 0,
+		// Bound slow/stalled responses and streaming writes. Individual video
+		// streams also set their own 5-minute deadline; cold parses finish well
+		// inside this window.
+		WriteTimeout: 5 * time.Minute,
 		IdleTimeout:  90 * time.Second,
 	}
 

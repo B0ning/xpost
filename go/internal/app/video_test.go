@@ -80,6 +80,82 @@ func TestVideoProxyStreamsBodyPastUpstreamTimeout(t *testing.T) {
 	}
 }
 
+func TestHLSAdmissionRejectsWhenFullAndReleases(t *testing.T) {
+	arrived := make(chan struct{}, videoSlots+1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		arrived <- struct{}{}
+		<-release
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer upstream.Close()
+	srv := httptest.NewServer(New(Config{
+		StartedAt:      time.Now(),
+		AllowedHosts:   map[string]struct{}{"127.0.0.1": {}},
+		UpstreamClient: upstream.Client(),
+	}))
+	defer srv.Close()
+	// Registered after the servers so a failed assertion unblocks the handlers
+	// before httptest.Close waits on their still-active requests.
+	defer releaseAll()
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	target := url.QueryEscape(upstream.URL + "/master.m3u8")
+	endpointURL := srv.URL + "/api/hls?u=" + target
+	results := make(chan int, videoSlots)
+	var requests sync.WaitGroup
+	for range videoSlots {
+		requests.Add(1)
+		go func() {
+			defer requests.Done()
+			resp, err := client.Get(endpointURL)
+			if err != nil {
+				results <- 0
+				return
+			}
+			resp.Body.Close()
+			results <- resp.StatusCode
+		}()
+	}
+
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	for i := range videoSlots {
+		select {
+		case <-arrived:
+		case <-timer.C:
+			t.Fatalf("only %d HLS upstream requests entered the bounded slots", i)
+		}
+	}
+
+	busy, err := client.Get(endpointURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy.Body.Close()
+	if busy.StatusCode != http.StatusServiceUnavailable || busy.Header.Get("Retry-After") != "1" {
+		t.Fatalf("busy HLS endpoint = %d retry=%q, want 503/1", busy.StatusCode, busy.Header.Get("Retry-After"))
+	}
+
+	releaseAll()
+	requests.Wait()
+	for range videoSlots {
+		if status := <-results; status != http.StatusBadGateway {
+			t.Fatalf("occupied HLS response = %d, want upstream 502", status)
+		}
+	}
+	available, err := client.Get(endpointURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	available.Body.Close()
+	if available.StatusCode != http.StatusBadGateway {
+		t.Fatalf("HLS endpoint after upstream error = %d, want 502 (slot released)", available.StatusCode)
+	}
+}
+
 func TestVideoProxyForwardsRange206(t *testing.T) {
 	payload := []byte("0123456789")
 	var mu sync.Mutex

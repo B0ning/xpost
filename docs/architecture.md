@@ -41,7 +41,7 @@ flowchart LR
 
 ## 请求路径
 
-- **浏览器解析页**：`GET /:user/status/:id`、`/status/:id` 返回 `public/tweet.html` 壳；客户端先 `/api/tweet?quick=1` 再请求完整数据；后台也可能用同一条 trace 独立补全 Full（2 分钟预算）。导出卡由浏览器 Canvas 生成并通过 `POST /api/card/:id` 缓存到内存；也可直接请求 `/api/card/:id` 使用服务端兜底渲染。
+- **浏览器解析页**：`GET /:user/status/:id`、`/status/:id` 返回 `public/tweet.html` 壳；客户端先 `/api/tweet?quick=1` 再请求完整数据；后台也可能用同一条 trace 独立补全 Full（2 分钟预算）。浏览器 Canvas 负责本地导出 PNG/JPEG；网页/OG 卡片统一请求服务端 `/api/card/:id`，不开放公开上传缓存写入。
 - **机器人 OG 预览**：机器人 UA 访问推文/文章页时最多等 8s 完整数据（失败回退 Base），把 OG/Twitter Card meta 注入页面壳；`og:image` 固定指向 `PUBLIC_ASSET_BASE/api/card/{id}`。完全无数据且非 404 时仍返回无 OG 的页面壳（200），不再返回 202 刷新页。
 - **Telegram**：`POST /tg/webhook` 校验 secret、读取最多 1 MiB、按类型投递到有界队列并立即回 200；队列满返回 503 让 Telegram 重试。`inline_query`/`callback_query` 走 4 worker/64 队列，`chosen_inline_result` 走 2 worker/32 队列，显式 `fy` 的 `chosen_inline_result` 走独立 `fyTranslate` 队列（默认 2 worker/32 容量，可用 `TELEGRAM_TEXT_TRANSLATE_WORKERS`/`TELEGRAM_TEXT_TRANSLATE_QUEUE_LEN` 调整），`guest_message` 走独立 `guest` 队列（2 worker/32 容量），`message`/其它走 4 worker/64 队列；单条更新 240s 兜底并捕获 panic。inline 立即返回 12% 进度候选；选中后自动解析，首次内容编辑以空 `reply_markup` 一并清除临时按钮，不单独发清键盘请求；慢解析更新进度、停止进度后才写最终 Rich Message。`@bot fy <text>` 立即返回固定文案占位与 noop 键盘，不调用翻译 Provider；chosen 时重新校验查询边界与 hash，在 `fyTranslate` 队列内复用 `Translator` 异步翻译并编辑为「译文可见 + 原文折叠」Rich Message（无导出卡、无 via、成功无 #trace；失败/限流为固定错误 + #trace；Rich 被拒时降级纯文本）；per-user 限流默认 6 次/分钟。`message` 更新在 `ensureTrace` 前完成无 trace 预检：群/超级群必须显式 @BOT（`mention`/`text_mention`/`bot_command` 实体按 UTF-16 offset/length 识别；bot username 由 `getMe` 缓存或 `TELEGRAM_BOT_USERNAME` 覆盖），私聊可省略 @；仅当被回复消息是同聊天纯文字且恰好一个受支持 X 链接（x.com/twitter.com 及 www/mobile 的受支持 status/article 路径）时复用 `Resolve`/翻译/卡片/deliver 流程。其余回复触发/被回复目标（非 X/空/多链接/媒体/caption/相册/转发/频道/匿名/服务消息/机器人/富文本）统一发固定错误 `暂不支持该消息。请回复一条包含单个 X 链接的纯文字消息，并 @我。`（禁预览，无原文/链接/via/#trace），不调用 Service/Upstream/Translator/Card、不写缓存与业务 trace；媒体组按 `chat_id:media_group_id` 去重只回一次；非回复 service update 忽略，群无 @BOT 回复忽略（触发消息自身含直接 X 链接/纯 ID 时保留既有直接解析）。机器人富文本消息不再进入评论重渲染/删除流程。`guest_message` 走同一无 trace 预检与共享触发去重：拒绝路径只调用一次 `answerGuestQuery` 返回纯文本固定错误；支持路径只调用一次 `answerGuestQuery` 返回最小纯文本占位并取得 `inline_message_id`，随后复用 `deliver` 的进度/最终 Rich/卡片/翻译/失败 `#trace` 编辑路径，所有 guest 路径都不向 guest `chat.id` 发送 `sendMessage`/`sendRichMessage`/`sendPhoto`。启动在 `SetWebhook` 成功后先以独立 `getMe` 预检 `supports_guest_queries`（true 直接 `enabled`，不调用 `setMySettings`），否则调用 `setMySettings({"supports_guest_queries": true})` 并在成功后再次 `getMe` 核对；失败只记告警（脱敏 API status/description 或 outcome）并让 `/api/health.telegramGuest=failed` / `telegram_guest_failed` 降级，不阻塞既有路径；`TELEGRAM_GUEST_QUERIES=0/false/off/no` 可关闭：Go 应用启动的 `SetWebhook` 省略 `guest_message`（部署脚本当前始终包含，最终订阅以 `getWebhookInfo` 为准）并跳过启用/核对，`Handle` 忽略 guest 更新。
 - **长文章**：`/i/article/:id` 先反查承载帖；短文章可直接组成富文本，长文章在 Rich Message 中折叠展示标题、via、按原始块顺序约 400 字 teaser 和完整 `x.com/i/article/...` 链接；不再发布或依赖 Telegraph 服务。
@@ -69,23 +69,23 @@ flowchart LR
 
 ## 并发与保护
 
-- HTTP 服务：`ReadHeaderTimeout=5s`、`ReadTimeout=30s`、`WriteTimeout=0`（冷解析和视频流可能超长）、`IdleTimeout=90s`；优雅退出 10s。
+- HTTP 服务：`ReadHeaderTimeout=5s`、`ReadTimeout=30s`、`WriteTimeout=5m`、`IdleTimeout=90s`；视频流另有 5 分钟上下文/写截止；优雅退出 10s。公开解析/页面入口全局准入 64、卡片单飞 32、图片 16、视频 8；满时立即 `503 BUSY`（`Retry-After: 1`），避免 goroutine/flight/上游扇出无界增长。
 - Telegram 更新由四个固定 worker 池消费（updates / fastUpdates / chosen / fyTranslate，见上），队列满 503；单条 240s 截止；panic 捕获并计入失败指标。
-- 服务端 Canvas 渲染最多 2 路并发，单次卡片请求总预算默认 25s（`CARD_TIMEOUT_MS`），覆盖槽位等待、解析/翻译、媒体抓取/节点准备与编码；超时释放槽位并返回 `CARD_TIMEOUT`。同一缓存键单飞且后台任务从首个调用者取消中分离（`context.WithoutCancel`），调用者超时仍会等待后台清理后再返回；上游媒体抓取并发为 4。
-- `/api/tweet` 每 IP 令牌桶：容量 60、补充 120 次/分钟；卡片上传：同源校验 + 每 IP 5 次/分钟；Admin 登录与测试另有独立 per-IP/全局限流。`/api/card` GET、`/api/img`、`/api/video`、`/api/hls` 不做限流，避免 Telegram 抓媒体时被 429 丢弃。
+- 服务端 Canvas 渲染最多 2 路并发，单次卡片请求总预算默认 25s（`CARD_TIMEOUT_MS`），覆盖槽位等待、解析/翻译、媒体抓取/节点准备与编码；超时释放槽位并返回 `CARD_TIMEOUT`。同一缓存键单飞；创建单飞前先占全局 32 槽（满则 `503 BUSY`）；后台任务从首个调用者取消中分离（`context.WithoutCancel`），调用者超时仍会等待后台清理后再返回；上游媒体抓取并发为 4。
+- `/api/tweet` 每 IP 令牌桶：容量 60、补充 120 次/分钟；Admin 登录与测试另有独立 per-IP/全局限流。客户端 IP 仅在 socket 对端属于 `TRUSTED_PROXIES`（默认 loopback）时解析 `X-Forwarded-For`，从右向左取首个不可信跳并校验 IP，非法头回退 socket。`/api/card` GET、`/api/img`、`/api/video`、`/api/hls` 不做业务 429 限流，避免 Telegram 抓媒体时被 429 丢弃；它们有有界并发准入，满时 `503 BUSY`。
 - Provider 保存由 store 互斥串行化，读取走不可变快照；文件原子替换并保留 `.bak`。每次翻译/测试按当前快照解析链；每个 Provider 最多 `max_attempts` 次（默认 2、上限 5）、每次受 `timeout_ms` 与请求预算约束，按 `error_class` 决定重试/回退（auth/client_error 不重试，429/408/5xx/网络/输出/响应错误可重试，回退 Provider 重试带 200/500ms + 抖动退避）。revision 变化时 Translator 取消旧翻译 flight、Service 取消旧 Full flight，旧文章翻译结果按 revision 丢弃且不写缓存；旧结果既不返回也不缓存，新请求自动基于新 revision 重试。
 
 ## 媒体管线
 
 - 图片/视频代理只允许 HTTPS 且主机在 `IMAGE_PROXY_HOSTS`（默认 `pbs.twimg.com`、`abs.twimg.com`、`video.twimg.com`、`twimg.com`、`i.ytimg.com`，支持子域），重定向上限 4 次且必须仍为 HTTPS/白名单主机；客户端拨号超时 5s、TLS 8s、响应头 10s。
-- **图片**：每候选最多 2 次尝试，5xx、网络错误、读取失败或超过 8 MiB 会重试；4xx 或类型不符放弃该候选；带 `page` 时解码/切片失败直接返回 502，不再重试；`i.ytimg.com` 的 `maxresdefault.jpg` 失败或缺失会回退 `mqdefault.jpg`；单图上限 8 MiB、Content-Type 白名单（PNG/JPEG/GIF/WebP/AVIF）；总超时 15s。支持旧链接 `page` 按 1.8:1 切片。失败返回 502/504 且 `Cache-Control: no-store`，不返回占位图；成功响应带 `Content-Length`、`Cache-Control: public, max-age=604800, immutable`。
-- **视频**：独立流式 client（`Timeout=0`，保留传输层超时与请求 ctx 取消），透传 Range/206、`Content-Range`、`Content-Length`、`Accept-Ranges`、`ETag`，响应 `Cache-Control: public, max-age=86400`。
+- **图片**：每候选最多 2 次尝试，5xx、网络错误、读取失败或超过 8 MiB 会重试；4xx 或类型不符放弃该候选；带 `page` 时解码/切片失败直接返回 502，不再重试；`i.ytimg.com` 的 `maxresdefault.jpg` 失败或缺失会回退 `mqdefault.jpg`；单图上限 8 MiB、Content-Type 白名单（PNG/JPEG/GIF/WebP/AVIF）；总超时 15s。所有图片解码前经 `internal/imageutil` 检查单边 ≤20000、总像素 ≤32MP（上传已关闭，覆盖 `/api/img?page`、卡片媒体抓取与封面）；支持旧链接 `page` 按 1.8:1 切片。失败返回 502/504 且 `Cache-Control: no-store`，不返回占位图；成功响应带 `Content-Length`、`Cache-Control: public, max-age=604800, immutable`、`nosniff`。
+- **视频**：独立流式 client（`Timeout=0`，保留传输层超时与请求 ctx 取消）；请求上下文与写截止 5 分钟、并发槽位 8、单次响应上限 512 MiB、Content-Type 仅 `video/mp4`/`video/quicktime`/`video/webm`/`video/x-m4v`，响应带 `nosniff`；透传 Range/206、`Content-Range`、`Content-Length`、`Accept-Ranges`、`ETag`，响应 `Cache-Control: public, max-age=86400`。
 - **HLS**：处理器上下文 30s，但复用 `UpstreamClient`（生产默认总超时 15s），默认实际上限 15s；响应最多 2 MiB；若需 30s 应单独配置 client。把 m3u8 中分片行与 `URI="..."` 重写为 `/api/hls?u=...`，响应 `Cache-Control: no-store`。
 - 卡片渲染器下载头像/媒体/封面最多 4 并发，遵守渲染 ctx deadline；媒体字节不跨请求缓存，仅失败目标在单例 Renderer 内按 host/目标记 5 分钟失败冷却。
 
 ## 导出卡
 
-- 浏览器主路径：`public/tweet.js` Canvas 输出 PNG/JPEG；上传到 `POST /api/card/:id` 仅写默认 web 卡内存缓存，不会覆盖 Telegram 专用卡。
+- 浏览器导出：`public/tweet.js` Canvas 输出 PNG/JPEG 并本地下载；网页/OG 预览统一由服务端 `/api/card/:id` 渲染，`POST /api/card/:id` 已关闭（`404`），避免未鉴权客户端写入共享缓存。
 - 服务端兜底：`internal/card` 输出 1080px 宽、动态高度（≤6000px），PingFang Medium/Semibold + 多语言 fallback，支持 RTL、X 矢量尾注图标、透明反色二维码、链接/文章面板；PNG 超过 1.5MB 或高度超限时整体缩放保留比例。独立纯图帖（无附加块且媒体 ≤3）等比横排原图；独立帖媒体总数 >3 时不画媒体，按类型提示查看折叠回复/原帖；带父帖/引用的多图不在卡片重复展示。
 - `/api/card/:id` 支持 `?cover=1`（顶部 1080×566 封面，底部渐隐）、`?telegram=album`、`?noFold=1`、`?panel=link&root=` 与线程视图 flags；各策略独立缓存键。
 

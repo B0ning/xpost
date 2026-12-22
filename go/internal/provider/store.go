@@ -167,6 +167,10 @@ func NewFileStore(opts StoreOptions) (*FileStore, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkStoreWritable(pathForStore(opts.Path)); err != nil {
+		clear(key)
+		return nil, err
+	}
 	block, err := aes.NewCipher(key)
 	clear(key)
 	if err != nil {
@@ -225,6 +229,32 @@ func NewFileStore(opts StoreOptions) (*FileStore, error) {
 	store.current = newSnapshot(0, source, cfg, opts.AllowPrivateBase)
 	registerSecrets(cfg)
 	return store, nil
+}
+
+func pathForStore(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return DefaultStorePath
+	}
+	return path
+}
+
+// checkStoreWritable verifies at startup that the configured store directory
+// exists and accepts a temporary file. In a container this turns a read-only
+// named volume into an explicit ProviderStoreErr instead of a late save error.
+func checkStoreWritable(path string) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("provider store directory is not writable: %w", err)
+	}
+	file, err := os.CreateTemp(dir, ".xpost-write-check-*")
+	if err != nil {
+		return fmt.Errorf("provider store directory is not writable: %w", err)
+	}
+	name := file.Name()
+	_ = file.Close()
+	_ = os.Remove(name)
+	return nil
 }
 
 func readFileLimited(path string, maxBytes int64) ([]byte, error) {

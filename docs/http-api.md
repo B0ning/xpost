@@ -13,7 +13,7 @@
 
 - Admin API 使用另一套错误结构（含 `category`、`durationMs`、可选 `problems`），见[管理页与管理 API](#管理页与管理-apiadmin)。
 - 普通 API 不使用 cookie/会话（Admin 除外）；所有推文、翻译、卡片和 Trace 缓存都在进程内存中，重启/部署即清空，没有磁盘卡片缓存。
-- 客户端 IP 取 `X-Forwarded-For` 第一段，否则取 socket 地址。Go 没有全局关闭限流的开关；仅 `/api/tweet` 与卡片上传有业务限流，Admin 有自己的限流。
+- 客户端 IP 仅在 socket 对端属于 `TRUSTED_PROXIES`（默认 loopback）时解析 `X-Forwarded-For`：从右向左跳过可信代理，取首个不可信跳并校验/规范化 IP；非法头回退 socket 地址。Go 没有全局关闭限流的开关；业务限流只在 `/api/tweet` 与 Admin，另有全局有界并发准入。
 
 ## 路由表
 
@@ -27,7 +27,7 @@
 | GET | `/api/trace/{id}` | 按 8 位追踪码查询解析事件与 Telegram 调用摘要 |
 | GET | `/api/tweet?url=…&quick=1` | 推文/文章 JSON；支持 `refresh`、线程视图参数、ETag |
 | GET/HEAD | `/api/card/{id}` | 导出卡 PNG；支持 `cover`、`telegram=album`、`noFold`、`panel=link`、线程视图参数 |
-| POST | `/api/card/{id}` | 上传浏览器生成的 PNG/JPEG 导出卡 |
+| POST | `/api/card/{id}` | 已关闭（`404`）；卡片只能由服务端渲染 |
 | GET/HEAD | `/api/img?u=<url>`（及 `/api/img/{name}`） | HTTPS 图片代理（无内存缓存、无占位图） |
 | GET/HEAD | `/api/video?u=<url>`（及 `/api/video/{name}`） | 视频代理，透传 Range/206 |
 | GET/HEAD | `/api/hls?u=<url>` | HLS m3u8 拉取与地址重写 |
@@ -116,7 +116,7 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 
 - 线程视图：`f`/`noFather`、`s`/`noSon`、`t`/`translationOnly`、`flags=fst`（与 `/api/tweet` 一致）。
 - `cover=1`：返回顶部封面（裁剪顶部 1080×566 区域并底部渐隐）；生成失败时回退完整卡片。
-- `telegram=album`：Telegram 折叠回复专用卡；`noFold=1` 选择 `telegram=album&noFold=1` 变体。Telegram 卡片（折叠/无折叠）与网页/OG 默认卡分开缓存，浏览器上传只能覆盖默认 web 卡。
+- `telegram=album`：Telegram 折叠回复专用卡；`noFold=1` 选择 `telegram=album&noFold=1` 变体。Telegram 卡片（折叠/无折叠）与网页/OG 默认卡分开缓存。
 - `panel=link`：返回链接面板卡，不解析截图/文章；`root=<id>` 可选且只能一个数字 ID（仅作缓存线索，不会因此抓取 root）；`panel=link` 不允许带 `cover` 参数，否则 `400 INVALID_CARD_OPTIONS`；`root` 非法返回 `400 INVALID_ROOT`。
 
 行为：
@@ -126,15 +126,12 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 - 同键单飞渲染；渲染任务从首个调用者取消中分离（`context.WithoutCancel`）但有 `CARD_TIMEOUT_MS`（默认 25s）总预算；首次调用取消时后台任务仍会清理并释放。单飞等待者也受自身 25s 预算限制。
 - 服务端 Canvas 最多 2 路并发（槽位等待同样受请求预算限制）；渲染失败写 5 分钟短期冷却（最多 500 条），避免重复慢失败（`linkPanel` 不写冷却）。
 - 内存缓存 TTL 30 分钟，按条数和字节双重上限：普通/Telegram 卡 100 条/64 MiB，封面 100 条/16 MiB，链接面板 100 条/16 MiB。没有磁盘缓存；`refresh=1` 的 `/api/tweet` 会清除该帖对应缓存。
-- 响应头：`Content-Type`、`Content-Length`、`Cache-Control: public, max-age=300`、`ETag`（图片 sha256 前 8 字节十六进制）；`If-None-Match` 匹配返回 `304`。
-- 错误：`404 CARD_NOT_FOUND`（推文不存在/不可见或链接面板正文无可用 LinkCard）、`502 CARD_FAILED`、`503 CARD_CANCELED`、`504 CARD_TIMEOUT`。
+- 响应头：`Content-Type`、`Content-Length`、`X-Content-Type-Options: nosniff`、`Cache-Control: public, max-age=300`、`ETag`（图片 sha256 前 8 字节十六进制）；`If-None-Match` 匹配返回 `304`。
+- 错误：`404 CARD_NOT_FOUND`（推文不存在/不可见或链接面板正文无可用 LinkCard）、`502 CARD_FAILED`、`503 CARD_CANCELED` / `503 BUSY`（单飞准入队列满，`Retry-After: 1`）、`504 CARD_TIMEOUT`。
 
-### POST 上传
+### POST 上传（已关闭）
 
-- 同源校验：请求 `Origin` 或 `Referer` 的主机必须匹配请求 `Host` 或 `PUBLIC_ASSET_BASE` 的主机；否则 `403 CARD_UPLOAD_FORBIDDEN`。
-- 每 IP 令牌桶 5 次/分钟，超限 `429 RATE_LIMITED` + `Retry-After: 60`。
-- `Content-Type` 仅 `image/png` 或 `image/jpeg`；请求体 ≤8 MiB（`413 CARD_TOO_LARGE`）；空体 `400 EMPTY_CARD`；内容必须与声明格式一致，宽 200–4000、高 200–40000，否则 `415 UNSUPPORTED_TYPE`。
-- 成功写入内存默认 web 卡缓存（删除原封面缓存）并返回 `{"ok":true,"width":…,"height":…,"bytes":…}`；上传不会覆盖 Telegram 卡缓存。
+- 为防止未鉴权客户端伪造 `Origin` 写入共享 Web/OG 卡片缓存，`POST /api/card/{id}` 不再注册，返回 `404`；网页导出只在浏览器本地生成/下载，OG 与富文本统一使用服务端渲染卡。
 
 ## 媒体代理
 
@@ -144,9 +141,9 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 
 - `u` 缺失/非 HTTPS/缺少主机 → `400 BAD_REQUEST`；主机不允许 → `403 FORBIDDEN`。
 - 依次请求原 URL（若为 `i.ytimg.com` 的 `/maxresdefault.jpg`，再尝试同目录 `mqdefault.jpg`）；每个候选最多 2 次尝试（网络错误、5xx、读取失败或超过 8 MiB 会重试；4xx 或类型不符直接放弃该候选；带 `page` 时解码/切片失败直接返回 502，不再重试）；单个上游读取上限 8 MiB（`maxImageBytes`）；仅接受 `image/png`、`image/jpeg`、`image/jpg`、`image/gif`、`image/webp`、`image/avif`。
-- 无内存缓存、无占位图；成功直接转发原字节，响应 `Cache-Control: public, max-age=604800, immutable`、`Content-Length`、`X-Content-Type-Options: nosniff`。
+- 无内存缓存、无占位图；成功直接转发原字节，响应 `Cache-Control: public, max-age=604800, immutable`、`Content-Length`、`X-Content-Type-Options: nosniff`。全局图片并发准入 16；带 `page` 解码前先校验单边 ≤20000、总像素 ≤32MP（`imageutil`），超限返回 502 不重试。
 - 可选旧版 `page` 参数（1 起）：按 1.8:1 高度（`ceil(5*h/(9*w))` 页）把高图切成互不重叠的等高片；JPEG 切片重编码为 JPEG(q90)，其余编码为 PNG；非法/越界页返回 `404 NOT_FOUND` 且 `Cache-Control: no-store`；`page` 未给时转发完整图片。
-- 上游失败：超时（上游 504 或客户端超时）返回 `504 IMAGE_TIMEOUT`，其他返回 `502 IMAGE_UPSTREAM_FAILED`，均 `Cache-Control: no-store`。`UpstreamClient` 总超时默认 15s。
+- 上游失败：超时（上游 504 或客户端超时）返回 `504 IMAGE_TIMEOUT`，其他返回 `502 IMAGE_UPSTREAM_FAILED`，均 `Cache-Control: no-store`。`UpstreamClient` 总超时默认 15s。并发图片队列满返回 `503 BUSY`。
 
 ### `/api/video`
 
@@ -207,7 +204,7 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 ## 静态资源与路径安全
 
 - 服务器在 `PUBLIC_DIR` 下解析静态文件：路径经 `filepath.Clean` 收敛到目录内，目录映射到 `index.html`；清理后若仍含 `..` 返回 400；不存在返回 `404 NOT_FOUND` 或 Go 默认文本；不提供目录列表。
-- 缓存头：`.html`、`.js`、`.css`、`.mjs` 为 `Cache-Control: no-cache`；图片/字体（`.png/.jpg/.jpeg/.webp/.svg/.ico/.woff2`）为 `Cache-Control: public, max-age=604800`；均带 `X-Content-Type-Options: nosniff`。HTML 渲染时把 `__BUILD__` 替换为 `BUILD`。
+- 缓存头：`.html`、`.js`、`.css`、`.mjs` 为 `Cache-Control: no-cache`；图片/字体（`.png/.jpg/.jpeg/.webp/.svg/.ico/.woff2`）为 `Cache-Control: public, max-age=604800`；均带 `X-Content-Type-Options: nosniff`。HTML 渲染时把 `__BUILD__` 替换为经字符集白名单校验的 `BUILD`（非法值回退 `dev`，并再次 HTML 转义）。
 - 没有独立的 `/assets/*` 特殊路由；能否访问取决于 `PUBLIC_DIR` 内文件。
 
 ## 限流汇总（Go）
@@ -215,12 +212,12 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 | Scope | 限制 | 触发点 |
 | --- | --- | --- |
 | 推文读取 | 60 桶容量，120 次/分钟补充 | `GET /api/tweet`（按 IP） |
-| 卡片上传 | 5 次/分钟 + 同源校验 | `POST /api/card/{id}`（按 IP） |
+| 卡片 POST | 关闭 | `POST /api/card/{id}` 返回 `404`，禁止写共享缓存 |
 | Admin 登录 | 5 次/5 分钟/IP，20 次/5 分钟全局 | `POST /admin/api/login` |
 | Admin Provider/Chain 测试与模型拉取 | 10 次/分钟/IP，30 次/分钟全局（共享配额） | `POST /admin/api/providers/{id}/test`、`POST /admin/api/providers/{id}/models`、`POST /admin/api/chain/test` |
 | 文本翻译（inline / 私聊 / 群组 `/fy`） | 默认 6 次/分钟/Telegram 用户（`from.id`） | `chosen_inline_result` 及翻译消息（inline 预览只检查不消费；`TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN` 可调） |
 
-HTTP API 超限统一返回 `429 RATE_LIMITED` + `Retry-After`（单位秒，至少 1）；Telegram 文本翻译（inline/私聊/群组 `/fy`）超限按上文返回固定提示/脱敏回复，不调用 Provider。`/api/card` GET、`/api/img`、`/api/video`、`/api/hls` 故意不做业务限流，避免 Telegram 抓取媒体时被 429 丢弃。
+HTTP API 超限统一返回 `429 RATE_LIMITED` + `Retry-After`（单位秒，至少 1）；Telegram 文本翻译（inline/私聊/群组 `/fy`）超限按上文返回固定提示/脱敏回复，不调用 Provider。`/api/card` GET、`/api/img`、`/api/video`、`/api/hls` 故意不做业务 429 限流，避免 Telegram 抓取媒体时被 429 丢弃；但它们共享有界并准入（解析 64、单飞 32、图片 16、视频 8），满时返回 `503 BUSY` + `Retry-After: 1`。
 
 ## 管理页与管理 API（`/admin/*`）
 

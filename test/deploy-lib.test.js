@@ -5,14 +5,48 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  changelogUnreleased, clipReleaseNotes, collectPackageFiles, createS3VolumeClient,
+  acquireDeployLock, changelogUnreleased, clipReleaseNotes, collectPackageFiles, createS3VolumeClient,
   DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled, findProviderVolume, goBuildId, hashPackageFiles,
   normalizeContainerPath, packageInclude, planProviderMigration, providerBackupEntries, providerStoreWithinMount,
-  providerVolumeObjectKey, readProviderBackup, requireProviderBackupFiles, resolveProviderMigrationPaths,
+  providerVolumeObjectKey, readProviderBackup, requireProviderBackupFiles, resolveEffectiveBotToken, resolveProviderMigrationPaths,
   resolveProviderStorePath, restoreProviderBackup, sha256Hex, signS3Request, verifyProviderBackup,
 } from '../scripts/deploy-lib.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+test('部署 token 优先使用本地轮换值', () => {
+  assert.equal(resolveEffectiveBotToken(' new-token ', 'old-token'), 'new-token');
+  assert.equal(resolveEffectiveBotToken('', 'old-token'), 'old-token');
+  assert.equal(resolveEffectiveBotToken('   ', ''), '');
+});
+
+test('部署锁阻止并发执行且只由当前所有者释放', () => {
+  const tempRoot = path.join(ROOT, '.local');
+  fs.mkdirSync(tempRoot, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(tempRoot, 'xpost-lock-'));
+  const lock = path.join(dir, 'deploy.lock');
+  const release = acquireDeployLock(lock);
+  assert.throws(() => acquireDeployLock(lock), /已有部署锁/);
+  release();
+  assert.equal(fs.existsSync(lock), false);
+
+  const releaseOldOwner = acquireDeployLock(lock);
+  fs.rmSync(lock, { recursive: true, force: true });
+  const releaseReplacement = acquireDeployLock(lock);
+  releaseOldOwner();
+  assert.throws(() => acquireDeployLock(lock), /已有部署锁/);
+  assert.equal(fs.readdirSync(lock).length, 1, 'old release removed the replacement owner');
+  releaseReplacement();
+  assert.equal(fs.existsSync(lock), false);
+
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, 'stale-owner.json'), JSON.stringify({ pid: 999999, createdAt: new Date(0).toISOString() }));
+  assert.throws(() => acquireDeployLock(lock), /已有部署锁/);
+  fs.rmSync(lock, { recursive: true, force: true }); // operator confirms no deployment is running
+  const releaseAfterManualCleanup = acquireDeployLock(lock);
+  releaseAfterManualCleanup();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
 
 test('部署脚本仅在显式开关下丢弃待处理更新', () => {
   assert.equal(dropPendingUpdatesEnabled({}), false);
@@ -32,6 +66,9 @@ test('部署 include 打包断言包含运行时、字体与 compose 持久卷�
     assert.ok(file in files, `Go 部署包缺少 ${file}`);
   }
   assert.match(new TextDecoder().decode(files['docker-compose.yml']), /xpost-provider-data:\/data/);
+  const dockerfile = new TextDecoder().decode(files['Dockerfile']);
+  assert.match(dockerfile, /chown 65532:65532 \/out\/data/);
+  assert.match(dockerfile, /--chown=65532:65532 \/out\/data \/data/);
   assert.ok(!('server.js' in files), '部署包不应包含 server.js');
   assert.ok(!Object.keys(files).some((name) => name.startsWith('lib/')), '部署包不应包含 lib/');
   assert.ok(!('CHANGELOG.md' in files), 'CHANGELOG.md 不应进入部署包（build 号不受文档影响）');
@@ -330,6 +367,10 @@ test('Go build 标识来自稳定的打包内容哈希', () => {
   assert.notEqual(goBuildId({ ...files, 'go/main.go': new TextEncoder().encode('package main ') }, ''), first);
   assert.notEqual(goBuildId({ ...files, 'public/tweet.js': new TextEncoder().encode('const version = 2;') }, ''), first);
   assert.equal(goBuildId(files, 'custom-build'), 'custom-build');
+  assert.equal(goBuildId(files, `x${'y'.repeat(63)}`), `x${'y'.repeat(63)}`);
+  for (const invalid of ['v1.2.3+build', 'v1/2', 'bad build', 'x'.repeat(65), '非法']) {
+    assert.throws(() => goBuildId(files, invalid), /BUILD_ID must be/);
+  }
 });
 
 test('更新日志只解析顶部 Unreleased 段并支持多条与畸形输入', () => {

@@ -32,6 +32,8 @@ import (
 
 	"xpost/internal/admin"
 	"xpost/internal/card"
+	"xpost/internal/clientip"
+	"xpost/internal/imageutil"
 	"xpost/internal/logging"
 	"xpost/internal/model"
 	"xpost/internal/provider"
@@ -44,7 +46,6 @@ import (
 
 const (
 	maxImageBytes = 8 << 20
-	maxCardBytes  = 8 << 20
 	maxHLBytes    = 2 << 20
 	cardTTL       = 30 * time.Minute
 	failureTTL    = 5 * time.Minute
@@ -74,6 +75,14 @@ const (
 	// caller that disconnects cannot leave work (or its trace events) running
 	// indefinitely.
 	backgroundFullTimeout = 2 * time.Minute
+	// Bounded admission for public parse/render and media proxy work. Rejecting
+	// with 503 when full keeps goroutine/flight maps and upstream fan-out bounded.
+	parseAdmissionSlots = 64
+	cardAdmissionSlots  = 32
+	imageSlots          = 16
+	videoSlots          = 8
+	maxVideoBytes       = 512 << 20
+	videoStreamTimeout  = 5 * time.Minute
 )
 
 var (
@@ -107,6 +116,7 @@ type Config struct {
 	DeployNotes           string
 	// Inline `fy` text translation limits and dedicated worker pool. Zero
 	// values fall back to the production defaults in New.
+	TrustedProxies                []*net.IPNet
 	TelegramTextTranslatePerMin   int
 	TelegramTextTranslateWorkers  int
 	TelegramTextTranslateQueueLen int
@@ -169,6 +179,7 @@ func ConfigFromEnv() Config {
 		TelegramToken:                 strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
 		TelegramBotUsername:           strings.TrimSpace(os.Getenv("TELEGRAM_BOT_USERNAME")),
 		TelegramGuestDisabled:         telegramGuestQueriesDisabled(),
+		TrustedProxies:                clientip.ParseTrustedProxies(os.Getenv("TRUSTED_PROXIES")),
 		DeployLogChat:                 strings.TrimSpace(os.Getenv("DEPLOY_LOG_CHAT")),
 		DeployNotes:                   strings.TrimSpace(os.Getenv("DEPLOY_NOTES")),
 		TelegramTextTranslatePerMin:   intEnv("TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN", 6),
@@ -239,12 +250,17 @@ func New(cfg Config) http.Handler {
 		DisableGuestQueries: cfg.TelegramGuestDisabled,
 		InlineReassertDelay: 2 * time.Second,
 	}, cfg.Tweets)
+	cfg.Build = sanitizeBuild(cfg.Build)
 	s := &server{
 		cfg: cfg, translator: cfg.Translator, cards: map[string]*cardEntry{}, flights: map[string]*cardCall{},
-		linkPanels: map[string]*cardEntry{}, covers: map[string]coverEntry{}, uploads: map[string]*uploadBucket{},
+		linkPanels: map[string]*cardEntry{}, covers: map[string]coverEntry{},
 		readLimit: newReadLimiter(60, 120),
 		fails:     map[string]failureEntry{}, telegram: tg, metrics: &serverMetrics{},
-		cardSlots: make(chan struct{}, cardSlots),
+		cardSlots:      make(chan struct{}, cardSlots),
+		parseAdmission: make(chan struct{}, parseAdmissionSlots),
+		cardAdmission:  make(chan struct{}, cardAdmissionSlots),
+		imageSlots:     make(chan struct{}, imageSlots),
+		videoSlots:     make(chan struct{}, videoSlots),
 	}
 	s.updates = newUpdateQueue(tg, s.metrics, updateWorkers, updateQueueLen)
 	s.fastUpdates = newUpdateQueue(tg, s.metrics, fastUpdateWorkers, fastUpdateQueueLen)
@@ -272,30 +288,30 @@ func New(cfg Config) http.Handler {
 	mux.HandleFunc("GET /metrics", s.metricsHandler)
 	mux.HandleFunc("GET /api/version", s.version)
 	mux.HandleFunc("GET /api/trace/{id}", s.traceGet)
-	mux.HandleFunc("GET /api/tweet", s.limitRead(s.tweet))
+	mux.HandleFunc("GET /api/tweet", s.admitParse(s.limitRead(s.tweet)))
 	mux.HandleFunc("GET /api/card/{id}", s.cardGet)
-	mux.HandleFunc("POST /api/card/{id}", s.cardPost)
 	mux.HandleFunc("GET /api/img", s.image)
 	mux.HandleFunc("GET /api/img/{name}", s.image)
 	mux.HandleFunc("GET /api/video", s.video)
 	mux.HandleFunc("GET /api/video/{name}", s.video)
 	mux.HandleFunc("GET /api/hls", s.hls)
 	mux.HandleFunc("POST /tg/webhook", s.webhook)
-	mux.HandleFunc("GET /status/{id}", s.tweetPage)
-	mux.HandleFunc("GET /{user}/status/{id}", s.tweetPage)
-	mux.HandleFunc("GET /i/article/{id}", s.articlePage)
+	mux.HandleFunc("GET /status/{id}", s.admitParse(s.tweetPage))
+	mux.HandleFunc("GET /{user}/status/{id}", s.admitParse(s.tweetPage))
+	mux.HandleFunc("GET /i/article/{id}", s.admitParse(s.articlePage))
 	mux.HandleFunc("GET /favicon.ico", s.favicon)
 	chainTester := cfg.ChainTester
 	if chainTester == nil {
 		chainTester = translateChainTester(cfg.ProviderStore)
 	}
 	adminHandler := admin.New(admin.Config{
-		Password:    cfg.AdminPassword,
-		PublicBase:  cfg.PublicBase,
-		Store:       cfg.ProviderStore,
-		StoreErr:    cfg.ProviderStoreErr,
-		ChainTester: chainTester,
-		Now:         cfg.AdminNow,
+		Password:       cfg.AdminPassword,
+		PublicBase:     cfg.PublicBase,
+		Store:          cfg.ProviderStore,
+		StoreErr:       cfg.ProviderStoreErr,
+		ChainTester:    chainTester,
+		Now:            cfg.AdminNow,
+		TrustedProxies: cfg.TrustedProxies,
 	})
 	mux.HandleFunc("/", s.static)
 	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -342,21 +358,25 @@ func translateChainTester(store provider.ProviderStore) admin.ChainTester {
 }
 
 type server struct {
-	cfg          Config
-	translator   *translate.Translator
-	cardMu       sync.Mutex
-	cards        map[string]*cardEntry
-	linkPanels   map[string]*cardEntry
-	flights      map[string]*cardCall
-	covers       map[string]coverEntry
-	telegram     *telegram.Handler
-	updates      *updateQueue
-	fastUpdates  *updateQueue
-	chosen       *updateQueue
-	guestUpdates *updateQueue
-	fyTranslate  *updateQueue
-	metrics      *serverMetrics
-	cardSlots    chan struct{}
+	cfg            Config
+	translator     *translate.Translator
+	cardMu         sync.Mutex
+	cards          map[string]*cardEntry
+	linkPanels     map[string]*cardEntry
+	flights        map[string]*cardCall
+	covers         map[string]coverEntry
+	telegram       *telegram.Handler
+	updates        *updateQueue
+	fastUpdates    *updateQueue
+	chosen         *updateQueue
+	guestUpdates   *updateQueue
+	fyTranslate    *updateQueue
+	metrics        *serverMetrics
+	cardSlots      chan struct{}
+	parseAdmission chan struct{}
+	cardAdmission  chan struct{}
+	imageSlots     chan struct{}
+	videoSlots     chan struct{}
 	// cardFullTimeoutOverride shortens the Full parse budget in tests.
 	cardFullTimeoutOverride time.Duration
 
@@ -375,9 +395,6 @@ type server struct {
 	deployStatus string
 
 	readLimit *readLimiter
-
-	uploadMu sync.Mutex
-	uploads  map[string]*uploadBucket
 
 	failMu sync.Mutex
 	fails  map[string]failureEntry
@@ -412,10 +429,6 @@ type cardCall struct {
 type coverEntry struct {
 	image []byte
 	at    time.Time
-}
-type uploadBucket struct {
-	tokens float64
-	at     time.Time
 }
 
 // All card cache helpers below expect the caller to hold s.cardMu.
@@ -555,7 +568,7 @@ func (s *server) sendDeployLog(tg *telegram.Handler) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := tg.SendMessage(ctx, s.cfg.DeployLogChat, message); err != nil {
-		s.setDeployStatus("failed: " + err.Error())
+		s.setDeployStatus("failed: " + tg.ErrorSummary(err))
 		logging.Warn(ctx, "deploy log failed", "build", build, "err", err)
 		return
 	}
@@ -609,18 +622,18 @@ func (s *server) configureTelegram(tg *telegram.Handler) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	if err := tg.SetWebhook(ctx, strings.TrimRight(s.cfg.PublicBase, "/")+"/tg/webhook"); err != nil {
-		s.setWebhookStatus("set failed: " + err.Error())
+		s.setWebhookStatus("set failed: " + tg.ErrorSummary(err))
 		logging.Warn(ctx, "telegram webhook set failed", "err", err)
 		return
 	}
 	info, err := tg.WebhookInfo(ctx)
 	if err != nil {
-		s.setWebhookStatus("set ok; info failed: " + err.Error())
+		s.setWebhookStatus("set ok; info failed: " + tg.ErrorSummary(err))
 		logging.Warn(ctx, "telegram webhook info failed", "err", err)
 	} else {
 		last := ""
 		if raw, ok := info["last_error_message"].(string); ok {
-			last = strings.TrimSpace(raw)
+			last = tg.RedactText(raw)
 		}
 		if last == "" {
 			last = "none"
@@ -704,6 +717,7 @@ func guestQueueDepth(queue *updateQueue) int {
 }
 
 func (s *server) health(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("cache-control", "no-store")
 	cardReady, ready, degraded, reasons := s.healthStatus()
 	fyQueue := 0
 	if s.fyTranslate != nil {
@@ -802,7 +816,13 @@ func (s *server) tweet(w http.ResponseWriter, r *http.Request) {
 			copyTweet.TranslationPending = true
 			payload = &copyTweet
 			traceID := trace.ID(r.Context())
+			if !s.tryAdmission(s.parseAdmission) {
+				logging.Warn(r.Context(), "background full skipped", "id", id, "reason", "parse queue full")
+				writeJSONEtag(w, r, payload)
+				return
+			}
 			go func() {
+				defer s.releaseAdmission(s.parseAdmission)
 				// The request is done but its trace should still show the
 				// completion phase. Reuse the same bounded trace entry instead
 				// of allocating a new one; detached work gets its own deadline.
@@ -880,6 +900,12 @@ func writeJSONEtag(w http.ResponseWriter, r *http.Request, value any) {
 }
 
 func (s *server) image(w http.ResponseWriter, r *http.Request) {
+	if !s.tryAdmission(s.imageSlots) {
+		w.Header().Set("retry-after", "1")
+		writeError(w, http.StatusServiceUnavailable, "BUSY", "图片队列已满，请稍后重试")
+		return
+	}
+	defer s.releaseAdmission(s.imageSlots)
 	raw := strings.TrimSpace(r.URL.Query().Get("u"))
 	if raw == "" {
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "missing u")
@@ -956,7 +982,12 @@ func serveImage(w http.ResponseWriter, r *http.Request, body []byte, ctype strin
 		writeImagePageMissing(w)
 		return
 	}
-	img, format, err := image.Decode(bytes.NewReader(body))
+	_, format, err := imageutil.CheckBytes(body)
+	if err != nil {
+		writeImageFailure(w, http.StatusBadGateway)
+		return
+	}
+	img, _, err := image.Decode(bytes.NewReader(body))
 	if err != nil {
 		// Decoders cover JPEG, PNG, GIF and WebP; an unreadable image cannot be
 		// sliced, and a wrong whole-image answer would repeat it on every page.
@@ -1167,155 +1198,12 @@ func writeCardImage(w http.ResponseWriter, r *http.Request, imageBytes []byte, m
 		}
 	}
 	w.Header().Set("content-type", mediaType)
+	w.Header().Set("x-content-type-options", "nosniff")
 	w.Header().Set("content-length", strconv.Itoa(len(imageBytes)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(imageBytes)
 	}
-}
-
-func (s *server) cardPost(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	if !validID(id) {
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "not found")
-		return
-	}
-	allowed, limited := s.allowCardUpload(r)
-	if !allowed {
-		if limited {
-			w.Header().Set("retry-after", "60")
-			writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "上传过于频繁，请稍后再试")
-		} else {
-			writeError(w, http.StatusForbidden, "CARD_UPLOAD_FORBIDDEN", "仅允许页面同源上传")
-		}
-		return
-	}
-	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("content-type"), ";")[0]))
-	if mediaType != "image/png" && mediaType != "image/jpeg" {
-		writeError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_TYPE", "仅支持 PNG/JPEG")
-		return
-	}
-	if r.ContentLength > maxCardBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "CARD_TOO_LARGE", "导出图超过 8MB")
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxCardBytes)
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeError(w, http.StatusRequestEntityTooLarge, "CARD_TOO_LARGE", "导出图超过 8MB")
-			return
-		}
-		writeError(w, http.StatusBadRequest, "CARD_UPLOAD_FAILED", "导出图读取失败")
-		return
-	}
-	if len(body) == 0 {
-		writeError(w, http.StatusBadRequest, "EMPTY_CARD", "导出图为空")
-		return
-	}
-	config, format, err := image.DecodeConfig(bytes.NewReader(body))
-	if err != nil {
-		writeError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_TYPE", "无法解析图片")
-		return
-	}
-	if (mediaType == "image/png" && format != "png") || (mediaType == "image/jpeg" && format != "jpeg") {
-		writeError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_TYPE", "图片内容与声明的类型不符")
-		return
-	}
-	if config.Width < 200 || config.Height < 200 || config.Width > 4000 || config.Height > 40000 {
-		writeError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_TYPE", "图片尺寸异常")
-		return
-	}
-	entry := &cardEntry{
-		image: append([]byte(nil), body...), mediaType: mediaType,
-		width: config.Width, height: config.Height, at: time.Now(),
-	}
-	// Browser pre-rendered uploads always use the default web/OG key. Telegram's
-	// album card has a dedicated key, so an uploaded card cannot bypass the
-	// rich-message no-duplicate policy.
-	key := cardKey(id, cardView(r), webCard)
-	s.cardMu.Lock()
-	putCardCacheEntry(s.cards, key, entry, maxCachedCards, maxCardCacheBytes, time.Now())
-	delete(s.covers, key)
-	s.cardMu.Unlock()
-	s.clearFailure(key)
-	logging.Info(r.Context(), "card uploaded", "id", id, "view", viewLabel(cardView(r)),
-		"width", config.Width, "height", config.Height, "bytes", len(body))
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "width": config.Width, "height": config.Height, "bytes": len(body),
-	})
-}
-
-// allowCardUpload uses a same-origin browser context as the cheap gate and a
-// per-IP token bucket as the abuse limit. Forged headers can bypass the first
-// check, so the size/type/dimension limits below remain mandatory.
-func (s *server) allowCardUpload(r *http.Request) (bool, bool) {
-	if !sameOriginUpload(s.cfg.PublicBase, r) {
-		return false, false
-	}
-	ip := clientIP(r)
-	now := time.Now()
-	s.uploadMu.Lock()
-	defer s.uploadMu.Unlock()
-	if s.uploads == nil {
-		s.uploads = map[string]*uploadBucket{}
-	}
-	bucket := s.uploads[ip]
-	if bucket == nil {
-		bucket = &uploadBucket{tokens: 5, at: now}
-		s.uploads[ip] = bucket
-	}
-	bucket.tokens += now.Sub(bucket.at).Seconds() * (5.0 / 60.0)
-	if bucket.tokens > 5 {
-		bucket.tokens = 5
-	}
-	bucket.at = now
-	if bucket.tokens < 1 {
-		return false, true
-	}
-	bucket.tokens--
-	if len(s.uploads) > 2000 {
-		for key := range s.uploads {
-			delete(s.uploads, key)
-			break
-		}
-	}
-	return true, false
-}
-
-func sameOriginUpload(publicBase string, r *http.Request) bool {
-	allowed := map[string]bool{strings.ToLower(r.Host): true}
-	if parsed, err := url.Parse(publicBase); err == nil && parsed.Host != "" {
-		allowed[strings.ToLower(parsed.Host)] = true
-	}
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	referer := strings.TrimSpace(r.Header.Get("Referer"))
-	if origin == "" && referer == "" {
-		return false
-	}
-	for _, raw := range []string{origin, referer} {
-		if raw == "" {
-			continue
-		}
-		parsed, err := url.Parse(raw)
-		if err == nil && parsed.Host != "" && allowed[strings.ToLower(parsed.Host)] {
-			return true
-		}
-	}
-	return false
-}
-
-func clientIP(r *http.Request) string {
-	if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); forwarded != "" {
-		if first := strings.TrimSpace(strings.Split(forwarded, ",")[0]); first != "" {
-			return first
-		}
-	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
-	}
-	return r.RemoteAddr
 }
 
 // cardView reads the thread-view switches from the query string. Both flags are
@@ -1366,6 +1254,10 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 			return nil, waitCtx.Err()
 		}
 	}
+	if !s.tryAdmission(s.cardAdmission) {
+		s.cardMu.Unlock()
+		return nil, errCardBusy
+	}
 	call := &cardCall{done: make(chan struct{})}
 	s.flights[key] = call
 	s.cardMu.Unlock()
@@ -1378,6 +1270,7 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 	defer callerCancel()
 	go func() {
 		defer opCancel()
+		defer s.releaseAdmission(s.cardAdmission)
 		if err := s.acquireCardSlot(opCtx); err != nil {
 			s.metrics.cardsFailed.Add(1)
 			s.cardMu.Lock()
@@ -1435,6 +1328,56 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 		}
 		return nil, callerCtx.Err()
 	}
+}
+
+// admitParse bounds concurrent public parse/render requests. When the queue is
+// full it rejects immediately instead of growing goroutines and upstream calls.
+func (s *server) admitParse(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.tryAdmission(s.parseAdmission) {
+			w.Header().Set("retry-after", "1")
+			writeError(w, http.StatusServiceUnavailable, "BUSY", "服务繁忙，请稍后重试")
+			return
+		}
+		defer s.releaseAdmission(s.parseAdmission)
+		next(w, r)
+	}
+}
+
+func (s *server) tryAdmission(slots chan struct{}) bool {
+	if slots == nil {
+		return true
+	}
+	select {
+	case slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *server) releaseAdmission(slots chan struct{}) {
+	if slots != nil {
+		<-slots
+	}
+}
+
+func (s *server) clientIP(r *http.Request) string {
+	return clientip.FromRequest(r, s.cfg.TrustedProxies)
+}
+
+func sanitizeBuild(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || len(value) > 64 {
+		return "dev"
+	}
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			continue
+		}
+		return "dev"
+	}
+	return value
 }
 
 func (s *server) cardTimeout() time.Duration {
@@ -1503,7 +1446,7 @@ func (p cardPolicy) noFold() bool {
 	return p == telegramNoFold || p == telegramNoFoldThumb
 }
 
-// Cache keys separate web uploads, Telegram fold/fallback cards, quick thumb
+// Cache keys separate web/OG cards, Telegram fold/fallback cards, quick thumb
 // previews and link panels.
 func cardKey(id string, view model.View, policy cardPolicy) string {
 	if policy == linkPanel {
@@ -1881,7 +1824,7 @@ func (s *server) serveShell(w http.ResponseWriter, r *http.Request, meta string)
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "not found")
 		return
 	}
-	page := bytes.ReplaceAll(htmlBytes, []byte("__BUILD__"), []byte(s.cfg.Build))
+	page := bytes.ReplaceAll(htmlBytes, []byte("__BUILD__"), []byte(html.EscapeString(s.cfg.Build)))
 	if meta != "" {
 		if title := metaTitle(meta); title != "" {
 			page = bytes.Replace(page, []byte("<title>XPost</title>"), []byte("<title>"+html.EscapeString(title)+"</title>"), 1)
@@ -2097,13 +2040,21 @@ func hostAllowed(hosts map[string]struct{}, host string) bool {
 }
 
 func (s *server) video(w http.ResponseWriter, r *http.Request) {
+	if !s.tryAdmission(s.videoSlots) {
+		w.Header().Set("retry-after", "1")
+		writeError(w, http.StatusServiceUnavailable, "BUSY", "视频队列已满，请稍后重试")
+		return
+	}
+	defer s.releaseAdmission(s.videoSlots)
 	raw := strings.TrimSpace(r.URL.Query().Get("u"))
 	target, err := url.Parse(raw)
 	if err != nil || target.Scheme != "https" || !s.allowedHost(target.Hostname()) {
 		writeError(w, http.StatusForbidden, "FORBIDDEN", "video host not allowed")
 		return
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target.String(), nil)
+	ctx, cancel := context.WithTimeout(r.Context(), videoStreamTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid video url")
 		return
@@ -2123,19 +2074,49 @@ func (s *server) video(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "UPSTREAM_ERROR", fmt.Sprintf("video upstream %d", resp.StatusCode))
 		return
 	}
+	contentType := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("content-type"), ";")[0]))
+	if !allowedVideoContentType(contentType) {
+		writeError(w, http.StatusBadGateway, "UPSTREAM_ERROR", "video upstream content type not allowed")
+		return
+	}
+	if resp.ContentLength > maxVideoBytes {
+		writeError(w, http.StatusBadGateway, "UPSTREAM_ERROR", "video upstream too large")
+		return
+	}
 	for _, header := range []string{"content-type", "content-length", "content-range", "accept-ranges", "etag"} {
 		if value := resp.Header.Get(header); value != "" {
 			w.Header().Set(header, value)
 		}
 	}
 	w.Header().Set("cache-control", "public, max-age=86400")
+	w.Header().Set("x-content-type-options", "nosniff")
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(videoStreamTimeout))
 	w.WriteHeader(resp.StatusCode)
 	if r.Method != http.MethodHead {
-		_, _ = io.Copy(w, resp.Body)
+		written, copyErr := io.Copy(w, io.LimitReader(resp.Body, maxVideoBytes+1))
+		if copyErr == nil && written > maxVideoBytes {
+			logging.Warn(ctx, "video stream exceeded limit", "bytes", written)
+			panic(http.ErrAbortHandler)
+		}
+	}
+}
+
+func allowedVideoContentType(value string) bool {
+	switch value {
+	case "video/mp4", "video/quicktime", "video/webm", "video/x-m4v":
+		return true
+	default:
+		return false
 	}
 }
 
 func (s *server) hls(w http.ResponseWriter, r *http.Request) {
+	if !s.tryAdmission(s.videoSlots) {
+		w.Header().Set("retry-after", "1")
+		writeError(w, http.StatusServiceUnavailable, "BUSY", "媒体队列已满，请稍后重试")
+		return
+	}
+	defer s.releaseAdmission(s.videoSlots)
 	raw := strings.TrimSpace(r.URL.Query().Get("u"))
 	target, err := url.Parse(raw)
 	if err != nil || target.Scheme != "https" || !s.allowedHost(target.Hostname()) {
@@ -2169,6 +2150,7 @@ func (s *server) hls(w http.ResponseWriter, r *http.Request) {
 	rewritten := rewriteHLS(string(rawBody), target)
 	w.Header().Set("content-type", "application/vnd.apple.mpegurl")
 	w.Header().Set("cache-control", "no-store")
+	w.Header().Set("x-content-type-options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write([]byte(rewritten))
@@ -2228,14 +2210,23 @@ type statusRecorder struct {
 	status int
 }
 
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
 func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)
 }
 
 // writeCardError distinguishes "post does not exist" from "render failed".
+var errCardBusy = errors.New("card render queue full")
+
 func writeCardError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, errCardBusy):
+		w.Header().Set("retry-after", "1")
+		writeError(w, http.StatusServiceUnavailable, "BUSY", "导出卡队列已满，请稍后重试")
 	case errors.Is(err, service.ErrNotFound), errors.Is(err, upstream.ErrNotFound):
 		writeError(w, http.StatusNotFound, "CARD_NOT_FOUND", "推文不存在或不可见")
 	case errors.Is(err, context.Canceled):

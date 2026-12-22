@@ -52,6 +52,7 @@ func TestFullIncludesParentTweet(t *testing.T) {
 
 func TestFullWithoutParent(t *testing.T) {
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
 		fmt.Fprint(w, `{"status":{"id":"3","text":"standalone","author":{"name":"Solo","screen_name":"solo"}}}`)
 	}))
 	defer fake.Close()

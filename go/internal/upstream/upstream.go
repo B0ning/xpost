@@ -26,6 +26,8 @@ var (
 )
 
 const (
+	maxMirrorJSONBytes     = 8 << 20
+	maxMirrorRedirects     = 4
 	defaultFetchTimeout    = 6 * time.Second
 	defaultFetchBudget     = 10 * time.Second
 	defaultVXFallbackAfter = 900 * time.Millisecond
@@ -452,6 +454,11 @@ func (c *Client) fetchArticleMirror(ctx context.Context, articleID string) (stri
 		outcome = "http_error"
 		return "", ErrFetch
 	}
+	contentType := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("content-type"), ";")[0]))
+	if contentType != "" && contentType != "text/html" && contentType != "application/xhtml+xml" {
+		outcome = "content_type"
+		return "", ErrFetch
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, articleMirrorBytes+1))
 	if err != nil || len(body) > articleMirrorBytes {
 		if err == nil || contextOutcome(requestCtx) == "request_failed" {
@@ -550,6 +557,7 @@ func (c *Client) getJSON(ctx context.Context, target, mirror, endpoint string, r
 		return ErrFetch
 	}
 	req.Header.Set("user-agent", "XPost-Go/0.1")
+	req.Header.Set("accept", "application/json")
 	resp, retries, err := c.doWithRetry(requestCtx, req, attempts)
 	madeAttempts = retries
 	if err != nil {
@@ -570,13 +578,26 @@ func (c *Client) getJSON(ctx context.Context, target, mirror, endpoint string, r
 		outcome = "http_error"
 		return ErrFetch
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if resp.Request != nil && resp.Request.URL != nil && !sameMirrorOrigin(req.URL, resp.Request.URL) {
+		outcome = "redirect_rejected"
+		return ErrFetch
+	}
+	contentType := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("content-type"), ";")[0]))
+	if contentType != "" && !strings.Contains(contentType, "json") {
+		outcome = "content_type"
+		return ErrFetch
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMirrorJSONBytes+1))
 	if err != nil {
 		outcome = contextOutcome(requestCtx)
 		if outcome == "request_failed" {
 			outcome = "read_error"
 		}
 		logging.Debug(ctx, "upstream read failed", "host", host, "err", err)
+		return ErrFetch
+	}
+	if len(body) > maxMirrorJSONBytes {
+		outcome = "too_large"
 		return ErrFetch
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(body)))
@@ -614,6 +635,10 @@ func recordUpstreamFailure(op metrics.UpstreamOp, ctx context.Context, err error
 // or a 4xx is a real answer and is returned as-is. attempts counts the requests
 // actually made, so the log shows whether the retry ran.
 func (c *Client) doWithRetry(ctx context.Context, req *http.Request, counter *atomic.Int64) (*http.Response, int, error) {
+	// Clone the configured client per request so every mirror call gets the
+	// same-origin redirect cap regardless of what the base client configured.
+	client := *c.cfg.HTTPClient
+	client.CheckRedirect = mirrorRedirectPolicy
 	var lastErr error
 	attempts := 0
 	for attempt := range 2 {
@@ -637,7 +662,7 @@ func (c *Client) doWithRetry(ctx context.Context, req *http.Request, counter *at
 		if counter != nil {
 			counter.Add(1)
 		}
-		resp, err := c.cfg.HTTPClient.Do(current)
+		resp, err := client.Do(current)
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
@@ -656,6 +681,29 @@ func (c *Client) doWithRetry(ctx context.Context, req *http.Request, counter *at
 		return nil, attempts, ErrFetch
 	}
 	return nil, attempts, ErrFetch
+}
+
+// mirrorRedirectPolicy allows bounded redirects within the same origin as the
+// request that started the chain. A hijacked mirror cannot bounce the request
+// to another host and turn the proxy into a blind SSRF client.
+func mirrorRedirectPolicy(req *http.Request, via []*http.Request) error {
+	if len(via) == 0 {
+		return nil
+	}
+	if len(via) >= maxMirrorRedirects {
+		return http.ErrUseLastResponse
+	}
+	if req == nil || req.URL == nil || !sameMirrorOrigin(via[0].URL, req.URL) {
+		return http.ErrUseLastResponse
+	}
+	return nil
+}
+
+func sameMirrorOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
 }
 
 // hostOf names the mirror without logging the full URL: paths carry tweet and

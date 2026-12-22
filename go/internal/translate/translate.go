@@ -43,7 +43,6 @@ func ConfigFromEnv() Config {
 		Key:     env("TRANSLATE_KEY", "sk-index"),
 		Model:   env("TRANSLATE_MODEL", "Index-Translate-35B-A3B"),
 		Timeout: durationEnv("TRANSLATE_TIMEOUT", 45*time.Second),
-		Client:  &http.Client{Timeout: 60 * time.Second},
 	}
 }
 
@@ -70,9 +69,6 @@ type call struct {
 }
 
 func New(cfg Config) *Translator {
-	if cfg.Client == nil {
-		cfg.Client = &http.Client{Timeout: 60 * time.Second}
-	}
 	t := &Translator{
 		cfg: cfg, cache: make(map[string]string), pending: make(map[string]*call),
 		providers: cfg.Providers, legacy: legacyChainCandidate(cfg),
@@ -318,10 +314,25 @@ func (t *Translator) chat(parent context.Context, text string, explicit bool) (s
 
 func (t *Translator) httpClient(entry chainCandidate) *http.Client {
 	if entry.legacy {
+		allowPrivate := provider.AllowPrivateFromEnv()
 		if t.cfg.Client != nil {
-			return t.cfg.Client
+			client := *t.cfg.Client
+			client.CheckRedirect = provider.CheckRedirect(allowPrivate)
+			if client.Transport == nil || client.Transport == http.DefaultTransport {
+				client.Transport = provider.NewTransport(allowPrivate)
+			} else if transport, ok := client.Transport.(*http.Transport); ok {
+				// Preserve injected test transport settings (for example TLS), but
+				// ignore environment proxy configuration on HTTP transports.
+				transport = transport.Clone()
+				transport.Proxy = nil
+				client.Transport = transport
+			}
+			return &client
 		}
-		return http.DefaultClient
+		return &http.Client{
+			CheckRedirect: provider.CheckRedirect(allowPrivate),
+			Transport:     provider.NewTransport(allowPrivate),
+		}
 	}
 	allowPrivate := false
 	if t.fixedSnapshot != nil {
@@ -337,7 +348,10 @@ func (t *Translator) httpClient(entry chainCandidate) *http.Client {
 		client.CheckRedirect = provider.CheckRedirect(allowPrivate)
 		return &client
 	}
-	return &http.Client{CheckRedirect: provider.CheckRedirect(allowPrivate)}
+	return &http.Client{
+		CheckRedirect: provider.CheckRedirect(allowPrivate),
+		Transport:     provider.NewTransport(allowPrivate),
+	}
 }
 
 func (t *Translator) chatProvider(ctx context.Context, entry chainCandidate, text string, explicit bool) (string, error) {

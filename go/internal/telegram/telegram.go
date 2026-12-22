@@ -499,7 +499,7 @@ func (h *Handler) cardURL(id string, view model.View) string {
 	return url + "?" + strings.Join(params, "&")
 }
 
-// telegramCardURL isolates Telegram rich cards from browser uploads. Cards
+// telegramCardURL isolates Telegram rich cards from web/OG cards. Cards
 // used without a full media fold add noFold=1 to link omissions to the source.
 func (h *Handler) telegramCardURL(id string, view model.View) string {
 	return withQuery(h.cardURL(id, view), "telegram=album")

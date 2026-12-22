@@ -6,10 +6,10 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { zipSync } from 'fflate';
 import {
-  changelogUnreleased, clipReleaseNotes, collectPackageFiles, DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled,
+  acquireDeployLock, changelogUnreleased, clipReleaseNotes, collectPackageFiles, DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled,
   findProviderVolume, goBuildId, MAX_PROVIDER_BACKUP_BYTES, packageInclude, planProviderMigration,
   PROVIDER_VOLUME_MOUNT, providerStoreWithinMount, readProviderBackup, requireProviderBackupFiles,
-  resolveProviderMigrationPaths, restoreProviderBackup, sha256Hex, verifyProviderBackup,
+  resolveEffectiveBotToken, resolveProviderMigrationPaths, restoreProviderBackup, sha256Hex, verifyProviderBackup,
 } from './deploy-lib.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -29,7 +29,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let providerStorePath = '';
 let providerBackup = null;
 
-let resolvedBotToken = String(process.env.TELEGRAM_BOT_TOKEN ?? '');
+const localBotToken = String(process.env.TELEGRAM_BOT_TOKEN ?? '').trim();
+let resolvedBotToken = localBotToken;
 const TG_LOG_CHAT = String(process.env.CLOADY_TG_LOG_CHAT ?? '946019147');
 
 // 版本增量：CHANGELOG.md 顶部 ## Unreleased 段就是要发送的本次更新说明，
@@ -441,6 +442,16 @@ async function waitForRestart(url, previousStartedAt) {
 }
 
 if (dryRun) await printDryRunPlan();
+let releaseDeployLock;
+try {
+  releaseDeployLock = acquireDeployLock(path.join(repo, 'data', 'deploy.lock'));
+} catch (e) {
+  console.error(`部署中止：${e.message}`);
+  process.exit(2);
+}
+process.on('exit', releaseDeployLock);
+process.on('SIGINT', () => { releaseDeployLock(); process.exit(130); });
+process.on('SIGTERM', () => { releaseDeployLock(); process.exit(143); });
 if (existing?.source?.type === 'git' && !replace) {
   log(`检测到 git 来源，原地重新部署：${appName}（请确保已 push）`);
   await api(`/workspaces/${wsSlug}/apps/${appName}/redeploy${query}`, { method: 'POST' });
@@ -514,7 +525,7 @@ if (existing) {
     const value = variable.isSecret
       ? (await api(`/workspaces/${wsSlug}/apps/${appName}/vars/${variable.id}/reveal${query}`)).value
       : variable.value;
-    if (variable.key === 'TELEGRAM_BOT_TOKEN') resolvedBotToken = value;
+    if (variable.key === 'TELEGRAM_BOT_TOKEN' && !localBotToken) resolvedBotToken = value;
     deployBody.values[variable.key] = value;
     if (variable.isSecret) secretKeys.push(variable.key);
   }
@@ -594,8 +605,8 @@ const upsertVar = async (key, value, isSecret = false) => {
 await upsertVar('TELEGRAM_PUBLIC_BASE', publicBase);
 await upsertVar('PUBLIC_ASSET_BASE', publicBase);
 if (providerStorePath) await upsertVar('PROVIDER_STORE_PATH', providerStorePath);
-const localBotToken = String(process.env.TELEGRAM_BOT_TOKEN ?? '');
 if (localBotToken) await upsertVar('TELEGRAM_BOT_TOKEN', localBotToken, true);
+resolvedBotToken = resolveEffectiveBotToken(localBotToken, resolvedBotToken);
 // Cloady applies variable updates asynchronously; restarting immediately can
 // start the new process with the previous (non-HTTPS) public base.
 await sleep(3000);
@@ -635,7 +646,7 @@ for (let attempt = 0; attempt < 2; attempt++) {
   await waitForRestart(url, startedAt);
 }
 
-const botToken = resolvedBotToken;
+const botToken = resolveEffectiveBotToken(localBotToken, resolvedBotToken);
 let webhookStatus = '由应用启动时自动设置';
 if (botToken) {
   try {

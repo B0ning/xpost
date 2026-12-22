@@ -14,10 +14,14 @@ COPY assets/fonts/NotoSansKannada-Regular.ttf ./assets/fonts/
 COPY assets/fonts/NotoEmoji-Regular.ttf ./assets/fonts/
 COPY public ./public
 WORKDIR /app/go
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/xpostd ./cmd/xpostd
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/xpostd ./cmd/xpostd && \
+    mkdir -p /out/data && chown 65532:65532 /out/data
 
 FROM gcr.io/distroless/static-debian12:nonroot
-COPY --from=build /out/xpostd /xpostd
+# distroless nonroot runs as uid/gid 65532. Prepare the persistent-volume mount
+# point with that ownership so a fresh named volume is writable by the store.
+COPY --from=build --chown=65532:65532 /out/xpostd /xpostd
+COPY --from=build --chown=65532:65532 /out/data /data
 COPY --from=build /app/assets /app/assets
 COPY --from=build /app/public /app/public
 ENV PORT=3000

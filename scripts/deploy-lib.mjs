@@ -11,6 +11,62 @@ export function dropPendingUpdatesEnabled(env = process.env) {
   return value === '1' || value === 'true';
 }
 
+/** A locally rotated bot token always wins over the token copied from the old app. */
+export function resolveEffectiveBotToken(localToken, existingToken) {
+  const local = String(localToken ?? '').trim();
+  if (local) return local;
+  return String(existingToken ?? '').trim();
+}
+
+/**
+ * Single-writer deployment lock under data/. Any existing lock blocks a second
+ * destructive --replace; stale locks are never removed automatically to avoid
+ * a race that could steal a live process's replacement lock.
+ */
+export function acquireDeployLock(file, { now = Date.now() } = {}) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const ownerId = crypto.randomUUID();
+  try {
+    fs.mkdirSync(file, { mode: 0o700 });
+  } catch (e) {
+    if (e?.code !== 'EEXIST') throw e;
+    let holder = null;
+    try {
+      const stat = fs.statSync(file);
+      if (stat.isDirectory()) {
+        const ownerFile = fs.readdirSync(file).find((name) => name.endsWith('.json'));
+        if (ownerFile) holder = JSON.parse(fs.readFileSync(path.join(file, ownerFile), 'utf8'));
+      } else {
+        // Also report metadata from pre-directory lock files; never reclaim them.
+        holder = JSON.parse(fs.readFileSync(file, 'utf8'));
+      }
+    } catch { /* missing, corrupt, or concurrently removed lock */ }
+    throw new Error(`已有部署锁（pid=${holder?.pid ?? 'unknown'}，createdAt=${holder?.createdAt ?? 'unknown'}，${file}）；确认没有部署进程后手动清理部署锁`);
+  }
+
+  const ownerFile = path.join(file, `${ownerId}.json`);
+  let fd;
+  try {
+    fd = fs.openSync(ownerFile, 'wx', 0o600);
+    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ownerId, createdAt: new Date(now).toISOString() }));
+  } catch (e) {
+    try { if (fd !== undefined) fs.closeSync(fd); } catch { /* close best effort */ }
+    try { fs.unlinkSync(ownerFile); } catch { /* absent */ }
+    try { fs.rmdirSync(file); } catch { /* replaced or not empty */ }
+    throw e;
+  }
+  fs.closeSync(fd);
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    // An owner-specific path cannot delete a replacement lock's metadata.
+    try { fs.unlinkSync(ownerFile); } catch { /* already removed or replaced */ }
+    try { fs.rmdirSync(file); } catch { /* another owner now holds the directory */ }
+  };
+}
+
 /** Files/directories included in a deployment archive (Go is the only runtime). */
 export function packageInclude() {
   return ['Dockerfile', 'docker-compose.yml', 'go', 'public',
@@ -66,7 +122,12 @@ export function hashPackageFiles(files) {
 
 export function goBuildId(files, override = process.env.BUILD_ID) {
   const fixed = override === undefined || override === null ? '' : String(override).trim();
-  if (fixed) return fixed;
+  if (fixed) {
+    if (fixed.length > 64 || !/^[A-Za-z\d._-]+$/.test(fixed)) {
+      throw new Error('BUILD_ID must be 1-64 ASCII letters, digits, dot, underscore or hyphen');
+    }
+    return fixed;
+  }
   return `go-${hashPackageFiles(files).slice(0, 12)}`;
 }
 
