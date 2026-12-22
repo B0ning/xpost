@@ -20,6 +20,11 @@
 - 移除无调用的 Go 死代码（`firstNonEmptyStr`、`logging.FromContext`），并清理验证脚本中过时的 `#11`/`#27` 分支文案与注释。
 - 更新说明迁移为根 `CHANGELOG.md` 按版本增量组织：部署脚本只读取顶部 `## Unreleased` 段，移除 `.deploy-notes-sent` 逐条去重台账，超长时按完整条目截断并在末尾提示。
 - 文档同步：README 与 `docs/README.md` 去重，SPEC 补充当前翻译校验行为，`docs/http-api.md` 补充 `/api/trace/{id}` 诊断字段与安全原因码说明。
+- 安全：`/api/hls` 与 `/api/video` 共用同一有界媒体并发槽（8），队列满返回 `503 BUSY` + `Retry-After: 1`，避免突发请求耗尽上游连接。
+- 安全：Provider 与 legacy 翻译客户端不再读取 `HTTP(S)_PROXY`，环境代理无法绕过解析后的目标 IP 校验；IPv4-mapped/IPv4-compatible 字面量始终拒绝，DNS 返回的 mapped 地址按 IPv4 归类，正常公网 IPv4 不再被整类误拒。
+- 运维：部署锁 `data/deploy.lock` 改为目录锁 + 所有者文件，任何已存在锁都会阻塞并发部署；崩溃后的陈旧锁改为人工确认清理，释放只删除本进程的所有者文件。
+- 工具链：`BUILD_ID` 仅接受 1–64 位 `[A-Za-z0-9._-]`，非法值在打包前直接失败，避免打包版本与运行时版本不一致。
+- 测试：Provider 环境代理用例新增白盒断言，删除 `transport.Proxy = nil` 时会立即失败，不再依赖 loopback 误拒路径产生假阳性。
 
 ## go-b33329b3f054 - 2026-12-22
 
