@@ -4,6 +4,17 @@
 
 ## Unreleased
 
+- 安全：`/api/health` 不再暴露 Telegram 原始错误/token/URL，统一使用脱敏摘要并返回 `Cache-Control: no-store`。
+- 安全：关闭公开 `POST /api/card/{id}` 上传入口（返回 404），禁止未鉴权写入共享 Web/OG 卡片缓存；网页导出只保留浏览器本地下载。
+- 安全：所有图片解码前统一限制单边 20000px、总像素 32MP，覆盖 `/api/img?page`、卡片媒体抓取与封面裁剪，防止压缩图解压炸弹。
+- 安全：Provider 客户端在拨号前自行解析 DNS 并拒绝 loopback/private/link-local/multicast/IPv6 映射地址（`ALLOW_PRIVATE_AI_BASE=1` 仅放开私有/回环），防 DNS 重绑定 SSRF。
+- 安全：上游镜像请求限制同源重定向（≤4 跳）、JSON Content-Type 与 8 MiB 响应体；`/api/video` 增加 video Content-Type 白名单、5 分钟流超时、并发上限与 512 MiB 单次上限。
+- 安全：限流客户端 IP 仅当 socket 对端属于 `TRUSTED_PROXIES`（默认 loopback）时解析 `X-Forwarded-For`，从右向左取首个不可信跳并校验/规范化 IP；管理端共用同一逻辑。
+- 稳定：公开解析/页面入口增加有界并发准入（64），卡片单飞创建前先占 32 槽，图片/视频分别限制 16/8 并发，队列满返回 `503 BUSY` + `Retry-After`；HTTP 服务写超时 5 分钟。
+- 修复：投票 `endsAt` HTML 转义；卡片图片响应补 `X-Content-Type-Options: nosniff`；`__BUILD__` 仅允许安全字符集并 HTML 转义。
+- 运维：Docker 镜像准备 `65532:65532` 所有的 `/data` 并启动时校验 Provider store 可写；部署锁 `data/deploy.lock` 阻止并发变更；本地轮换 `TELEGRAM_BOT_TOKEN` 优先于旧应用变量用于 webhook/部署日志。
+- 工具链：`verify` 增加 `go vet ./...`、可选 `govulncheck ./...`，race 覆盖扩展到 app/admin/card/provider/telegram/service/upstream/trace/translate。
+- 文档同步：README、SPEC、配置/API/架构/测试文档与 `docs/README.md` 更新为关闭卡片上传、`TRUSTED_PROXIES`、安全边界与增量日志。
 - 删除历史 Node 时期文档（审计报告、Go 迁移需求，以及渲染/布局引擎旧设计稿），文档仅保留当前 Go 实现与已落地设计说明。
 - 删除重复且过时的 `go/Dockerfile`（根 `Dockerfile` 是唯一构建），以及未被引用的历史字体文件。
 - 移除无调用的 Go 死代码（`firstNonEmptyStr`、`logging.FromContext`），并清理验证脚本中过时的 `#11`/`#27` 分支文案与注释。

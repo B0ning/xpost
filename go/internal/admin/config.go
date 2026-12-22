@@ -8,6 +8,7 @@ package admin
 
 import (
 	"context"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -81,6 +82,9 @@ type Config struct {
 	ProviderTestTimeout   time.Duration
 	ProviderModelsTimeout time.Duration
 	ChainTestTimeout      time.Duration
+	// TrustedProxies are the reverse proxy peer ranges whose X-Forwarded-For
+	// header is honored. Nil/empty means loopback only.
+	TrustedProxies []*net.IPNet
 }
 
 // PersistenceStatus is the key-free health summary of the provider store.

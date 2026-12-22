@@ -30,7 +30,7 @@ XPost 把 x.com / twitter.com 的帖子转换成可分享的网页解析页、�
 
 ```text
 go/cmd/xpostd/            Go HTTP 入口、优雅退出
-go/internal/app/          路由、卡片缓存/上传/封面/链接面板、媒体代理、OG、webhook 队列、health/metrics、Admin 管理页静态壳
+go/internal/app/          路由、卡片缓存/封面/链接面板、媒体代理、OG、webhook 队列、health/metrics、Admin 管理页静态壳
 go/internal/admin/        /admin/api/* 会话认证、CSRF/Origin、限流、Provider CRUD 与测试接口
 go/internal/provider/     Provider 加密文件存储、校验、版本快照与 HTTP 策略
 go/internal/service/      推文 Base/Full 缓存、单飞、引用/父帖链、文章反查与翻译预算

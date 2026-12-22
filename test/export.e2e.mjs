@@ -580,10 +580,9 @@ try {
   if (paged.length < 2 || paged.some((blob) => blob.type !== 'image/jpeg')) throw new Error(`分页失败：${JSON.stringify(paged)}`);
   console.log(`JPEG 分页 OK：${paged.length} 张`);
 
-  await page.waitForFunction(() => window.__cardPublished === true, null, { timeout: 30000 });
   const botHtml = await (await fetch(`${base}/alice/status/300`, { headers: { 'user-agent': 'Twitterbot/1.0' } })).text();
-  if (!botHtml.includes('/api/card/300')) throw new Error('OG 预览卡片未使用导出图');
-  console.log('OG 预览卡片使用导出图 OK');
+  if (!botHtml.includes('/api/card/300')) throw new Error('OG 预览卡片未指向服务端导出卡');
+  console.log('OG 预览卡片指向服务端导出卡 OK');
 
   const mobile = await browser.newContext({
     viewport: { width: 390, height: 844 },

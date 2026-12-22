@@ -11,6 +11,58 @@ export function dropPendingUpdatesEnabled(env = process.env) {
   return value === '1' || value === 'true';
 }
 
+/** A locally rotated bot token always wins over the token copied from the old app. */
+export function resolveEffectiveBotToken(localToken, existingToken) {
+  const local = String(localToken ?? '').trim();
+  if (local) return local;
+  return String(existingToken ?? '').trim();
+}
+
+/**
+ * Single-writer deployment lock under data/. A live owner blocks a second
+ * destructive --replace; stale locks (dead PID or older than staleMs) are
+ * reclaimed once.
+ */
+export function acquireDeployLock(file, { now = Date.now(), staleMs = 2 * 60 * 60 * 1000, isAlive = defaultProcessAlive } = {}) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tryCreate = () => {
+    const fd = fs.openSync(file, 'wx', 0o600);
+    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: new Date(now).toISOString() }));
+    fs.closeSync(fd);
+  };
+  try {
+    tryCreate();
+  } catch (e) {
+    if (e?.code !== 'EEXIST') throw e;
+    let holder = null;
+    try { holder = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* corrupt lock */ }
+    const created = Date.parse(holder?.createdAt ?? '');
+    const pid = Number(holder?.pid ?? 0);
+    const stale = !Number.isFinite(created) || now - created > staleMs || !Number.isInteger(pid) || pid <= 0 || !isAlive(pid);
+    if (!stale) {
+      throw new Error(`已有部署进程在运行（pid=${pid}，锁 ${file}）；请等待其结束或确认后手动删除锁文件`);
+    }
+    try { fs.unlinkSync(file); } catch { /* raced */ }
+    tryCreate();
+  }
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    try { fs.unlinkSync(file); } catch { /* already gone */ }
+  };
+  return release;
+}
+
+function defaultProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === 'EPERM';
+  }
+}
+
 /** Files/directories included in a deployment archive (Go is the only runtime). */
 export function packageInclude() {
   return ['Dockerfile', 'docker-compose.yml', 'go', 'public',

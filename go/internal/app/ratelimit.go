@@ -80,7 +80,7 @@ func (l *readLimiter) evictLocked() {
 // It answers 429 with Retry-After instead of doing the work.
 func (s *server) limitRead(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if allowed, wait := s.readLimit.allow(clientIP(r), time.Now()); !allowed {
+		if allowed, wait := s.readLimit.allow(s.clientIP(r), time.Now()); !allowed {
 			seconds := int(wait.Seconds()) + 1
 			w.Header().Set("retry-after", strconv.Itoa(seconds))
 			writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "请求过于频繁，请稍后再试")

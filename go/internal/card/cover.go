@@ -11,11 +11,16 @@ import (
 
 	"github.com/fogleman/gg"
 	xdraw "golang.org/x/image/draw"
+
+	"xpost/internal/imageutil"
 )
 
 // CoverPNG crops the top 1080x566 area of a card and fades its bottom edge
 // into the card background. Telegram uses it as the inline thumbnail.
 func CoverPNG(data []byte) ([]byte, error) {
+	if _, _, err := imageutil.CheckBytes(data); err != nil {
+		return nil, fmt.Errorf("decode card: %w", err)
+	}
 	src, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("decode card: %w", err)

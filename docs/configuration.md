@@ -11,7 +11,8 @@
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `PORT` | `3000` | 监听端口；`cmd/xpostd` 绑定 `:PORT`（本机用 `127.0.0.1:PORT` 访问），部署时由平台注入 |
-| `BUILD` | `dev` | 构建号；部署脚本注入打包内容哈希 `go-<12位>`，`BUILD_ID` 可覆盖 |
+| `BUILD` | `dev` | 构建号；仅允许字母/数字/`.`/`_`/`-` 且 ≤64 字符，非法值回退 `dev`；部署脚本注入打包内容哈希 `go-<12位>`，`BUILD_ID` 可覆盖 |
+| `TRUSTED_PROXIES` | `127.0.0.0/8,::1/128` | 可信反向代理 IP/CIDR（逗号分隔）；仅 socket 对端属于此列表时解析 `X-Forwarded-For`（从右向左取首个不可信跳并校验/规范化 IP，非法头回退 socket）。直连部署不要加公网/网段；生产反代按实际代理网段配置，代理须清洗/追加 XFF |
 | `VERSION` | `0.1.0` | `/api/version` 的 `version` 字段 |
 | `PUBLIC_DIR` | 空 | 静态目录（需包含 `tweet.html`、`public/` 资源与 `admin/providers.html` 等管理页资源）；Docker 设为 `/app/public` |
 | `PUBLIC_ASSET_BASE` | `TELEGRAM_PUBLIC_BASE`，再回退 `http://127.0.0.1:<PORT>` | 对外基址：Telegram 卡片/媒体 URL、OG 图、管理页/部署日志里的完整地址 |
@@ -144,10 +145,10 @@ CLOADY_APP=xpost CLOADY_PORT=3000 CLOADY_REGION=usw1 \
 node scripts/deploy.mjs --replace
 ```
 
-- 当前应用来源是 **upload**，更新必须 `--replace`；git 来源会自动原地 redeploy。
+- 当前应用来源是 **upload**，更新必须 `--replace`；git 来源会自动原地 redeploy。变更操作前获取 `data/deploy.lock` 单写锁（存活进程阻塞、2 小时/死 PID 视为陈旧回收）；失败退出时自动释放。
 - 打包内容：`Dockerfile`、`docker-compose.yml`、`go/`、`public/`（含 `public/admin/`）及 `assets/fonts/` 使用的字体；Go 入口 `/xpostd`，Docker 多阶段构建后为 distroless。
-- 根 Dockerfile 固定设置 `PORT=3000`、`PUBLIC_DIR=/app/public`、两条 PingFang 路径、`FONT_FILE_EMOJI` 和 `FONT_FILE_FALLBACKS`；`docker-compose.yml` 声明 `xpost-provider-data:/data` 持久卷。
-- 部署脚本需要先在仓库根安装 Node 依赖（`npm install`，用于 `fflate` 等）；脚本注入 `PORT`、`BUILD`、`PUBLIC_DIR`、字体变量、`FONT_FILE_FALLBACKS`、`DEPLOY_LOG_CHAT`、`DEPLOY_NOTES`，随后写入 `TELEGRAM_PUBLIC_BASE`、`PUBLIC_ASSET_BASE`、`PROVIDER_STORE_PATH` 和 `TELEGRAM_BOT_TOKEN`（若本地提供）。
+- 根 Dockerfile 固定设置 `PORT=3000`、`PUBLIC_DIR=/app/public`、两条 PingFang 路径、`FONT_FILE_EMOJI` 和 `FONT_FILE_FALLBACKS`；构建阶段创建归属 `65532:65532` 的 `/data` 并复制到 distroless nonroot 镜像；`docker-compose.yml` 声明 `xpost-provider-data:/data` 持久卷。应用启动（`NewFileStore`）会对 Provider store 父目录做临时文件写入校验，不可写时以 `ProviderStoreErr` 暴露，不会等到保存才失败。
+- 部署脚本需要先在仓库根安装 Node 依赖（`npm install`，用于 `fflate` 等）；脚本注入 `PORT`、`BUILD`、`PUBLIC_DIR`、字体变量、`FONT_FILE_FALLBACKS`、`DEPLOY_LOG_CHAT`、`DEPLOY_NOTES`，随后写入 `TELEGRAM_PUBLIC_BASE`、`PUBLIC_ASSET_BASE`、`PROVIDER_STORE_PATH` 和 `TELEGRAM_BOT_TOKEN`（若本地提供；本地轮换 token 优先于旧应用变量，并用于后续 `setWebhook`/部署日志）。
 - `--replace` 会保留已有应用的 provider 配置、Bot token、自定义域名及非契约变量（包含已有管理员密码变量），不重新申请证书；新端点先作为公网基址，重启后生效。
 - 应用启动后发送的部署更新日志包含公网地址、完整的 `<PUBLIC_BASE>/admin/providers` 管理页地址与 build；未配置管理员环境变量时管理页地址后附“未配置管理员环境变量时返回 404”说明。
 
@@ -157,7 +158,7 @@ node scripts/deploy.mjs --replace
 - 旧应用的 `PROVIDER_STORE_PATH` 已有值时优先使用，否则用 `/data/providers.json`（不受本地新路径覆盖影响）；本地环境变量只决定重建后的新路径。
 - 备份通过 Cloady 卷凭据（S3）读取，保存到本地 `data/provider-backups/<app>/`（已忽略、目录 0700、文件 0600、内容不打印）；新应用创建并等待 `/data` 持久卷就绪后恢复到新 `PROVIDER_STORE_PATH`，读回校验 sha256。
 - 旧卷没有任何 Provider 文件时默认 fail closed、不删除旧应用；首次部署确认可设置 `CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP=1` 或提供 `CLOADY_PROVIDER_BACKUP_FILE`。
-- 删除后创建/恢复失败时本地备份保留，可用 `CLOADY_PROVIDER_BACKUP_FILE=data/provider-backups/<app>/providers.json` 重新执行 `--replace`。
+- 删除后创建/恢复失败时本地备份保留，可用 `CLOADY_PROVIDER_BACKUP_FILE=data/provider-backups/<app>/providers.json` 重新执行 `--replace`；部署锁在异常退出/信号时自动释放。
 - 删除重建会清空容器内可重建缓存（翻译/推文/卡片等全在内存）；持久卷中的 Provider 配置与脚本恢复的数据保留。
 
 ### 部署流程与中止条件
@@ -233,7 +234,7 @@ curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
 | 配置保存后旧译文/旧 Full 仍出现 | 确认 Provider revision 已递增；设计上 revision 变更会清空/取消旧 flight，结果不缓存旧版本 |
 | `/api/card` 404/502/503/504 | 404=推文不存在/不可见；502=渲染或上游失败；503=客户端取消；504=`CARD_TIMEOUT_MS` 预算耗尽或槽位等待超时；先看 `cardReady`/字体路径与日志 |
 | `/api/tweet` 429 | `/api/tweet` 每 IP 令牌桶 60 桶、120/分钟；客户端按 `Retry-After` 退避；Go 没有全局关闭限流的开关 |
-| `/api/card` 上传 403/429/415/413 | 同源 Origin/Referer 不匹配；每 IP 5 次/分钟；非 PNG/JPEG 或尺寸异常；超过 8MB |
+| `POST /api/card` 返回 404 | 公开卡片上传已关闭；卡片只由服务端 `/api/card/{id}` GET/HEAD 渲染 |
 | 媒体代理 403/502/504 | 非 HTTPS 或主机不在 `IMAGE_PROXY_HOSTS`；上游失败/类型不符（502）；上游超时（504）；`Cache-Control: no-store` |
 | `/admin/providers` 提示未启用 / API 404 | 未设置 `ADMIN_PASSWORD`；管理页外壳可加载但 `/admin/api/*` 返回 404；设置后需重启/重新部署 |
 | `/admin/api/*` 返回 401/403/503 | 未登录/会话过期；CSRF/Origin 失败；Provider store 初始化错误（`STORE_KEY_MISSING`/`STORE_CORRUPT`）或保存/测试限流 429 |
@@ -252,7 +253,7 @@ Admin 管理页无新增环境变量；only-dark 语义 token/样式、分区编
 ## 安全边界
 
 - 媒体代理只允许 HTTPS 且主机在 `IMAGE_PROXY_HOSTS`（精确或子域）；重定向上限 4 次且必须保持 HTTPS 与白名单主机；图片最大 8 MiB、类型白名单（PNG/JPEG/GIF/WebP/AVIF）；失败返回 502/504 且 `no-store`，不返回占位图。
-- `/api/card` 上传限制：同源校验（请求 Host 或 `PUBLIC_ASSET_BASE` 主机）+ 每 IP 令牌桶 5/分钟；仅 `image/png`/`image/jpeg`、≤8MB、宽 200–4000、高 200–40000。
+- 安全边界：`POST /api/card/{id}` 已关闭（禁止未鉴权写共享 Web/OG 缓存）；图片解码前统一限制单边 ≤20000、总像素 ≤32MP；`/api/health` 只输出脱敏摘要并带 `Cache-Control: no-store`；Provider 客户端拨号自行解析 DNS 并拒绝 loopback/private/link-local/multicast/IPv6 映射（`ALLOW_PRIVATE_AI_BASE=1` 仅放开私有/回环）；上游镜像仅允许同源重定向、JSON 类型与 8 MiB；`TRUSTED_PROXIES` 控制 XFF 信任。
 - `/tg/webhook`：未配置 token 或 secret 不匹配返回 401；最多读取 1 MiB 请求体；队列满返回 503；更新在独立 worker 中执行并做 panic 捕获。
 - `/admin/*`：管理员环境变量为空时 `/admin/providers` 只返回无数据的登录壳，`/admin/api/*` 与其他 `/admin/*` 返回 404；管理页不发公开导航入口，带 `noindex,nofollow`、`X-Frame-Options: DENY`、`nosniff`、Referrer-Policy 与 CSP。API 会话内存存储最多 32 个/12h；Cookie `Path=/admin`、`HttpOnly`、`SameSite=Strict`，HTTPS 时 `Secure`；写操作要求 CSRF header + 同源 Origin/Referer；API 响应带 `Cache-Control: no-store`、CSP、`nosniff`、`noindex`，不输出 CORS 头；请求体 ≤64 KiB。
 - Provider 配置仅通过 `provider.ProviderStore` 访问；API 响应与页面不包含已保存 key；日志脱敏已注册密钥；管理页 E2E 检查浏览器 URL/请求/响应/页面文本/日志均不泄露 API key 或上游原始响应。翻译链每次请求使用 Provider 快照，旧 revision 挂起请求会被取消/丢弃，防止结果串版本。

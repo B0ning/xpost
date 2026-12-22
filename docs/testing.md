@@ -16,7 +16,8 @@ node test/admin-providers.e2e.mjs # AI Provider 管理页 E2E：Go 服务 + 临�
 
 - **gofmt**：读取 `go/` 下所有 `.go` 文件，先归一化 CRLF→LF 再交给 `gofmt` 比较，因此在 Windows `core.autocrlf=true` 工作区也不会把换行误判为格式问题。
 - **Go 单测**：`cd go && go test ./...`。
-- **Go race**（仅完整模式）：`go test -race -count=1 ./internal/telegram ./internal/service ./internal/upstream ./internal/trace ./internal/translate`。
+- **Go vet**：`cd go && go vet ./...`；检测到 `govulncheck` 时额外运行 `govulncheck ./...`（未安装则打印跳过提示）。
+- **Go race**（仅完整模式）：`go test -race -count=1 ./internal/app ./internal/admin ./internal/card ./internal/provider ./internal/telegram ./internal/service ./internal/upstream ./internal/trace ./internal/translate`。
 - **Linux 构建**（仅完整模式）：`GOOS=linux CGO_ENABLED=0 go build ./...`。
 - **部署脚本单测**：`node --test test/deploy-lib.test.js`（打包清单、Provider 持久卷迁移、S3 SigV4 签名/备份恢复、build 标识与 webhook 开关）。
 - **浏览器 E2E**（仅完整模式且未设置 `SKIP_E2E=1`）：依次 `test/export.e2e.mjs`、`test/web-review.e2e.mjs`（存在时）、`test/admin-providers.e2e.mjs`（存在时）。
@@ -34,7 +35,7 @@ node test/admin-providers.e2e.mjs # AI Provider 管理页 E2E：Go 服务 + 临�
 
 | 包 | 覆盖范围 |
 | --- | --- |
-| `internal/app` | 路由、Admin 管理页静态壳/API 挂载（含 Provider 模型拉取路由挂载与无落盘）、自动注入 ProviderStore/Translator/ChainTester、部署日志含管理页完整地址、卡片缓存/单飞/超时/上传/封面/链接面板、媒体代理（含 page 切片）、OG/静态页、webhook 与五队列（含 guest 独立 2/32、`fyTranslate` 隔离/满 503）、Guest Mode 启动启用/能力核对（先独立 `getMe` 预检 true 跳过 `setMySettings`，否则 `setMySettings` 成功·400 失败·跳过并在成功后复核、`getMe` 失败仍启用、`allowed_updates`、`TELEGRAM_GUEST_QUERIES` opt-out、health `telegramGuest`/`guestQueue` 与降级原因、失败告警脱敏 `status`/`description` 不含 token/URL）、`fy`/`TELEGRAM_BOT_USERNAME` 配置环境变量、限流、health/metrics、trace 注入、翻译回退指标 |
+| `internal/app` | 路由、Admin 管理页静态壳/API 挂载（含 Provider 模型拉取路由挂载与无落盘）、自动注入 ProviderStore/Translator/ChainTester、部署日志含管理页完整地址、卡片缓存/单飞/超时/封面/链接面板、关闭 POST 上传（404）、有界准入（解析/单飞/图片/视频）、像素炸弹拦截、媒体代理（含 page 切片）、OG/静态页、webhook 与五队列（含 guest 独立 2/32、`fyTranslate` 隔离/满 503）、Guest Mode 启动启用/能力核对（先独立 `getMe` 预检 true 跳过 `setMySettings`，否则 `setMySettings` 成功·400 失败·跳过并在成功后复核、`getMe` 失败仍启用、`allowed_updates`、`TELEGRAM_GUEST_QUERIES` opt-out、health `telegramGuest`/`guestQueue` 与降级原因、失败告警脱敏 `status`/`description` 不含 token/URL）、`fy`/`TELEGRAM_BOT_USERNAME` 配置环境变量、限流、health/metrics、trace 注入、翻译回退指标 |
 | `internal/admin` | 管理员开关（API 404）、会话/登录/登出、Cookie 属性与轮换、CSRF/Origin/Referer、登录/测试/模型拉取限流、Provider CRUD/ETag/revision/API key 只写与脱敏、Provider 单测分类、Provider 模型拉取（成功过滤/去重/空列表、认证/CSRF/Origin/JSON/405/404、上游/网络/超时/取消/重定向/畸形/超 1 MiB 分类、无 key/原文泄漏、revision 与文件无变化、存储错误、与测试共享限流）、ChainTester 注入/不可用/chain 结果 errorClass 脱敏、持久化错误分类、安全响应头 |
 | `internal/provider` | 加密文件存储、原子写与 `.bak`、revision 并发/冲突、key 保留/清除/替换、旧 `TRANSLATE_*` 引导、校验与 SSRF/重定向策略、ModelsURL、HTTP 客户端 |
 | `internal/service` | Base/Full 缓存与单飞、调用方取消分离、partial 缓存、引用链/父帖链、文章反查与翻译预算/并发、Provider revision 变化时旧翻译/Full flight 取消、文章翻译缓存失效、旧文章翻译结果丢弃与缓存隔离 |
@@ -86,6 +87,6 @@ Telegram Guest Mode 已实现并纳入常规测试：`cd go && go test -count=1 
 - 默认不访问外网；上游用 `httptest` 或注入 `HTTPClient`/transport，翻译用假服务器，Telegram 用假 `request`/Bot API 替身，不要调用真实 Bot API。
 - 需要临时文件/Store 的测试用 `t.TempDir()`，结束时由测试框架清理，不把临时产物写入仓库；admin-providers E2E 的临时目录、mock 服务同样自动清理，截图目录被 `.gitignore` 忽略。
 - Admin 测试注入可控时钟并直接使用 `httptest` harness；Provider 测试使用临时加密存储和假上游，断言响应/日志/页面不含 API key、管理员密码、上游原始正文；Go 回归同时覆盖管理页外壳在管理员未配置时的 200/API 404 行为以及部署日志中的完整管理页地址。
-- 新增行为要捕获用户可见回归：例如 quick/full 与后台补齐、卡片超时/单飞/取消分类、上传同源与尺寸限制、媒体代理重试/超时/无占位、webhook 队列满 503、health `degradedReasons`、trace attempts 计数、Admin CSRF/Origin/限流与 key 脱敏、管理页冲突重载/退出失效/移动端布局、模型拉取/测试的未保存草稿与连接字段失效/旧响应丢弃/无 key 泄漏、Provider 分组回退/冷却/重试/errorClass、revision 热更新隔离旧翻译/Full 结果、整链测试与脱敏、inline reassert 防闪回（不改卡片/媒体 URL、footer 开头不可见标记不污染追踪码、photo 不延迟 reassert）。
+- 新增行为要捕获用户可见回归：例如 quick/full 与后台补齐、卡片超时/单飞/取消分类、卡片 POST 关闭与共享缓存隔离、有界准入 503、像素炸弹拦截、媒体代理重试/超时/无占位、webhook 队列满 503、health `degradedReasons` 与错误脱敏、trace attempts 计数、Admin CSRF/Origin/限流与 key 脱敏、TRUSTED_PROXIES XFF 解析、管理页冲突重载/退出失效/移动端布局、模型拉取/测试的未保存草稿与连接字段失效/旧响应丢弃/无 key 泄漏、Provider 分组回退/冷却/重试/errorClass、revision 热更新隔离旧翻译/Full 结果、整链测试与脱敏、inline reassert 防闪回（不改卡片/媒体 URL、footer 开头不可见标记不污染追踪码、photo 不延迟 reassert）。
 - 队列/并发测试用容量 1 的通道、同步信号或假 handler 验证拒绝与计数，尽量避免依赖睡眠；涉及随机时序的测试用 channel 显式同步。
 - 卡片测试使用小型合成 PNG/JPEG 或 mock transport，避免下载真实媒体；浏览器 E2E 使用本地 mock 上游并清理临时目录。

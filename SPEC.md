@@ -15,7 +15,7 @@
 
 ## 2. 技术栈与目录
 
-- `go/cmd/xpostd/main.go`：HTTP 服务（`:PORT`）、`ReadHeaderTimeout=5s`/`ReadTimeout=30s`/`WriteTimeout=0`/`IdleTimeout=90s`、优雅退出。
+- `go/cmd/xpostd/main.go`：HTTP 服务（`:PORT`）、`ReadHeaderTimeout=5s`/`ReadTimeout=30s`/`WriteTimeout=5m`/`IdleTimeout=90s`、优雅退出。
 - `go/internal/app`：路由、内存缓存、卡片单飞/并发、媒体代理、OG、webhook 队列、health/metrics、trace 注入、Admin 管理页静态壳与部署日志；创建并注入 Translator/ProviderStore/ChainTester。
 - `go/internal/admin`：`/admin/api/*` 认证、会话/CSRF/Origin、限流、Provider CRUD/测试接口。管理员环境变量未设置时 `/admin/providers` 仅返回无数据登录壳，`/admin/api/*` 与其他 `/admin/*` 返回 404。
 - `go/internal/provider`：加密 Provider 文件存储（AES-256-GCM + 原子写 + `.bak`）、校验与快照。
@@ -43,7 +43,7 @@
 | GET | `/api/trace/{id}` | 8 位追踪码；内存 400 条 × 128 事件，公开响应清空私有 detail |
 | GET | `/api/tweet?url=…&quick=1` | quick 基础数据 + `translationPending`；full 补翻译/引用/父帖；支持 `refresh`、线程视图、ETag/304 |
 | GET/HEAD | `/api/card/{id}` | 导出卡 PNG；`?cover=1` 顶部封面；`?telegram=album`、`?noFold=1`、`?panel=link&root=`；未命中单飞渲染 |
-| POST | `/api/card/{id}` | 同源上传 PNG/JPEG，≤8MB，宽 200–4000、高 200–40000，每 IP 5 次/分钟；仅写默认 web 卡缓存 |
+| POST | `/api/card/{id}` | 已关闭（`404`）；禁止未鉴权写入共享 Web/OG 卡片缓存 |
 | GET/HEAD | `/api/img?u=` | HTTPS 白名单图片代理；无缓存、无占位图；失败 502/504 且 `no-store` |
 | GET/HEAD | `/api/video?u=` | 视频代理，透传 Range/206；独立流式 client 无总超时 |
 | GET/HEAD | `/api/hls?u=` | HLS playlist 拉取与地址重写（处理器上下文 30s，默认上游 client 总超时 15s；响应最多 2 MiB） |
@@ -95,7 +95,7 @@ Tweet 数据要求：
   - 带父帖或引用的多图不在卡片重复展示，原图保留在 Telegram 折叠回复；混合媒体按比例/高度规则布局，单图高度上限 2600、比例上限 1.8。
   - 卡片负责按渲染上下文与 25s 总预算抓取头像/媒体/封面，最多 4 并发；媒体失败只记 5 分钟冷却，不画空框。
 - 输出：PNG 超过 1,500,000 字节或高度超过 6000px 时整体缩放保留比例；卡片封面为顶部 1080×566 裁剪并底部渐隐；链接/文章面板有独立尺寸与缓存。
-- 浏览器导出为 1620px PNG/JPEG，沿用同一媒体横排规则；上传缓存只影响默认 web 卡，不干扰 Telegram 专辑卡。
+- 浏览器导出为 1620px PNG/JPEG，沿用同一媒体横排规则；网页/OG 卡片由服务端 `/api/card/{id}` 渲染，不开放公开上传缓存写入。
 
 ## 6. Telegram 规格
 
@@ -145,7 +145,7 @@ Tweet 数据要求：
 
 - 统一门禁：`npm run verify`（gofmt → Go 单测 → 指定 race 包 → Linux 构建 → 部署脚本单测 → 浏览器 E2E）；快速：`npm run verify -- --quick`；细节见 [docs/testing.md](docs/testing.md)。
 - Go 单测不访问外网；上游/翻译/Telegram/媒体用本地 `httptest` 或注入替身；E2E 使用 `test/mock-upstream.mjs`，管理页 E2E 为 `test/admin-providers.e2e.mjs`。
-- 必须覆盖的关键回归：quick/full 与后台补齐、卡片单飞/超时/取消/缓存上限/上传校验、媒体代理重试与 page 切片、webhook 队列满 503、health 降级原因、trace attempts 确定性、Admin 认证/CSRF/Origin/限流/key 脱敏、管理页登录/CRUD/排序/只写密钥/冲突重载/退出失效/模型拉取状态机/PC 与手机布局/无公开入口、部署日志管理页 URL、Provider store 版本冲突与迁移、Provider 分组回退/冷却/重试/errorClass/revision 隔离/整链测试与脱敏、公网 only-dark 语义 token/焦点环/二维码/媒体/标签/PC 与手机布局。
+- 必须覆盖的关键回归：quick/full 与后台补齐、卡片单飞/超时/取消/缓存上限、媒体代理重试与 page 切片、webhook 队列满 503、health 降级原因与错误脱敏、trace attempts 确定性、Admin 认证/CSRF/Origin/限流/key 脱敏、管理页登录/CRUD/排序/只写密钥/冲突重载/退出失效/模型拉取状态机/PC 与手机布局/无公开入口、部署 token 优先级与并发锁、部署日志管理页 URL、Provider store 版本冲突与迁移、Provider 分组回退/冷却/重试/errorClass/revision 隔离/整链测试与脱敏、公网 only-dark 语义 token/焦点环/二维码/媒体/标签/PC 与手机布局。
 
 ## 10. 禁止项与已知边界
 

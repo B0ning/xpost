@@ -29,6 +29,7 @@ import (
 	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/math/fixed"
 
+	"xpost/internal/imageutil"
 	"xpost/internal/logging"
 	"xpost/internal/model"
 	"xpost/internal/textutil"
@@ -2430,6 +2431,10 @@ func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize b
 		return nil
 	}
 	r.clearFailure(target)
+	if _, _, err := imageutil.CheckBytes(body); err != nil {
+		logging.Debug(ctx, "media fetch failed", "host", host, "reason", "decode_limits", "err", err)
+		return nil
+	}
 	img, _, err := image.Decode(bytes.NewReader(body))
 	if err != nil {
 		logging.Debug(ctx, "media fetch failed", "host", host, "reason", "decode", "err", err)

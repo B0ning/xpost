@@ -320,156 +320,6 @@ func TestImageProxyPageOptional(t *testing.T) {
 	}
 }
 
-func postCard(t *testing.T, serverURL, id, contentType string, body []byte, origin string) *http.Response {
-	t.Helper()
-	req, err := http.NewRequest(http.MethodPost, serverURL+"/api/card/"+id, bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("content-type", contentType)
-	if origin != "" {
-		req.Header.Set("Origin", origin)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return resp
-}
-
-func TestCardUploadAndCover(t *testing.T) {
-	fonts := card.New(card.Config{
-		FontFile:     filepath.Join("..", "..", "..", "assets", "fonts", "PingFangSC-Medium.ttf"),
-		SemiboldFile: filepath.Join("..", "..", "..", "assets", "fonts", "PingFangSC-Semibold.ttf"),
-	})
-	srv := httptest.NewServer(New(Config{Cards: fonts, StartedAt: time.Now()}))
-	defer srv.Close()
-
-	payload := testPNG(t, 1080, 600)
-	resp := postCard(t, srv.URL, "123456", "image/png", payload, srv.URL)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("upload status = %d", resp.StatusCode)
-	}
-
-	resp, err := http.Get(srv.URL + "/api/card/123456")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("get status = %d", resp.StatusCode)
-	}
-	decoded, err := png.Decode(resp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if decoded.Bounds().Dx() != 1080 || decoded.Bounds().Dy() != 600 {
-		t.Fatalf("card = %v", decoded.Bounds())
-	}
-	resp.Body.Close()
-
-	resp, err = http.Get(srv.URL + "/api/card/123456?cover=1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	cover, err := png.Decode(resp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cover.Bounds().Dx() != 1080 || cover.Bounds().Dy() != 566 {
-		t.Fatalf("cover = %v", cover.Bounds())
-	}
-}
-
-// A browser pre-render uploaded through POST must remain on the web/OG card
-// key. Telegram's ?telegram=album card renders under its own key and cover
-// cache, so the upload cannot overwrite or supply the Telegram no-duplicate
-// card.
-func TestCardUploadDoesNotOverrideTelegramAlbumCard(t *testing.T) {
-	fonts := card.New(card.Config{
-		FontFile:     filepath.Join("..", "..", "..", "assets", "fonts", "PingFangSC-Medium.ttf"),
-		SemiboldFile: filepath.Join("..", "..", "..", "assets", "fonts", "PingFangSC-Semibold.ttf"),
-	})
-	status := `{"status":{
-		"id":"123456","url":"https://x.com/alice/status/123456","text":"","lang":"zh",
-		"created_at":"Tue, 26 Nov 2026 18:01:29 GMT","likes":1,"replies":2,"retweets":3,"views":4,
-		"author":{"name":"Alice","screen_name":"alice","avatar_url":""},
-		"media":{"photos":[
-			{"type":"photo","url":"https://pbs.twimg.com/media/a.jpg"},
-			{"type":"photo","url":"https://pbs.twimg.com/media/b.jpg"},
-			{"type":"photo","url":"https://pbs.twimg.com/media/c.jpg"},
-			{"type":"photo","url":"https://pbs.twimg.com/media/d.jpg"}
-		]}
-	}}`
-	upstreamFake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("content-type", "application/json")
-		_, _ = io.WriteString(w, status)
-	}))
-	defer upstreamFake.Close()
-	tweets := service.New(service.Config{Upstream: upstream.New(upstream.Config{
-		FXBase: upstreamFake.URL, VXBase: upstreamFake.URL, FXFallback: upstreamFake.URL,
-		Timeout: time.Second, HTTPClient: upstreamFake.Client(),
-	})})
-	srv := httptest.NewServer(New(Config{Cards: fonts, Tweets: tweets, StartedAt: time.Now()}))
-	defer srv.Close()
-	getCard := func(path string) []byte {
-		t.Helper()
-		resp, err := http.Get(srv.URL + path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("GET %s status = %d", path, resp.StatusCode)
-		}
-		data, err := io.ReadAll(resp.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return data
-	}
-	uploaded := testPNG(t, 1080, 444)
-	resp := postCard(t, srv.URL, "123456", "image/png", uploaded, srv.URL)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("upload status = %d", resp.StatusCode)
-	}
-	resp.Body.Close()
-	if got := getCard("/api/card/123456"); !bytes.Equal(got, uploaded) {
-		t.Fatal("default card did not serve the browser upload")
-	}
-	telegramCard := getCard("/api/card/123456?telegram=album")
-	if bytes.Equal(telegramCard, uploaded) {
-		t.Fatal("Telegram card reused the browser upload instead of rendering its own policy")
-	}
-	cfg, err := png.DecodeConfig(bytes.NewReader(telegramCard))
-	if err != nil || cfg.Width != 1080 || cfg.Height == 444 {
-		t.Fatalf("Telegram album card = %dx%d err=%v", cfg.Width, cfg.Height, err)
-	}
-	plainCover := getCard("/api/card/123456?cover=1")
-	albumCover := getCard("/api/card/123456?telegram=album&cover=1")
-	if bytes.Equal(plainCover, albumCover) {
-		t.Fatal("Telegram cover reused the browser upload's cover cache")
-	}
-	fallback := getCard("/api/card/123456?telegram=album&noFold=1")
-	if bytes.Equal(fallback, telegramCard) || bytes.Equal(fallback, uploaded) {
-		t.Fatal("no-fold Telegram card reused a cache entry with the wrong media hint")
-	}
-	// A later browser upload still must not touch the Telegram key/cache.
-	uploaded2 := testPNG(t, 1080, 466)
-	resp = postCard(t, srv.URL, "123456", "image/png", uploaded2, srv.URL)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("second upload status = %d", resp.StatusCode)
-	}
-	resp.Body.Close()
-	if got := getCard("/api/card/123456?telegram=album"); !bytes.Equal(got, telegramCard) {
-		t.Fatal("second browser upload overwrote the Telegram album card")
-	}
-	if got := getCard("/api/card/123456"); !bytes.Equal(got, uploaded2) {
-		t.Fatal("default card did not switch to the newer browser upload")
-	}
-}
-
 func TestLinkPanelEndpoint(t *testing.T) {
 	var hitsMu sync.Mutex
 	hits := map[string]int{}
@@ -626,78 +476,38 @@ func TestLinkPanelEndpoint(t *testing.T) {
 		t.Fatalf("unexpected fetches during Base fallback: media=%v root=%d translation=%d", mediaRequests, calls("/2/status/12345"), calls("/chat/completions"))
 	}
 
-	uploaded := testPNG(t, 600, 300)
-	// Upload and cover requests for the same owner must not touch the link panel.
-	r := httptest.NewRequest(http.MethodPost, nestedPath, bytes.NewReader(uploaded))
+	// There is no public upload endpoint: a POST must not write the shared
+	// web/OG card or interfere with the link panel cache.
+	r := httptest.NewRequest(http.MethodPost, nestedPath, bytes.NewReader(testPNG(t, 600, 300)))
 	r.Header.Set("Content-Type", "image/png")
 	r.Header.Set("Origin", "http://example.com")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
-	if w.Code != http.StatusOK {
-		t.Fatalf("upload status = %d", w.Code)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("card POST status = %d, want 404", w.Code)
 	}
-	web := request(http.MethodGet, "/api/card/10004", "", http.StatusOK)
-	cover := request(http.MethodGet, "/api/card/10004?cover=1", "", http.StatusOK)
-	request(http.MethodGet, "/api/card/10004?telegram=album", "", http.StatusNotFound)
 	stillPanel := request(http.MethodGet, nestedPath, "", http.StatusOK)
-	if !bytes.Equal(web.Body.Bytes(), uploaded) || bytes.Equal(cover.Body.Bytes(), response.Body.Bytes()) ||
-		!bytes.Equal(stillPanel.Body.Bytes(), response.Body.Bytes()) || transport.calls != 2 {
-		t.Fatal("upload, cover or Telegram cache interfered with the link panel")
+	if !bytes.Equal(stillPanel.Body.Bytes(), response.Body.Bytes()) || transport.calls != 2 {
+		t.Fatal("card POST interfered with the link panel")
 	}
 }
 
-func TestCardUploadRejectsWrongMagic(t *testing.T) {
+func TestCardPostCannotWriteSharedWebCard(t *testing.T) {
 	srv := httptest.NewServer(New(Config{StartedAt: time.Now()}))
 	defer srv.Close()
-	resp := postCard(t, srv.URL, "123", "image/png", []byte("not a png"), srv.URL)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusUnsupportedMediaType {
-		t.Fatalf("status = %d", resp.StatusCode)
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/card/123456", bytes.NewReader(testPNG(t, 1080, 600)))
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestCardUploadRequiresSameOrigin(t *testing.T) {
-	srv := httptest.NewServer(New(Config{StartedAt: time.Now()}))
-	defer srv.Close()
-	payload := testPNG(t, 1080, 600)
-	resp := postCard(t, srv.URL, "1", "image/png", payload, "https://evil.example")
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("cross-origin status = %d", resp.StatusCode)
+	req.Header.Set("content-type", "image/png")
+	req.Header.Set("Origin", srv.URL)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
 	}
-	resp = postCard(t, srv.URL, "2", "image/png", payload, "")
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("missing origin status = %d", resp.StatusCode)
-	}
-}
-
-func TestCardUploadRejectsTinyImage(t *testing.T) {
-	srv := httptest.NewServer(New(Config{StartedAt: time.Now()}))
-	defer srv.Close()
-	payload := testPNG(t, 1, 1)
-	resp := postCard(t, srv.URL, "3", "image/png", payload, srv.URL)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusUnsupportedMediaType {
-		t.Fatalf("tiny image status = %d", resp.StatusCode)
-	}
-}
-
-func TestCardUploadRateLimit(t *testing.T) {
-	srv := httptest.NewServer(New(Config{StartedAt: time.Now()}))
-	defer srv.Close()
-	payload := testPNG(t, 1080, 600)
-	for attempt := 0; attempt < 5; attempt++ {
-		resp := postCard(t, srv.URL, "4", "image/png", payload, srv.URL)
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("attempt %d status = %d", attempt+1, resp.StatusCode)
-		}
-	}
-	resp := postCard(t, srv.URL, "4", "image/png", payload, srv.URL)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("rate limit status = %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("card POST status = %d, want 404", resp.StatusCode)
 	}
 }
 func TestHLSRewrite(t *testing.T) {

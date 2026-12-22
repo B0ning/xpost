@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -13,6 +14,11 @@ import (
 	"time"
 	"unicode"
 )
+
+// lookupIPAddr is swapped in tests to simulate DNS answers without network I/O.
+var lookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
 
 const (
 	MinTimeoutMS   = 1_000
@@ -363,8 +369,9 @@ func ModelsURL(baseURL string) string {
 	return strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/models"
 }
 
-// NewHTTPClient returns a client with the provider redirect policy and an
-// explicit timeout. Callers can further customize the transport if needed.
+// NewHTTPClient returns a client with the provider redirect policy, a
+// resolved-IP dialer guard (DNS rebinding SSRF protection) and an explicit
+// timeout.
 func NewHTTPClient(allowPrivate bool, timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = time.Duration(DefaultTimeoutMS) * time.Millisecond
@@ -372,7 +379,77 @@ func NewHTTPClient(allowPrivate bool, timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout:       timeout,
 		CheckRedirect: CheckRedirect(allowPrivate),
+		Transport:     NewTransport(allowPrivate),
 	}
+}
+
+// NewTransport returns a cloned default transport whose dialer enforces the
+// provider SSRF policy after DNS resolution.
+func NewTransport(allowPrivate bool) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = safeDialContext(allowPrivate, lookupIPAddr)
+	return transport
+}
+
+// safeDialContext resolves the target host itself and dials only an allowed
+// IP. The HTTP stack would otherwise resolve again, letting a DNS-rebinding
+// hostname pass literal validation and then connect to loopback or a private
+// address.
+func safeDialContext(allowPrivate bool, lookup func(context.Context, string) ([]net.IPAddr, error)) func(context.Context, string, string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || host == "" || port == "" {
+			return nil, errors.New("provider dial target is invalid")
+		}
+		var addresses []net.IPAddr
+		if literal := net.ParseIP(strings.Trim(host, "[]")); literal != nil {
+			addresses = []net.IPAddr{{IP: literal}}
+		} else {
+			addresses, err = lookup(ctx, host)
+			if err != nil {
+				return nil, fmt.Errorf("provider host lookup failed: %w", err)
+			}
+		}
+		if len(addresses) == 0 {
+			return nil, errors.New("provider host has no addresses")
+		}
+		// Reject the whole answer if any record is forbidden: a mixed public/
+		// private answer is a rebinding attempt, not a normal resolver result.
+		for _, address := range addresses {
+			if blockedProviderIP(address.IP, allowPrivate) {
+				return nil, errors.New("provider dial address is not allowed")
+			}
+		}
+		var lastErr error
+		for _, address := range addresses {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(address.IP.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errors.New("provider dial failed")
+	}
+}
+
+func blockedProviderIP(ip net.IP, allowPrivate bool) bool {
+	if ip == nil {
+		return true
+	}
+	if mapped := ip.To4(); mapped != nil {
+		ip = mapped
+	}
+	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return true
+	}
+	if allowPrivate {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || isCGNAT(ip)
 }
 
 func truthyEnv(key string) bool {

@@ -43,7 +43,6 @@ func ConfigFromEnv() Config {
 		Key:     env("TRANSLATE_KEY", "sk-index"),
 		Model:   env("TRANSLATE_MODEL", "Index-Translate-35B-A3B"),
 		Timeout: durationEnv("TRANSLATE_TIMEOUT", 45*time.Second),
-		Client:  &http.Client{Timeout: 60 * time.Second},
 	}
 }
 
@@ -70,9 +69,6 @@ type call struct {
 }
 
 func New(cfg Config) *Translator {
-	if cfg.Client == nil {
-		cfg.Client = &http.Client{Timeout: 60 * time.Second}
-	}
 	t := &Translator{
 		cfg: cfg, cache: make(map[string]string), pending: make(map[string]*call),
 		providers: cfg.Providers, legacy: legacyChainCandidate(cfg),
@@ -337,7 +333,10 @@ func (t *Translator) httpClient(entry chainCandidate) *http.Client {
 		client.CheckRedirect = provider.CheckRedirect(allowPrivate)
 		return &client
 	}
-	return &http.Client{CheckRedirect: provider.CheckRedirect(allowPrivate)}
+	return &http.Client{
+		CheckRedirect: provider.CheckRedirect(allowPrivate),
+		Transport:     provider.NewTransport(allowPrivate),
+	}
 }
 
 func (t *Translator) chatProvider(ctx context.Context, entry chainCandidate, text string, explicit bool) (string, error) {

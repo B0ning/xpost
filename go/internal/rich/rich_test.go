@@ -1898,6 +1898,22 @@ func TestRichSubMediaLimit(t *testing.T) {
 
 // Any dropped media (photo, video, or GIF) switches the card to the no-fold URL
 // so its hint never points at media the fold does not show.
+func TestRichPollEndsAtEscapesHTML(t *testing.T) {
+	tweet := sampleTweet()
+	tweet.Poll = &model.Poll{
+		TotalVotes: 3, Status: "open", EndsAt: `tomorrow"><script>alert(1)</script>`,
+		Options: []model.PollOption{{Label: "A", Votes: 3, Percentage: 100}},
+	}
+	html := BuildWith(tweet, Options{CardURL: "https://xpost.test/api/card/123"})
+	if strings.Contains(html, `<script>alert(1)`) {
+		t.Fatalf("poll endsAt was not escaped: %s", html)
+	}
+	if !strings.Contains(html, `tomorrow&#34;&gt;&lt;script&gt;alert(1)&lt;/script&gt;`) &&
+		!strings.Contains(html, `tomorrow&#34;&gt;&lt;script&gt;`) {
+		t.Fatalf("escaped poll endsAt missing: %s", html)
+	}
+}
+
 func TestRichUsesNoFoldCardWhenDroppingAnyMedia(t *testing.T) {
 	tweet := &model.Tweet{
 		ID: "1", Text: "mixed", Author: model.Author{Name: "A", ScreenName: "a"},

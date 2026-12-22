@@ -340,20 +340,6 @@ async function preparePage(page) {
   await page.addInitScript(() => {
     window.__copied = null;
     window.__played = [];
-    window.__cardPosts = [];
-    const originalFetch = window.fetch.bind(window);
-    window.fetch = (input, init = {}) => {
-      const url = typeof input === 'string' ? input : input?.url ?? '';
-      const method = String(init?.method ?? 'GET').toUpperCase();
-      if (method === 'POST' && url.includes('/api/card/')) {
-        window.__cardPosts.push({
-          url,
-          pending: Boolean(window.tweet?.translationPending),
-          translation: window.tweet?.translation ?? '',
-        });
-      }
-      return originalFetch(input, init);
-    };
     try {
       Object.defineProperty(navigator, 'clipboard', {
         configurable: true,
@@ -378,12 +364,6 @@ async function preparePage(page) {
     contentType: 'video/mp4',
     body: Buffer.alloc(0),
   }));
-  await page.route('**/api/card/**', (route) => {
-    if (route.request().method() === 'POST') {
-      return route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
-    }
-    return route.fallback();
-  });
   await page.route('**/api/tweet**', async (route) => {
     const requestUrl = new URL(route.request().url());
     const rawPath = requestUrl.searchParams.get('url') ?? '';
@@ -1072,27 +1052,10 @@ try {
   if (completed.pending !== 0 || completed.labels.join(',') !== '译文,原文') {
     throw new Error(`补全完成后标签异常：${JSON.stringify(completed)}`);
   }
-  await desktop.waitForFunction(() => window.__cardPublished === true && window.__cardPosts?.length);
-  const pendingCardPosts = await desktop.evaluate(() => window.__cardPosts);
-  if (pendingCardPosts.length !== 1) {
-    throw new Error(`translationPending 导出卡发布次数异常：${JSON.stringify(pendingCardPosts)}`);
-  }
-  if (pendingCardPosts[0].pending || pendingCardPosts[0].translation !== '补全后的译文' ||
-      !pendingCardPosts[0].url.includes('/api/card/9403?')) {
-    throw new Error(`translationPending 导出卡未来自 full：${JSON.stringify(pendingCardPosts[0])}`);
-  }
-  console.log('translationPending 导出卡仅发布一次且来自 full OK');
+  console.log('translationPending full 补全后页面更新 OK');
 
   await desktop.goto(`${base}/fixture/status/9411`, { waitUntil: 'domcontentloaded' });
   await waitFixture(desktop, 9411);
-  await desktop.waitForFunction(() => window.__cardPublished === true && window.__cardPosts?.length === 1);
-  const failedPendingPosts = await desktop.evaluate(() => window.__cardPosts);
-  if (failedPendingPosts.length !== 1 ||
-      !failedPendingPosts[0].pending ||
-      failedPendingPosts[0].translation !== '' ||
-      !failedPendingPosts[0].url.includes('/api/card/9411?')) {
-    throw new Error(`translationPending full 失败后的兜底发布异常：${JSON.stringify(failedPendingPosts)}`);
-  }
   const failedPendingState = await desktop.evaluate(() => ({
     text: document.querySelector('.card-main .text')?.textContent,
     pending: document.querySelector('.pending')?.textContent,
@@ -1101,64 +1064,7 @@ try {
       failedPendingState.pending !== '译文补全中…') {
     throw new Error(`translationPending full 失败后页面状态异常：${JSON.stringify(failedPendingState)}`);
   }
-  console.log('translationPending full 失败：仅兜底发布 partial 一次 OK');
-
-  const timeoutContext = await browser.newContext({
-    viewport: { width: 1440, height: 900 },
-    deviceScaleFactor: 1,
-  });
-  const timeoutPage = await timeoutContext.newPage();
-  let releaseFull;
-  let fullReleased = false;
-  const releaseHeldFull = () => {
-    if (fullReleased) return;
-    fullReleased = true;
-    if (releaseFull) releaseFull();
-  };
-  try {
-    await preparePage(timeoutPage);
-    const fullGate = new Promise((resolve) => { releaseFull = resolve; });
-    let markFullRequested;
-    const fullRequested = new Promise((resolve) => { markFullRequested = resolve; });
-    await timeoutPage.route('**/api/tweet**', async (route) => {
-      const requestUrl = new URL(route.request().url());
-      if (requestUrl.searchParams.get('url') === '/fixture/status/9412' &&
-          requestUrl.searchParams.get('quick') !== '1') {
-        markFullRequested();
-        await fullGate;
-      }
-      return route.fallback();
-    });
-    await timeoutPage.clock.install();
-    await timeoutPage.goto(`${base}/fixture/status/9412`, { waitUntil: 'domcontentloaded' });
-    await waitFixture(timeoutPage, 9412);
-    await fullRequested;
-    await timeoutPage.clock.fastForward(10_000);
-    await timeoutPage.waitForFunction(() => window.__cardPublished === true && window.__cardPosts?.length === 1);
-    const fallbackPosts = await timeoutPage.evaluate(() => window.__cardPosts);
-    if (fallbackPosts.length !== 1 ||
-        !fallbackPosts[0].pending ||
-        fallbackPosts[0].translation !== '' ||
-        !fallbackPosts[0].url.includes('/api/card/9412?')) {
-      throw new Error(`translationPending 超时兜底发布异常：${JSON.stringify(fallbackPosts)}`);
-    }
-
-    releaseHeldFull();
-    await timeoutPage.waitForFunction(() => window.__cardPosts?.length === 2 &&
-      document.querySelector('.translation-text')?.textContent === '超时补全后的译文' &&
-      window.__cardPublished === true);
-    const timeoutPosts = await timeoutPage.evaluate(() => window.__cardPosts);
-    if (timeoutPosts.length !== 2 ||
-        !timeoutPosts[0].pending || timeoutPosts[0].translation !== '' ||
-        timeoutPosts[1].pending || timeoutPosts[1].translation !== '超时补全后的译文' ||
-        !timeoutPosts[1].url.includes('/api/card/9412?')) {
-      throw new Error(`translationPending 超时后 full 发布顺序异常：${JSON.stringify(timeoutPosts)}`);
-    }
-  } finally {
-    releaseHeldFull();
-    await timeoutContext.close();
-  }
-  console.log('translationPending 超时兜底 partial，随后 full 更新且顺序正确 OK');
+  console.log('translationPending full 失败后页面保持 pending 状态 OK');
 
   for (const query of ['?t=1', '?flags=t']) {
     await desktop.goto(`${base}/fixture/status/9406${query}`, { waitUntil: 'domcontentloaded' });

@@ -2,11 +2,11 @@ package admin
 
 import (
 	"math"
-	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
+
+	"xpost/internal/clientip"
 )
 
 type windowCounter struct {
@@ -101,14 +101,6 @@ func retryAfterSeconds(wait time.Duration) int {
 	return seconds
 }
 
-func clientIP(r *http.Request) string {
-	if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); forwarded != "" {
-		if first := strings.TrimSpace(strings.Split(forwarded, ",")[0]); first != "" {
-			return first
-		}
-	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
-	}
-	return strings.TrimSpace(r.RemoteAddr)
+func (h *Handler) clientIP(r *http.Request) string {
+	return clientip.FromRequest(r, h.cfg.TrustedProxies)
 }

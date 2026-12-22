@@ -5,14 +5,33 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  changelogUnreleased, clipReleaseNotes, collectPackageFiles, createS3VolumeClient,
+  acquireDeployLock, changelogUnreleased, clipReleaseNotes, collectPackageFiles, createS3VolumeClient,
   DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled, findProviderVolume, goBuildId, hashPackageFiles,
   normalizeContainerPath, packageInclude, planProviderMigration, providerBackupEntries, providerStoreWithinMount,
-  providerVolumeObjectKey, readProviderBackup, requireProviderBackupFiles, resolveProviderMigrationPaths,
+  providerVolumeObjectKey, readProviderBackup, requireProviderBackupFiles, resolveEffectiveBotToken, resolveProviderMigrationPaths,
   resolveProviderStorePath, restoreProviderBackup, sha256Hex, signS3Request, verifyProviderBackup,
 } from '../scripts/deploy-lib.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+test('部署 token 优先使用本地轮换值', () => {
+  assert.equal(resolveEffectiveBotToken(' new-token ', 'old-token'), 'new-token');
+  assert.equal(resolveEffectiveBotToken('', 'old-token'), 'old-token');
+  assert.equal(resolveEffectiveBotToken('   ', ''), '');
+});
+
+test('部署锁阻止并发执行并回收陈旧锁', () => {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TEMP ?? process.env.TMP ?? '.'), 'xpost-lock-'));
+  const lock = path.join(dir, 'deploy.lock');
+  const release = acquireDeployLock(lock, { isAlive: () => true });
+  assert.throws(() => acquireDeployLock(lock, { isAlive: () => true }), /已有部署进程在运行/);
+  release();
+  assert.equal(fs.existsSync(lock), false);
+  fs.writeFileSync(lock, JSON.stringify({ pid: 999999, createdAt: new Date(0).toISOString() }));
+  const releaseStale = acquireDeployLock(lock, { isAlive: () => true });
+  releaseStale();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
 
 test('部署脚本仅在显式开关下丢弃待处理更新', () => {
   assert.equal(dropPendingUpdatesEnabled({}), false);
@@ -32,6 +51,9 @@ test('部署 include 打包断言包含运行时、字体与 compose 持久卷�
     assert.ok(file in files, `Go 部署包缺少 ${file}`);
   }
   assert.match(new TextDecoder().decode(files['docker-compose.yml']), /xpost-provider-data:\/data/);
+  const dockerfile = new TextDecoder().decode(files['Dockerfile']);
+  assert.match(dockerfile, /chown 65532:65532 \/out\/data/);
+  assert.match(dockerfile, /--chown=65532:65532 \/out\/data \/data/);
   assert.ok(!('server.js' in files), '部署包不应包含 server.js');
   assert.ok(!Object.keys(files).some((name) => name.startsWith('lib/')), '部署包不应包含 lib/');
   assert.ok(!('CHANGELOG.md' in files), 'CHANGELOG.md 不应进入部署包（build 号不受文档影响）');

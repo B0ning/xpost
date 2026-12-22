@@ -84,11 +84,19 @@ function checkGofmt() {
 }
 
 checkGofmt();
+run('go vet ./...', 'go', ['vet', './...'], { cwd: goDir });
+const govuln = spawnSync('govulncheck', ['-version'], { cwd: goDir, encoding: 'utf8' });
+if (!govuln.error && govuln.status === 0) {
+  run('govulncheck ./...', 'govulncheck', ['./...'], { cwd: goDir });
+} else {
+  console.log('[verify] govulncheck 未安装，跳过（可选：go install golang.org/x/vuln/cmd/govulncheck@latest）');
+}
 run('go test ./...', 'go', ['test', './...'], { cwd: goDir });
 
 if (!quick) {
   run('Go race tests', 'go', [
     'test', '-race', '-count=1',
+    './internal/app', './internal/admin', './internal/card', './internal/provider',
     './internal/telegram', './internal/service', './internal/upstream', './internal/trace', './internal/translate',
   ], { cwd: goDir });
   run('Linux build', 'go', ['build', './...'], {
