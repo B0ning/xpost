@@ -493,6 +493,107 @@ func TestPartialFullCardAndCoverRecoverAfterProvider504(t *testing.T) {
 	}
 }
 
+func TestTranslationOnlyArticleFailureIsNoStoreAndRecovers(t *testing.T) {
+	const id = "9107"
+	var recovered atomic.Bool
+	var titleFailures atomic.Int32
+	translatorFake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte("English article title")) && !recovered.Load() {
+			titleFailures.Add(1)
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		w.Header().Set("content-type", "application/json")
+		translation := "文章正文译文"
+		if bytes.Contains(body, []byte("English article title")) {
+			translation = "文章标题译文"
+		}
+		_, _ = fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}]}`, translation)
+	}))
+	defer translatorFake.Close()
+	translator := translate.New(translate.Config{
+		Base: translatorFake.URL, Key: "k", Model: "m", Timeout: time.Second, Client: translatorFake.Client(),
+	})
+	tweets := runtimeTweetService(t, func(id string) string {
+		return fmt.Sprintf(`{
+			"id":%q,"url":"https://x.com/alice/status/%s","text":"中文主帖","lang":"zh",
+			"author":{"name":"Alice","screen_name":"alice"},
+			"article":{"id":"article-9107","title":"English article title","content":{"blocks":[
+				{"type":"unstyled","text":"English article body"}
+			]}}
+		}`, id, id)
+	}, translator)
+	s, ts := newCardTestServer(t, Config{
+		Tweets: tweets, Cards: runtimeCardRenderer(t, &http.Client{Timeout: time.Second}),
+		CardTimeout: 5 * time.Second, PublicBase: "https://xpost.test",
+	})
+	view := model.View{TranslationOnly: true}
+	thumbKey := cardKey(id, view, telegramThumb)
+	formalKey := cardKey(id, view, telegramFold)
+	url := ts.URL + "/api/card/" + id + "?telegram=album&translationOnly=1"
+
+	thumbResp, thumbBody := fetchCard(t, url+"&thumb=1")
+	if thumbResp.StatusCode != http.StatusOK || len(thumbBody) == 0 || thumbResp.Header.Get("Cache-Control") != "public, max-age=300" {
+		t.Fatalf("thumb response = %d, %d bytes, headers=%v", thumbResp.StatusCode, len(thumbBody), thumbResp.Header)
+	}
+	if got := titleFailures.Load(); got != 0 {
+		t.Fatalf("thumb made %d article translation calls", got)
+	}
+	s.cardMu.Lock()
+	thumbEntry := s.cards[thumbKey]
+	s.cardMu.Unlock()
+	if thumbEntry == nil {
+		t.Fatal("quick thumb was not cached independently")
+	}
+
+	for _, suffix := range []string{"", "&cover=1"} {
+		resp, body := fetchCard(t, url+suffix)
+		if resp.StatusCode != http.StatusOK || len(body) == 0 {
+			t.Fatalf("failed translation %q: status=%d bytes=%d", suffix, resp.StatusCode, len(body))
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("failed translation %q Cache-Control=%q, want no-store", suffix, got)
+		}
+		if got := resp.Header.Get("ETag"); got != "" {
+			t.Errorf("failed translation %q ETag=%q, want none", suffix, got)
+		}
+	}
+	if titleFailures.Load() == 0 {
+		t.Fatal("article title translation did not fail with 504")
+	}
+	s.cardMu.Lock()
+	_, coverCached := s.covers[formalKey]
+	formalCached := s.cards[formalKey] != nil
+	sameThumb := s.cards[thumbKey] == thumbEntry
+	s.cardMu.Unlock()
+	if coverCached || formalCached || !sameThumb {
+		t.Fatalf("partial article caches: card=%t cover=%t thumb unchanged=%t", formalCached, coverCached, sameThumb)
+	}
+
+	recovered.Store(true)
+	resp, body := fetchCard(t, url)
+	if resp.StatusCode != http.StatusOK || len(body) == 0 || resp.Header.Get("Cache-Control") != "public, max-age=300" || resp.Header.Get("ETag") == "" {
+		t.Fatalf("recovered article = %d, %d bytes, headers=%v", resp.StatusCode, len(body), resp.Header)
+	}
+	s.cardMu.Lock()
+	formalEntry := s.cards[formalKey]
+	sameThumb = s.cards[thumbKey] == thumbEntry
+	s.cardMu.Unlock()
+	if formalEntry == nil || formalEntry.noStore || !sameThumb {
+		t.Fatalf("complete article caches: formal=%v thumb unchanged=%t", formalEntry != nil, sameThumb)
+	}
+	if _, coverBody := fetchCard(t, url+"&cover=1"); len(coverBody) == 0 {
+		t.Fatal("complete article cover is empty")
+	}
+	s.cardMu.Lock()
+	_, coverCached = s.covers[formalKey]
+	s.cardMu.Unlock()
+	if !coverCached {
+		t.Fatal("complete article cover was not cached")
+	}
+}
+
 func TestFormalCardWithoutTranslationNeededIsCacheable(t *testing.T) {
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("unexpected translation request")

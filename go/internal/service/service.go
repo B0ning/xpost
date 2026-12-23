@@ -883,6 +883,11 @@ func articleTranslationComplete(article *model.Article) bool {
 	})
 }
 
+// ArticleTranslationComplete reports whether every translatable article field has a translation.
+func ArticleTranslationComplete(article *model.Article) bool {
+	return article != nil && articleTranslationComplete(article)
+}
+
 func articleTranslationResultComplete(article *model.Article, result articleTranslation) bool {
 	if len(result.blocks) != len(article.Body) {
 		return false

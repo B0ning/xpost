@@ -1570,6 +1570,9 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 	}
 	if view.TranslationOnly && tweet.Article != nil && !quickOnly {
 		s.cfg.Tweets.TranslateArticleWithin(ctx, tweet.Article, cardArticleBudget)
+		if !service.ArticleTranslationComplete(tweet.Article) {
+			partial = true
+		}
 		if err := ctx.Err(); err != nil {
 			logging.Warn(ctx, "card render timed out during article translation", "id", id, "err", err,
 				"duration_ms", time.Since(started).Milliseconds())
