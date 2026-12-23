@@ -37,6 +37,6 @@ export function assertPasteInputFonts(page) {
 }
 
 export function assertPostTextFonts(page) {
-  return assertPlainTextFonts(page, ['.qr-url', '.card-main .handle', '.card-main .text .post-line',
+  return assertPlainTextFonts(page, ['.card-main .handle', '.card-main .text .post-line',
     '.card-main .stat', '.card-main .stat-date']);
 }

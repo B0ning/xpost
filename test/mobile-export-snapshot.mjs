@@ -13,7 +13,7 @@ const root = {
 
 async function checkPage(page, expected) {
   const actual = await page.evaluate(() => {
-    const qr = document.querySelector('.qr-canvas');
+    const qr = document.querySelector('.card-main > .head > .qr-canvas');
     const pixels = qr.getContext('2d').getImageData(0, 0, qr.width, qr.height);
     return {
       qr: jsQR(pixels.data, pixels.width, pixels.height, { inversionAttempts: 'attemptBoth' })?.data,

@@ -28,7 +28,7 @@ node test/admin-providers.e2e.mjs # AI Provider 管理页 E2E：Go 服务 + 临�
 
 - `test/export.e2e.mjs` 使用 `@napi-rs/canvas` 与 `playwright-core`：本地构建并启动 Go `xpostd`，配合 `test/mock-upstream.mjs` 假上游完成浏览器导出、下载、二维码解码和 JPEG 分页。临时目录 `xpost-e2e-*` 在结束时清理。找不到 Chrome/Edge 时失败（可通过 `CHROME_PATH` 指定）；显式 `SKIP_E2E=1` 才跳过。
 - `test/admin-providers.e2e.mjs` 构建并启动 Go `xpostd`，显式设置临时管理员环境变量 `ADMIN_PASSWORD`、`PROVIDER_STORE_PATH`、`PROVIDER_CONFIG_KEY` 与 `ALLOW_PRIVATE_AI_BASE=1`，使用本地 mock Provider（`POST /v1/chat/completions` 与 `GET /v1/models` 成功/空/401/429/5xx/畸形/超时）验证登录/限流/404、Provider 与分组 CRUD/排序/启停、密钥只写不回显、单 Provider 测试（未保存草稿可用，慢请求期间切换 Provider/保存/重载/退出均不串结果，旧会话延迟 401 不登出新会话；连接字段变更清旧结果）、模型拉取 UI（未保存直接拉取/选择模型/再保存，loading/error+重试/empty/success 可搜索列表选择/手动输入/编辑连接字段失效/本地 429 Retry-After/切换 Provider 丢弃旧响应/不泄漏密钥或上游正文）、整链成功结果与失败 attempt/category/errorClass 展示、Provider 存储未就绪（如缺少 `PROVIDER_CONFIG_KEY`）的友好提示、版本冲突重载、退出失效、PC 1440 与手机 390 布局以及无公开入口；同时断言请求/响应/页面文本/日志不泄露 API key 或上游原始响应。临时加密存储、临时目录 `xpost-admin-e2e-*` 与 mock 在结束时清理；最终验收截图保存在 `test-results/admin-providers/`（`desktop-1440.png`、`mobile-390.png`）。需要 Chrome/Edge（`CHROME_PATH` 可指定），找不到时失败，`SKIP_E2E=1` 时跳过。
-- `test/web-review.e2e.mjs` 本地构建并启动 Go `xpostd`（临时目录 `xpost-web-review-*` 结束时清理），配置 `PUBLIC_DIR`、字体变量与 `test/mock-upstream.mjs` 假上游，并校验 `/api/version` 运行在 Go 构建 `web-review` 上。覆盖 only-dark 语义 token（`:root` 深色 token、`color-scheme: only dark`、无浅色/主题切换控件、卡片/二维码/按钮非纯黑）、`focus-visible` 焦点环、首页居中与手机输入区布局、解析页二维码可解码/深底浅色/标签顺序与颜色、PC 双栏/sticky 侧栏、手机二维码前置/底部固定操作栏/≥44px 触控、媒体完整展示、父帖/引用/嵌套引用、查看器/导出预览与复制/重试行为；截图输出到 `test-results/web-review/`（含 `desktop-home.png`、`mobile-home.png`、`desktop-300-qr-labels-actions.png`、`mobile-300-qr-labels-actions.png`、`desktop-media-9.png`、`mobile-media-9.png` 等）。找不到 Chrome/Edge 时它会退出 0（跳过），与 export/admin-providers E2E 的行为不同。
+- `test/web-review.e2e.mjs` 本地构建并启动 Go `xpostd`（临时目录 `xpost-web-review-*` 结束时清理），配置 `PUBLIC_DIR`、字体变量与 `test/mock-upstream.mjs` 假上游，并校验 `/api/version` 运行在 Go 构建 `web-review` 上。覆盖 only-dark 语义 token、焦点环、首页和解析页布局：桌面和手机的主帖右上角只有一个深底浅色二维码，按显示尺寸可解码，窄屏长用户名不与二维码重叠；桌面操作栏吸顶，手机底部操作栏固定且触控目标 ≥44px。另验证标签、媒体、父帖/引用、查看器、导出、复制和重试。截图输出到 `test-results/web-review/`。找不到 Chrome/Edge 时退出 0（跳过），与 export/admin-providers E2E 不同。
 - `test-results/` 已被 `.gitignore` 忽略；本地跑完 E2E 后可删除其中产物。
 
 ## Go 测试文件
@@ -67,7 +67,7 @@ SKIP_E2E=1 npm run test:e2e        # 单独显式跳过导出 E2E
 
 ## 公网 UI 验收（#48）
 
-`node test/web-review.e2e.mjs`（Go-backed `xpostd`）与 `node test/export.e2e.mjs` 覆盖公网解析页暗色改版：only-dark 语义 token/焦点环、QR 可解码/深底浅色/无浅色底板、译文/原文标签顺序与颜色、PC 双栏/sticky 侧栏、手机 QR 前置/固定操作栏/44px 触控、媒体完整展示、查看器/导出预览；截图更新到 `test-results/web-review/*.png`（已被 `.gitignore` 忽略）。
+`node test/web-review.e2e.mjs`（Go-backed `xpostd`）与 `node test/export.e2e.mjs` 覆盖公网解析页：only-dark 语义 token/焦点环、桌面与手机的帖内二维码可解码且保持深底浅色、译文/原文标签顺序与颜色、桌面吸顶及手机底部固定操作栏、媒体、查看器和导出预览；截图位于 `test-results/web-review/*.png`（已被 `.gitignore` 忽略）。
 
 ## Admin UI 验收（#47）
 
