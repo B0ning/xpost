@@ -221,21 +221,33 @@ function videoFilename(tweet) {
   return imageFilename(tweet).replace(/\.png$/, '.mp4');
 }
 
+function renderPostText(value, className, withLinks = false) {
+  const text = value.replace(/\r\n?/g, '\n');
+  const contents = (line) => withLinks ? linkifyText(line) : line;
+  if (!text.includes('\n')) return h('div', { class: className }, contents(text));
+  const body = h('div', { class: `${className} post-lines` });
+  for (const [index, line] of text.split('\n').entries()) {
+    // Keep source newlines in textContent without creating extra visual lines.
+    if (index) body.append('\n');
+    const blank = !line.trim();
+    body.append(h('p', { class: blank ? 'post-line is-blank' : 'post-line' }, contents(line), blank ? h('br') : null));
+  }
+  return body;
+}
+
 function translationBlock(value, partial, className = 'translation') {
   if (!value) return null;
   return h('div', { class: className },
     h('div', { class: `translation-label${partial ? ' is-partial' : ''}` }, partial ? '译文 · 可能不完整' : '译文'),
-    h('div', { class: 'translation-text' }, value));
+    renderPostText(value, 'translation-text'));
 }
 
-// originalBlock prints the source text under its own 原文 label when a
-// translation exists; without one it stays the plain body, unchanged.
+// Without a translation the source is shown without a separate label.
 function originalBlock(value, translated, textClass = 'text', wrapperClass = 'translation original') {
   if (!value) return null;
-  if (!translated) return h('div', { class: textClass }, ...linkifyText(value));
-  return h('div', { class: wrapperClass },
-    h('div', { class: 'translation-label original-label' }, '原文'),
-    h('div', { class: textClass }, ...linkifyText(value)));
+  const body = renderPostText(value, textClass, true);
+  return translated ? h('div', { class: wrapperClass },
+    h('div', { class: 'translation-label original-label' }, '原文'), body) : body;
 }
 
 function mediaChips(media, sensitive) {
