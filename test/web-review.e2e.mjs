@@ -6,6 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { startMockUpstream, getFreePort } from './mock-upstream.mjs';
+import { checkMobileExportSnapshot } from './mobile-export-snapshot.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const shotDir = path.join(repo, 'test-results', 'web-review');
@@ -67,6 +68,7 @@ const server = spawn(serverBin, [], {
     VXTWITTER_BASE: mock.base,
     FXTWITTER_FALLBACK_BASE: mock.base,
     TRANSLATE_BASE: `${mock.base}/v1`,
+    ALLOW_PRIVATE_AI_BASE: '1', // The translation mock is loopback-only.
     ARTICLE_MIRROR_BASE: mock.base,
     LOG_LEVEL: 'warn',
   },
@@ -771,6 +773,7 @@ try {
   }
   await mobile.locator('.export-overlay .viewer-close').click();
   await mobile.waitForSelector('.export-overlay', { state: 'detached' });
+  await checkMobileExportSnapshot(mobileContext, base);
   console.log('手机解析页：二维码前置、固定操作栏、触控目标与标签 OK');
 
   // ---- 2. 媒体数量与类型矩阵（桌面 + 手机） ----

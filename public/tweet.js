@@ -57,8 +57,11 @@ function authorInitial(author) {
 }
 
 function tweetShareUrl(tweet) {
-  return safeHttpUrl(tweet?.url) ||
-    `https://x.com/${tweet?.author?.screenName ?? 'i'}/status/${tweet?.id ?? ''}`;
+  // 空串会被 safeHttpUrl 解析成当前网页，错误的 status 链接也不能覆盖根帖。
+  const url = tweet?.url?.trim() && safeHttpUrl(tweet.url);
+  const statusId = url && new URL(url).pathname.match(/\/status\/(\d+)/)?.[1];
+  if (url && (!statusId || statusId === tweet.id)) return url;
+  return `https://x.com/${tweet?.author?.screenName || 'i'}/status/${tweet?.id ?? ''}`;
 }
 
 /** Same QR symbol as the export card: level M, light modules on a dark field. */
@@ -1684,6 +1687,11 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
   ctx.font = '14px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
   ctx.fillStyle = COLORS.meta;
   drawHandleText(ctx, `@${tweet.author?.screenName ?? ''}`, nameX, nameY + 20, 14);
+  if (tweet.traceId) {
+    ctx.font = fontLabel;
+    ctx.fillStyle = COLORS.meta;
+    ctx.fillText(`#${tweet.traceId}`, nameX, nameY + 38);
+  }
 
   let qrModules = [];
   try {
@@ -2165,13 +2173,8 @@ function viewToolbar() {
   return h('div', { class: 'view-bar', role: 'group', 'aria-label': '视图选项' }, ...chips);
 }
 
-async function openExportPreview(tweet) {
+async function openExportPreview(current) {
   try {
-    let current = window.tweet ?? tweet;
-    if (current.translationPending) {
-      current = await fetchFull(location.pathname).catch(() => current);
-      window.tweet = current;
-    }
     const previewBlob = await renderImage(current);
     showExportPreview(current, previewBlob, {
       onConfirm: async (blobs) => {
@@ -2205,7 +2208,7 @@ async function openExportPreview(tweet) {
   }
 }
 
-function renderTweet(tweet) {
+function renderTweet(tweet, onExport) {
   const linkCard = tweet.linkCard?.url ? tweet.linkCard : null;
   const text = stripLinkCardUrl(decodeEntities(tweet.text), linkCard);
   const translation = tweet.translation
@@ -2267,7 +2270,7 @@ function renderTweet(tweet) {
     type: 'button',
     title: '导出成图片（-P）',
     'aria-label': '导出图片',
-    onClick: () => openExportPreview(tweet),
+    onClick: onExport,
   }, downloadIcon(), h('span', { class: 'action-label' }, '导出图片'));
   const originalLink = h('a', {
     class: 'btn btn-ghost fab',
@@ -2328,6 +2331,8 @@ async function boot() {
   let tweet;
   try {
     tweet = await loadTweet();
+    const statusId = path.match(/\/status\/(\d+)\/?$/)?.[1];
+    if (statusId && tweet.id !== statusId) throw new Error('解析结果与请求的原帖不一致');
     const current = new URL(location.href);
     if (current.searchParams.has('refresh')) {
       current.searchParams.delete('refresh');
@@ -2338,19 +2343,40 @@ async function boot() {
       h('button', { class: 'btn', onClick: () => location.reload() }, '重试')));
     return;
   }
-  container.replaceChildren(renderTweet(tweet));
-  window.tweet = tweet;
-  window.renderImage = renderImage;
-  document.title = `${tweet.author?.name ?? ''} (@${tweet.author?.screenName ?? ''})`;
-  if (tweet.translationPending) {
-    fetchFull(path)
-      .then((full) => {
-        if (!container.isConnected) return;
-        window.tweet = full;
-        container.replaceChildren(renderTweet(full));
-      })
-      .catch(() => {});
+  let pendingFull;
+  let opening = false;
+  function display(snapshot) {
+    container.replaceChildren(renderTweet(snapshot, onExport));
+    tweet = snapshot;
+    window.tweet = snapshot;
+    document.title = `${snapshot.author?.name ?? ''} (@${snapshot.author?.screenName ?? ''})`;
   }
+
+  // 页面和导出共用一次补全；失败保留当前快照，下次点击仍可重试。
+  function complete() {
+    pendingFull ??= fetchFull(path)
+      .then((full) => {
+        if (container.isConnected && full.id === tweet.id) display(full);
+      })
+      .catch(() => { /* 补全失败仍可导出页面上的快速结果。 */ })
+      .finally(() => { pendingFull = null; });
+    return pendingFull;
+  }
+
+  async function onExport() {
+    if (opening) return;
+    opening = true;
+    try {
+      if (tweet.translationPending) await complete();
+      await openExportPreview(tweet);
+    } finally {
+      opening = false;
+    }
+  }
+
+  window.renderImage = renderImage;
+  display(tweet);
+  if (tweet.translationPending) complete();
 }
 
 boot();
