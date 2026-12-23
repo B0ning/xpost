@@ -2,6 +2,7 @@
 import qrcode from '/assets/qrcode.mjs';
 
 const state = { tweet: null, photos: [] };
+const WEB_POST_MARK_SIZE = 88;
 
 function decodeEntities(value) {
   const area = document.createElement('textarea');
@@ -89,8 +90,11 @@ function renderQrCanvas(url) {
   }
   const quiet = 2; // matches the export card QR quiet zone
   const total = matrix.length + quiet * 2;
-  const cell = Math.max(1, Math.floor(512 / total));
-  const size = cell * total;
+  // For normal post URLs, paint whole modules at the displayed size instead
+  // of resampling a larger bitmap into uneven modules at small viewports.
+  const size = Math.max(WEB_POST_MARK_SIZE, total);
+  const cell = Math.floor(size / total);
+  const inset = Math.floor((size - matrix.length * cell) / 2);
   const canvas = h('canvas', {
     class: 'qr-canvas',
     role: 'img',
@@ -107,7 +111,7 @@ function renderQrCanvas(url) {
   for (let row = 0; row < matrix.length; row++) {
     for (let col = 0; col < matrix.length; col++) {
       if (!matrix[row][col]) continue;
-      ctx.fillRect((col + quiet) * cell, (row + quiet) * cell, cell, cell);
+      ctx.fillRect(inset + col * cell, inset + row * cell, cell, cell);
     }
   }
   return canvas;
@@ -2291,21 +2295,24 @@ function renderTweet(tweet, onExport) {
     onClick: () => copyTweetLink(shareUrl, copyBtn),
   }, copyIcon(), h('span', { class: 'action-label' }, '复制链接'));
 
+  const header = h('header', { class: 'head' },
+    author.avatar ? h('img', { class: 'avatar', src: proxy(author.avatar), alt: authorDisplayName(author) })
+      : h('div', { class: 'avatar avatar-fallback' }, authorInitial(author)),
+    h('div', { class: 'author' },
+      h('div', { class: 'name' }, authorDisplayName(author), author.verified ? h('span', { class: 'verified', title: '已认证' }, '✔') : null),
+      handle ? h('div', { class: 'handle muted' }, handle) : null,
+    ),
+    renderQrCanvas(shareUrl),
+  );
+  header.style.setProperty('--post-mark-size', `${WEB_POST_MARK_SIZE}px`);
+
   return h('div', { class: 'thread-wrap' },
     viewToolbar(),
     h('div', { class: 'content-grid' },
       h('div', { class: 'main-col' },
         chain.length ? h('div', { class: 'thread' }, ...chain) : null,
         h('article', { class: 'card card-main' },
-          h('header', { class: 'head' },
-            author.avatar ? h('img', { class: 'avatar', src: proxy(author.avatar), alt: authorDisplayName(author) })
-              : h('div', { class: 'avatar avatar-fallback' }, authorInitial(author)),
-            h('div', { class: 'author' },
-              h('div', { class: 'name' }, authorDisplayName(author), author.verified ? h('span', { class: 'verified', title: '已认证' }, '✔') : null),
-              handle ? h('div', { class: 'handle muted' }, handle) : null,
-            ),
-            renderQrCanvas(shareUrl),
-          ),
+          header,
           tweet.translationPending ? h('div', { class: 'pending muted small', role: 'status' }, '译文补全中…') : null,
           translationBlock(translation, translationIsPartial(tweet)),
           originalBlock(text, Boolean(translation)),

@@ -90,7 +90,7 @@
 - 首页保留现有居中输入布局（手机输入区自动增高/完整显示链接/按钮独立居中）；桌面和手机解析页在主帖内显示二维码，保留桌面吸顶操作栏、手机底部固定操作栏及 44px 触控目标。导出、查看器与媒体不变。
 
 ### 5.2 兼容与测试风险
-- `test/web-review.e2e.mjs` 断言主帖右上角只有一个二维码且按显示尺寸可解码，验证暗底、译文/原文标签顺序与颜色、手机固定操作栏、≥44px 触控目标和导出预览；改色/改布局应更新对应断言及截图。
+- `test/web-review.e2e.mjs` 验证主帖右上角只有一个二维码，与圆头像等大且底边对齐，按显示尺寸可解码；同时验证暗底、译文/原文标签顺序与颜色、手机固定操作栏、≥44px 触控目标和导出预览。
 - `test/web-review.e2e.mjs` 已迁移为构建并启动 Go `xpostd`（配合 `test/mock-upstream.mjs` 假上游）并校验 `/api/version` 构建号，验收对应当前生产实现。
 - 导出功能继续由 `test/export.e2e.mjs`（Go）覆盖；不改变导出卡逻辑（服务端卡/浏览器 Canvas 导出不在本 UI 改版范围）。
 - 截图更新：`test-results/web-review/desktop-300-qr-labels-actions.png`、`mobile-300-qr-labels-actions.png`、`desktop-media-9.png`、`mobile-media-9.png`（以及新增的首页/暗色 token 截图，若 E2E 生成）。

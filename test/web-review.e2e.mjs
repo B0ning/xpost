@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createCanvas, loadImage } from '@napi-rs/canvas';
+import jsQR from 'jsqr';
 import { chromium } from 'playwright-core';
 import { startMockUpstream, getFreePort } from './mock-upstream.mjs';
 import { checkMobileExportSnapshot } from './mobile-export-snapshot.mjs';
@@ -427,42 +429,52 @@ async function waitFixture(page, id) {
 }
 
 async function assertInlineQr(page, label, expectedUrl) {
-  const result = await page.evaluate(() => {
-    const canvas = document.querySelector('.card-main > .head > .qr-canvas');
+  const selector = '.card-main > .head > .qr-canvas';
+  const layout = await page.evaluate((selector) => {
+    const canvas = document.querySelector(selector);
     if (!canvas) return { missing: true };
     const header = canvas.parentElement;
+    const avatar = header.querySelector('.avatar');
+    if (!avatar) return { missingAvatar: true };
     const author = header.querySelector('.author');
     const box = canvas.getBoundingClientRect();
+    const avatarBox = avatar.getBoundingClientRect();
     const headerBox = header.getBoundingClientRect();
-    const topRight = Math.abs(box.top - headerBox.top) < 1 && Math.abs(box.right - headerBox.right) < 1;
-    const authorClear = box.left >= author.getBoundingClientRect().right && author.scrollWidth <= author.clientWidth + 1;
-    const count = document.querySelectorAll('.qr-canvas').length;
-    if (box.width < 80 || Math.abs(box.width - box.height) > 1) return { size: [box.width, box.height] };
-
-    // Decode at the displayed size, not only from the larger backing bitmap.
-    const displayed = document.createElement('canvas');
-    displayed.width = displayed.height = Math.round(box.width);
-    const ctx = displayed.getContext('2d');
-    ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(canvas, 0, 0, displayed.width, displayed.height);
-    const { data, width, height } = ctx.getImageData(0, 0, displayed.width, displayed.height);
-    const text = window.jsQR(data, width, height, { inversionAttempts: 'attemptBoth' })?.data;
-    let dark = 0;
-    let light = 0;
-    for (let i = 0; i < data.length; i += 4) {
-      const value = data[i] + data[i + 1] + data[i + 2];
-      if (value < 60) dark += 1;
-      else if (value > 700) light += 1;
-    }
     return {
-      text, count, topRight, authorClear,
-      darkRatio: dark / (width * height), lightRatio: light / (width * height),
-      darkCorner: data[0] < 30 && data[1] < 30 && data[2] < 30,
+      count: document.querySelectorAll('.qr-canvas').length,
+      atTopRight: Math.abs(box.top - headerBox.top) < 1 && Math.abs(box.right - headerBox.right) < 1,
+      authorClear: box.left >= author.getBoundingClientRect().right && author.scrollWidth <= author.clientWidth + 1,
+      radius: getComputedStyle(avatar).borderTopLeftRadius,
+      qr: [box.width, box.height], avatar: [avatarBox.width, avatarBox.height],
+      bottomDelta: box.bottom - avatarBox.bottom,
     };
-  });
-  if (result.count !== 1 || !result.topRight || !result.authorClear || result.text !== expectedUrl ||
-      !result.darkCorner || result.darkRatio < 0.35 || result.lightRatio < 0.08) {
-    throw new Error(`${label}帖内二维码位置、可扫码性或配色异常：${JSON.stringify(result)}`);
+  }, selector);
+  const close = (a, b) => Math.abs(a - b) < 1;
+  if (layout.count !== 1 || !layout.atTopRight || !layout.authorClear || layout.radius !== '50%' ||
+      !layout.qr[0] || !close(layout.qr[0], layout.qr[1]) ||
+      !layout.qr.every((side, i) => close(side, layout.avatar[i])) || !close(layout.bottomDelta, 0)) {
+    throw new Error(`${label}帖内二维码与头像的尺寸或对齐异常：${JSON.stringify(layout)}`);
+  }
+
+  // Scroll the header clear of the fixed mobile toolbar before sampling browser pixels.
+  const qr = page.locator(selector);
+  await qr.evaluate((canvas) => canvas.scrollIntoView({ block: 'center' }));
+  const image = await loadImage(await qr.screenshot());
+  const { width, height } = image;
+  const ctx = createCanvas(width, height).getContext('2d');
+  ctx.drawImage(image, 0, 0);
+  const { data } = ctx.getImageData(0, 0, width, height);
+  const text = jsQR(data, width, height, { inversionAttempts: 'attemptBoth' })?.data;
+  let dark = 0;
+  let light = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    const value = data[i] + data[i + 1] + data[i + 2];
+    if (value < 60) dark += 1;
+    else if (value > 700) light += 1;
+  }
+  const darkCorner = data[0] + data[1] + data[2] < 80;
+  if (text !== expectedUrl || !darkCorner || dark / (width * height) < 0.35 || light / (width * height) < 0.08) {
+    throw new Error(`${label}帖内二维码无法解码或配色异常：${JSON.stringify({ text, dark, light, width, height })}`);
   }
 }
 
