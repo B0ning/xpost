@@ -127,6 +127,7 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 - 服务端 Canvas 最多 2 路并发（槽位等待同样受请求预算限制）；渲染失败写 5 分钟短期冷却（最多 500 条），避免重复慢失败（`linkPanel` 不写冷却）。
 - 内存缓存 TTL 30 分钟，按条数和字节双重上限：普通/Telegram 卡 100 条/64 MiB，封面 100 条/16 MiB，链接面板 100 条/16 MiB。没有磁盘缓存；`refresh=1` 的 `/api/tweet` 会清除该帖对应缓存。
 - 响应头：`Content-Type`、`Content-Length`、`X-Content-Type-Options: nosniff`、`Cache-Control: public, max-age=300`、`ETag`（图片 sha256 前 8 字节十六进制）；`If-None-Match` 匹配返回 `304`。
+- 正式卡使用部分解析结果（如主帖翻译失败）或回退到 quick 时，卡片及封面仍返回图片，但不写入图片缓存，响应 `Cache-Control: no-store`，不发 `ETag`、不返回 `304`。独立请求的 `thumb=1` 预览仍按自己的缓存键缓存。
 - 错误：`404 CARD_NOT_FOUND`（推文不存在/不可见或链接面板正文无可用 LinkCard）、`502 CARD_FAILED`、`503 CARD_CANCELED` / `503 BUSY`（单飞准入队列满，`Retry-After: 1`）、`504 CARD_TIMEOUT`。
 
 ### POST 上传（已关闭）
