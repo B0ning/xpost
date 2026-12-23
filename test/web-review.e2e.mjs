@@ -68,6 +68,7 @@ const server = spawn(serverBin, [], {
     VXTWITTER_BASE: mock.base,
     FXTWITTER_FALLBACK_BASE: mock.base,
     TRANSLATE_BASE: `${mock.base}/v1`,
+    ALLOW_PRIVATE_AI_BASE: '1', // The translation mock is loopback-only.
     ARTICLE_MIRROR_BASE: mock.base,
     LOG_LEVEL: 'warn',
   },

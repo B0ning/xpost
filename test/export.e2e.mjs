@@ -69,6 +69,7 @@ const server = spawn(serverBin, [], {
     VXTWITTER_BASE: mock.base,
     FXTWITTER_FALLBACK_BASE: mock.base,
     TRANSLATE_BASE: `${mock.base}/v1`,
+    ALLOW_PRIVATE_AI_BASE: '1', // The translation mock is loopback-only.
     ARTICLE_MIRROR_BASE: mock.base,
     LOG_LEVEL: 'warn',
   },
@@ -285,7 +286,7 @@ try {
     const code = window.jsQR(pixels.data, pixels.width, pixels.height, { inversionAttempts: 'attemptBoth' });
     const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
     const hash = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
-    return { text: code?.data ?? null, width: bitmap.width, height: bitmap.height, type: blob.type, hash };
+    return { text: code?.data ?? null, width: bitmap.width, height: bitmap.height, type: blob.type, hash, traceId: window.tweet.traceId };
   });
   if (!decoded.text?.includes('/status/300')) throw new Error(`二维码解码失败：${JSON.stringify(decoded)}`);
   if (decoded.width < 1620) throw new Error(`导出图分辨率过低：${decoded.width}px`);
@@ -625,12 +626,15 @@ try {
     }
     await mobilePage.locator('.viewer-image').click();
     if (await mobilePage.locator('.export-option').count() !== 2) throw new Error('移动端导出选项缺失');
-    const mobileRender = await mobilePage.evaluate(async () => {
-      const blob = await window.renderImage(window.tweet);
+    // Separate parses have different trace IDs printed in the image. Compare the
+    // desktop and mobile renderers with the same trace; actual trace propagation
+    // through preview and download is covered by the mobile snapshot test.
+    const mobileRender = await mobilePage.evaluate(async (traceId) => {
+      const blob = await window.renderImage({ ...window.tweet, traceId });
       const bitmap = await createImageBitmap(blob);
       const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
       return { width: bitmap.width, height: bitmap.height, hash: [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('') };
-    });
+    }, decoded.traceId);
     if (mobileRender.width !== decoded.width || mobileRender.height !== decoded.height || mobileRender.hash !== decoded.hash) {
       throw new Error(`移动端导出与桌面端不一致：${JSON.stringify({ desktop: { width: decoded.width, height: decoded.height, hash: decoded.hash }, mobile: mobileRender })}`);
     }
