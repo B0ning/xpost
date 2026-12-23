@@ -410,8 +410,7 @@ type cardEntry struct {
 	width     int
 	height    int
 	at        time.Time
-	// noStore marks a degraded fallback card that must not enter any cache or
-	// be served to later requests once the full render succeeds.
+	// Partial parses and quick fallbacks must not populate image caches.
 	noStore bool
 }
 
@@ -1184,7 +1183,7 @@ func (s *server) cardGet(w http.ResponseWriter, r *http.Request) {
 
 func writeCardImage(w http.ResponseWriter, r *http.Request, imageBytes []byte, mediaType string, noStore bool) {
 	if noStore {
-		// A fallback card is served once and re-rendered on the next request;
+		// A degraded card is served once and re-rendered on the next request;
 		// no ETag/304 may let clients keep the degraded image.
 		w.Header().Set("cache-control", "no-store")
 	} else {
@@ -1532,7 +1531,7 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 	quickOnly := policy.isThumb()
 	var tweet *model.Tweet
 	var err error
-	fallback := false
+	var partial, fallback bool
 	if quickOnly {
 		// Thumb previews serve quick data directly: translation may take far
 		// longer than Telegram's preview fetch allows.
@@ -1541,7 +1540,7 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 		quickCancel()
 	} else {
 		fullCtx, fullCancel := context.WithTimeout(ctx, s.cardFullTimeout())
-		tweet, err = s.cfg.Tweets.Full(fullCtx, id)
+		tweet, partial, err = s.cfg.Tweets.FullWithPartial(fullCtx, id)
 		fullCancel()
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1571,6 +1570,9 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 	}
 	if view.TranslationOnly && tweet.Article != nil && !quickOnly {
 		s.cfg.Tweets.TranslateArticleWithin(ctx, tweet.Article, cardArticleBudget)
+		if !service.ArticleTranslationComplete(tweet.Article) {
+			partial = true
+		}
 		if err := ctx.Err(); err != nil {
 			logging.Warn(ctx, "card render timed out during article translation", "id", id, "err", err,
 				"duration_ms", time.Since(started).Milliseconds())
@@ -1610,7 +1612,7 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 		"duration_ms", time.Since(started).Milliseconds())
 	return &cardEntry{
 		image: imageBytes, mediaType: "image/png", width: config.Width, height: config.Height, at: time.Now(),
-		noStore: fallback,
+		noStore: partial || fallback,
 	}, nil
 }
 
@@ -1665,7 +1667,7 @@ func (s *server) renderLinkPanel(ctx context.Context, id, root string) (*cardEnt
 
 func (s *server) cover(id string, entry *cardEntry) ([]byte, string) {
 	if entry.noStore {
-		// Fallback-derived covers are as short-lived as the card itself.
+		// Degraded covers are as short-lived as the card itself.
 		cover, err := card.CoverPNG(entry.image)
 		if err != nil {
 			return entry.image, entry.mediaType

@@ -316,9 +316,15 @@ func (s *Service) CachedFull(id string) *model.Tweet {
 }
 
 func (s *Service) Full(ctx context.Context, id string) (*model.Tweet, error) {
-	s.syncTranslateRevision()
-	tweet, _, err := s.full(ctx, id, s.cfg.ParentDepth, map[string]bool{})
+	tweet, _, err := s.FullWithPartial(ctx, id)
 	return tweet, err
+}
+
+// FullWithPartial also reports whether enrichment failed. A partial tweet is
+// usable, but derived images must not outlive the short-lived parse.
+func (s *Service) FullWithPartial(ctx context.Context, id string) (*model.Tweet, bool, error) {
+	s.syncTranslateRevision()
+	return s.full(ctx, id, s.cfg.ParentDepth, map[string]bool{})
 }
 
 // Present returns the tweet as one view should display it. Thread pruning and
@@ -875,6 +881,11 @@ func articleTranslationComplete(article *model.Article) bool {
 		blocks: article.Translation,
 		title:  article.TranslatedTitle,
 	})
+}
+
+// ArticleTranslationComplete reports whether every translatable article field has a translation.
+func ArticleTranslationComplete(article *model.Article) bool {
+	return article != nil && articleTranslationComplete(article)
 }
 
 func articleTranslationResultComplete(article *model.Article, result articleTranslation) bool {

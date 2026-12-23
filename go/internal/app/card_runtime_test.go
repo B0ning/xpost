@@ -400,6 +400,224 @@ func TestThumbCardUsesQuickDataAndIsolatedCacheKey(t *testing.T) {
 	}
 }
 
+func TestPartialFullCardAndCoverRecoverAfterProvider504(t *testing.T) {
+	const id = "9103"
+	const quote = `{"id":"9104","text":"Quoted post in English.","lang":"en","author":{"name":"Bob","screen_name":"bob"}}`
+	const partialTTL = 100 * time.Millisecond
+	var recovered atomic.Bool
+	var failures atomic.Int32
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/2/status/" + id:
+			_, _ = fmt.Fprintf(w, `{"status":{"id":%q,"text":"English main post.","lang":"en","author":{"name":"Alice","screen_name":"alice"},"quote":%s}}`, id, quote)
+		case "/2/status/9104":
+			_, _ = fmt.Fprintf(w, `{"status":%s}`, quote)
+		case "/chat/completions":
+			body, _ := io.ReadAll(r.Body)
+			translation := "引用帖译文"
+			if bytes.Contains(body, []byte("English main post.")) {
+				if !recovered.Load() {
+					failures.Add(1)
+					w.WriteHeader(http.StatusGatewayTimeout)
+					return
+				}
+				translation = "主帖恢复后的译文"
+			}
+			_, _ = fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}]}`, translation)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer fake.Close()
+	tweets := service.New(service.Config{
+		Upstream: upstream.New(upstream.Config{
+			FXBase: fake.URL, VXBase: fake.URL, FXFallback: fake.URL,
+			Timeout: time.Second, HTTPClient: fake.Client(),
+		}),
+		Translator: translate.New(translate.Config{
+			Base: fake.URL, Key: "k", Model: "m", Timeout: time.Second, Client: fake.Client(),
+		}),
+		PartialTTL: partialTTL,
+	})
+	s, ts := newCardTestServer(t, Config{
+		Tweets: tweets, Cards: runtimeCardRenderer(t, &http.Client{Timeout: time.Second}),
+		PublicBase: "https://xpost.test",
+	})
+	// A previous Full caller can leave a usable thread with only the quote translated.
+	first, err := tweets.Full(t.Context(), id)
+	if err != nil || failures.Load() == 0 || first.Text != "English main post." || first.Translation != "" ||
+		first.Quote == nil || first.Quote.Translation != "引用帖译文" {
+		t.Fatalf("expected main 504 and translated quote: full=%+v err=%v failures=%d", first, err, failures.Load())
+	}
+	url := ts.URL + "/api/card/" + id + "?telegram=album"
+	key := cardKey(id, model.View{}, telegramFold)
+	fetch := func(suffix string, complete bool) []byte {
+		t.Helper()
+		resp, body := fetchCard(t, url+suffix)
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "image/png" || len(body) == 0 {
+			t.Fatalf("%q: status=%d bytes=%d", suffix, resp.StatusCode, len(body))
+		}
+		want := "no-store"
+		if complete {
+			want = "public, max-age=300"
+		}
+		if cc, tag := resp.Header.Get("Cache-Control"), resp.Header.Get("ETag"); cc != want || (tag != "") != complete {
+			t.Errorf("%q: Cache-Control=%q ETag=%q, want %q (complete=%t)", suffix, cc, tag, want, complete)
+		}
+		return body
+	}
+	checkCaches := func(complete bool) {
+		t.Helper()
+		s.cardMu.Lock()
+		defer s.cardMu.Unlock()
+		_, cover := s.covers[key]
+		if cached := s.cards[key] != nil; cached != complete || cover != complete {
+			t.Errorf("card cached=%t cover cached=%t, want both %t", cached, cover, complete)
+		}
+	}
+	original := fetch("", false)
+	originalCover := fetch("&cover=1", false)
+	checkCaches(false)
+
+	recovered.Store(true)
+	time.Sleep(partialTTL + 20*time.Millisecond) // Expire only the service's partial result, without invalidating images.
+	translated := fetch("", true)
+	translatedCover := fetch("&cover=1", true)
+	checkCaches(true)
+	if got := tweets.CachedFull(id); got == nil || got.Translation != "主帖恢复后的译文" {
+		t.Errorf("same card URL did not refresh the main translation: %+v", got)
+	}
+	if bytes.Equal(original, translated) || bytes.Equal(originalCover, translatedCover) {
+		t.Error("card or cover still shows the partial image after recovery")
+	}
+}
+
+func TestTranslationOnlyArticleFailureIsNoStoreAndRecovers(t *testing.T) {
+	const id = "9107"
+	var recovered atomic.Bool
+	var titleFailures atomic.Int32
+	translatorFake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte("English article title")) && !recovered.Load() {
+			titleFailures.Add(1)
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		w.Header().Set("content-type", "application/json")
+		translation := "文章正文译文"
+		if bytes.Contains(body, []byte("English article title")) {
+			translation = "文章标题译文"
+		}
+		_, _ = fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}]}`, translation)
+	}))
+	defer translatorFake.Close()
+	translator := translate.New(translate.Config{
+		Base: translatorFake.URL, Key: "k", Model: "m", Timeout: time.Second, Client: translatorFake.Client(),
+	})
+	tweets := runtimeTweetService(t, func(id string) string {
+		return fmt.Sprintf(`{
+			"id":%q,"url":"https://x.com/alice/status/%s","text":"中文主帖","lang":"zh",
+			"author":{"name":"Alice","screen_name":"alice"},
+			"article":{"id":"article-9107","title":"English article title","content":{"blocks":[
+				{"type":"unstyled","text":"English article body"}
+			]}}
+		}`, id, id)
+	}, translator)
+	s, ts := newCardTestServer(t, Config{
+		Tweets: tweets, Cards: runtimeCardRenderer(t, &http.Client{Timeout: time.Second}),
+		CardTimeout: 5 * time.Second, PublicBase: "https://xpost.test",
+	})
+	view := model.View{TranslationOnly: true}
+	thumbKey := cardKey(id, view, telegramThumb)
+	formalKey := cardKey(id, view, telegramFold)
+	url := ts.URL + "/api/card/" + id + "?telegram=album&translationOnly=1"
+
+	thumbResp, thumbBody := fetchCard(t, url+"&thumb=1")
+	if thumbResp.StatusCode != http.StatusOK || len(thumbBody) == 0 || thumbResp.Header.Get("Cache-Control") != "public, max-age=300" {
+		t.Fatalf("thumb response = %d, %d bytes, headers=%v", thumbResp.StatusCode, len(thumbBody), thumbResp.Header)
+	}
+	if got := titleFailures.Load(); got != 0 {
+		t.Fatalf("thumb made %d article translation calls", got)
+	}
+	s.cardMu.Lock()
+	thumbEntry := s.cards[thumbKey]
+	s.cardMu.Unlock()
+	if thumbEntry == nil {
+		t.Fatal("quick thumb was not cached independently")
+	}
+
+	for _, suffix := range []string{"", "&cover=1"} {
+		resp, body := fetchCard(t, url+suffix)
+		if resp.StatusCode != http.StatusOK || len(body) == 0 {
+			t.Fatalf("failed translation %q: status=%d bytes=%d", suffix, resp.StatusCode, len(body))
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("failed translation %q Cache-Control=%q, want no-store", suffix, got)
+		}
+		if got := resp.Header.Get("ETag"); got != "" {
+			t.Errorf("failed translation %q ETag=%q, want none", suffix, got)
+		}
+	}
+	if titleFailures.Load() == 0 {
+		t.Fatal("article title translation did not fail with 504")
+	}
+	s.cardMu.Lock()
+	_, coverCached := s.covers[formalKey]
+	formalCached := s.cards[formalKey] != nil
+	sameThumb := s.cards[thumbKey] == thumbEntry
+	s.cardMu.Unlock()
+	if coverCached || formalCached || !sameThumb {
+		t.Fatalf("partial article caches: card=%t cover=%t thumb unchanged=%t", formalCached, coverCached, sameThumb)
+	}
+
+	recovered.Store(true)
+	resp, body := fetchCard(t, url)
+	if resp.StatusCode != http.StatusOK || len(body) == 0 || resp.Header.Get("Cache-Control") != "public, max-age=300" || resp.Header.Get("ETag") == "" {
+		t.Fatalf("recovered article = %d, %d bytes, headers=%v", resp.StatusCode, len(body), resp.Header)
+	}
+	s.cardMu.Lock()
+	formalEntry := s.cards[formalKey]
+	sameThumb = s.cards[thumbKey] == thumbEntry
+	s.cardMu.Unlock()
+	if formalEntry == nil || formalEntry.noStore || !sameThumb {
+		t.Fatalf("complete article caches: formal=%v thumb unchanged=%t", formalEntry != nil, sameThumb)
+	}
+	if _, coverBody := fetchCard(t, url+"&cover=1"); len(coverBody) == 0 {
+		t.Fatal("complete article cover is empty")
+	}
+	s.cardMu.Lock()
+	_, coverCached = s.covers[formalKey]
+	s.cardMu.Unlock()
+	if !coverCached {
+		t.Fatal("complete article cover was not cached")
+	}
+}
+
+func TestFormalCardWithoutTranslationNeededIsCacheable(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unexpected translation request")
+		w.WriteHeader(http.StatusGatewayTimeout)
+	}))
+	defer fake.Close()
+	tweets := runtimeTweetService(t, func(id string) string {
+		if id == "9105" {
+			return cardTimeoutStatus(id, "", "")
+		}
+		return `{"id":"9106","text":"@alice 12345","lang":"en","author":{"name":"Bob","screen_name":"bob"}}`
+	}, translate.New(translate.Config{Base: fake.URL, Key: "k", Model: "m", Client: fake.Client()}))
+	s, ts := newCardTestServer(t, Config{Tweets: tweets, Cards: runtimeCardRenderer(t, &http.Client{Timeout: time.Second})})
+	for _, id := range []string{"9105", "9106"} {
+		resp, _ := fetchCard(t, ts.URL+"/api/card/"+id)
+		s.cardMu.Lock()
+		cached := s.cards[cardKey(id, model.View{}, webCard)] != nil
+		s.cardMu.Unlock()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Cache-Control") != "public, max-age=300" || resp.Header.Get("ETag") == "" || !cached {
+			t.Errorf("%s: status=%d headers=%v cached=%t", id, resp.StatusCode, resp.Header, cached)
+		}
+	}
+}
+
 func TestFallbackCardIsNoStoreAndNotCached(t *testing.T) {
 	const id = "9102"
 	release := make(chan struct{})
