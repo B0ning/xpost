@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { startMockUpstream, getFreePort } from './mock-upstream.mjs';
 import { checkMobileExportSnapshot } from './mobile-export-snapshot.mjs';
+import { assertPasteInputFonts, assertPostTextFonts } from './post-text-fonts.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const shotDir = path.join(repo, 'test-results', 'web-review');
@@ -292,7 +293,11 @@ const mobilePasteId = '9800000000000000012';
 const mobilePasteUrl = `https://x.com/fixture/status/${mobilePasteId}?s=20&t=${'a'.repeat(185)}`;
 const mobilePasteSource = '第一行的原文保留 XPost 和 99%。\n第二行含英文 URL：https://example.com。\n\n第三段保留原有空行。';
 const mobilePasteTranslation = 'First translated line.\nSecond translated line.\n\nOriginal blank line stays.';
-registerFixture(tweetFixture(mobilePasteId, { text: mobilePasteSource, translation: mobilePasteTranslation }));
+registerFixture(tweetFixture(mobilePasteId, {
+  text: mobilePasteSource,
+  translation: mobilePasteTranslation,
+  author: { ...tweetFixture(mobilePasteId).author, screenName: 'fixture123' },
+}));
 
 const longName = 'VeryLongAuthorNameWithoutSpaces'.repeat(4);
 const veryLongText = `长文排版检查 ${'连续文字'.repeat(80)} https://example.com/${'path'.repeat(40)}\nSecond line for wrapping.`;
@@ -652,6 +657,7 @@ try {
     await assertNoOverflow(pastePage, '手机粘贴输入框');
   }
   await checkPastedText(mobilePasteUrl);
+  await assertPasteInputFonts(pastePage);
   await pastePage.screenshot({ path: path.join(shotDir, 'mobile-home-pasted.png') });
 
   // Shared text with a description must also remain visible and submit the link.
@@ -662,6 +668,7 @@ try {
   await pastePage.waitForURL(`${base}/fixture/status/${mobilePasteId}`);
   await waitFixture(pastePage, mobilePasteId);
   await assertNoOverflow(pastePage, '手机粘贴结果');
+  await assertPostTextFonts(pastePage);
   const pasteResult = await pastePage.evaluate(() =>
     ['.card-main .text', '.card-main .translation-text'].map((selector) => {
       const body = document.querySelector(selector);
@@ -677,7 +684,7 @@ try {
   }
   await pastePage.screenshot({ path: path.join(shotDir, 'mobile-paste-result.png'), fullPage: true });
   await pastePage.close();
-  console.log('手机剪贴板粘贴、长链接完整显示、原文与译文分段 OK');
+  console.log('手机剪贴板粘贴、链接完整、普通字符字体、原文与译文分段 OK');
 
   // ---- 1. 真实解析页：解析后二维码立即可见、标签、操作区、PC/手机布局 ----
   await desktop.goto(`${base}/alice/status/300`, { waitUntil: 'domcontentloaded' });
