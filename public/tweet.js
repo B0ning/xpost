@@ -621,14 +621,12 @@ function renderParentChain(parent, depth = 0) {
   return chain;
 }
 
-function formatStat(value) {
-  const n = Number(value) || 0;
-  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1).replace(/\.0$/, '')}B`;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}K`;
-  return String(n);
-}
+const exportFontFamily = getComputedStyle(document.documentElement).getPropertyValue('--font').trim()
+  || 'system-ui, sans-serif';
 
+function exportFont(size, weight = 400) {
+  return `${weight} ${size}px ${exportFontFamily}`;
+}
 
 /** 中英文之间插入空格（pangu 规则）：不碰标点、URL 与已有空白。 */
 const CJK_RE = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]/;
@@ -830,7 +828,7 @@ function drawPanel(ctx, x, y, w, h) {
 }
 
 function drawOverlayChip(ctx, x, y, label, { bg = 'rgba(0,0,0,0.72)', color = '#fff', size = 11 } = {}) {
-  ctx.font = `600 ${size}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif`;
+  ctx.font = exportFont(size, 600);
   const width = ctx.measureText(label).width + 8;
   const height = size + 4;
   roundRect(ctx, x, y, width, height, 3);
@@ -858,7 +856,7 @@ function drawMediaChips(ctx, media, sensitive, x, y, width, height) {
   if (sensitive) drawOverlayChip(ctx, x + 6, boxTop + (media?.type === 'gif' ? 19 : 0), '敏感内容', { bg: COLORS.warn, color: '#000' });
   const duration = media?.type === 'video' && Number(media.duration) > 0 ? formatDuration(media.duration) : '';
   if (duration) {
-    ctx.font = '600 11px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+    ctx.font = exportFont(11, 600);
     const chipWidth = ctx.measureText(duration).width + 8;
     drawOverlayChip(ctx, x + width - chipWidth - 6, y + height - 21, duration);
   }
@@ -966,24 +964,12 @@ function drawAvatar(ctx, image, author, x, y, size) {
   ctx.fillStyle = '#1d9bf0';
   ctx.beginPath(); ctx.arc(x + radius, y + radius, radius, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = '#fff';
-  ctx.font = `600 ${Math.round(size * 0.42)}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif`;
+  ctx.font = exportFont(Math.round(size * 0.42), 600);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(String(author?.name ?? '?').trim().slice(0, 1) || '?', x + radius, y + radius + 1);
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
-}
-
-/** @ 在 PingFang 中比字母略高，单独下移一点让两者视觉对齐。 */
-function drawHandleText(ctx, handle, x, baseline, size) {
-  if (!handle) return;
-  if (handle.startsWith('@') && handle.length > 1) {
-    ctx.fillText('@', x, baseline + size * 0.11);
-    const atWidth = ctx.measureText('@').width;
-    ctx.fillText(handle.slice(1), x + atWidth, baseline);
-    return;
-  }
-  ctx.fillText(handle, x, baseline);
 }
 
 /** 父子帖统一头部：头像 + 用户名在上、@ID 在下。 */
@@ -992,12 +978,12 @@ function drawSubPostHeader(ctx, author, avatar, x, y, size = 30) {
   const textX = x + size + 10;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
-  ctx.font = '600 14px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  ctx.font = exportFont(14, 600);
   ctx.fillStyle = COLORS.text;
   ctx.fillText(author?.name ?? '', textX, y + 13);
-  ctx.font = '12px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  ctx.font = exportFont(12);
   ctx.fillStyle = COLORS.meta;
-  drawHandleText(ctx, `@${author?.screenName ?? ''}`, textX, y + 29, 12);
+  ctx.fillText(`@${author?.screenName ?? ''}`, textX, y + 29);
   return size;
 }
 
@@ -1029,13 +1015,13 @@ function drawLinkCardPanel(ctx, layout, image, x, y, width) {
       drawPlayBadge(ctx, x + 10 + layout.coverWidth / 2, top + layout.coverHeight / 2, 18);
       drawOverlayChip(ctx, x + 18, top + 8, '视频');
       if (layout.duration) {
-        ctx.font = '600 11px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+        ctx.font = exportFont(11, 600);
         const chipWidth = ctx.measureText(layout.duration).width + 8;
         drawOverlayChip(ctx, x + 10 + layout.coverWidth - chipWidth - 8, top + layout.coverHeight - 23, layout.duration);
       }
       top += layout.coverHeight + 8;
     } else {
-      ctx.font = '600 11px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+      ctx.font = exportFont(11, 600);
       ctx.fillStyle = COLORS.meta;
       ctx.fillText('视频 · 链接', x + 10, top + 11);
       top += 19;
@@ -1043,11 +1029,11 @@ function drawLinkCardPanel(ctx, layout, image, x, y, width) {
   }
   const textX = x + 10;
   ctx.textAlign = 'left';
-  ctx.font = '600 11px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  ctx.font = exportFont(11, 600);
   ctx.fillStyle = COLORS.accent;
   ctx.fillText(layout.domain, textX, top + 11, layout.textWidth);
   top += 18;
-  ctx.font = '600 15px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  ctx.font = exportFont(15, 600);
   ctx.fillStyle = COLORS.text;
   for (const line of layout.titleLines) {
     ctx.fillText(line, textX, top + 15, layout.textWidth);
@@ -1055,7 +1041,7 @@ function drawLinkCardPanel(ctx, layout, image, x, y, width) {
   }
   if (layout.descLines.length) {
     top += 4;
-    ctx.font = '13px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+    ctx.font = exportFont(13);
     ctx.fillStyle = COLORS.text2;
     for (const line of layout.descLines) {
       ctx.fillText(line, textX, top + 13, layout.textWidth);
@@ -1075,9 +1061,9 @@ function measureLinkCard(ctx, card, width, hasImage = Boolean(card?.image)) {
   const thumbHeight = 84;
   const textWidth = player ? innerWidth : innerWidth - (image ? thumbWidth + 8 : 0);
   const domain = linkCardDomain(card);
-  ctx.font = '600 15px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  ctx.font = exportFont(15, 600);
   const titleLines = card?.title ? wrapText(ctx, card.title, textWidth).slice(0, 2) : [];
-  ctx.font = '13px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  ctx.font = exportFont(13);
   let descLines = card?.description ? wrapText(ctx, card.description, textWidth) : [];
   if (descLines.length > 2) {
     descLines = descLines.slice(0, 2);
@@ -1123,6 +1109,68 @@ function drawXIcon(ctx, type, x, y, size, color) {
     for (const d of paths) ctx.fill(new Path2D(d));
   }
   ctx.restore();
+}
+
+function measureFooterText(ctx, text) {
+  const { width, actualBoundingBoxLeft, actualBoundingBoxRight } = ctx.measureText(text);
+  const offset = Math.max(0, actualBoundingBoxLeft);
+  return { text, offset, width: offset + Math.max(width, actualBoundingBoxRight) };
+}
+
+function measureExportFooter(ctx, tweet, width, compact = false) {
+  const font = exportFont(compact ? 11 : 14, 500);
+  const iconSize = compact ? 12 : 16;
+  const iconGap = compact ? 5 : 6;
+  const lineHeight = compact ? 18 : 22;
+  const preferredGap = compact ? 14 : 20;
+  const minGap = 12;
+  ctx.font = font;
+  ctx.textAlign = 'left';
+  const date = measureFooterText(ctx, formatDate(tweet.createdAt));
+  const items = [
+    ['heart', tweet.likes], ['retweet', tweet.retweets], ['reply', tweet.replies],
+    ['views', tweet.views], ['bookmark', tweet.bookmarks],
+  ].map(([type, value]) => {
+    const label = measureFooterText(ctx, formatCount(value));
+    const size = type === 'retweet' ? iconSize * 1.15 : iconSize;
+    return { type, label, size, width: size + iconGap + label.width };
+  });
+  const itemsWidth = items.reduce((total, item) => total + item.width, 0);
+  const contentWidth = itemsWidth + (date.text ? minGap + date.width : 0);
+  const gaps = items.length - 1;
+  const gap = contentWidth + preferredGap * gaps <= width ? preferredGap : minGap;
+  const dateOnOwnRow = date.text && contentWidth + minGap * gaps > width;
+  let end = 0;
+  let row = 0;
+  for (const item of items) {
+    if (end && end + gap + item.width > width) {
+      row++;
+      end = 0;
+    }
+    item.x = end ? end + gap : 0;
+    item.y = row * lineHeight;
+    end = item.x + item.width;
+  }
+  if (dateOnOwnRow) row++;
+  date.x = width - date.width;
+  date.y = row * lineHeight;
+  return { font, iconGap, items, date, extraHeight: row * lineHeight };
+}
+
+function drawExportFooter(ctx, { font, iconGap, items, date }, x, baseline) {
+  ctx.font = font;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = COLORS.text2;
+  for (const { type, label, size, x: left, y } of items) {
+    const bottom = baseline + y;
+    const iconY = bottom - X_ICON_BOTTOM[type] * size / 24 + (type === 'reply' ? 1.5 : 0);
+    drawXIcon(ctx, type, x + left, iconY, size, COLORS.meta);
+    ctx.fillText(label.text, x + left + size + iconGap + label.offset, bottom);
+  }
+  if (date.text) {
+    ctx.fillStyle = COLORS.meta;
+    ctx.fillText(date.text, x + date.x + date.offset, baseline + date.y);
+  }
 }
 
 function iconSvg(type) {
@@ -1262,7 +1310,7 @@ function originalBlockHeight(lines, lineHeight, translated) {
 
 function drawTranslationBlock(ctx, lines, x, y, lineHeight, partial, bodyFont, bodyColor) {
   if (!lines.length) return y;
-  ctx.font = '600 11px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  ctx.font = exportFont(11, 600);
   ctx.fillStyle = partial ? COLORS.warn : COLORS.accent;
   ctx.fillText(partial ? '译文 · 可能不完整' : '译文', x, y + 17);
   if (bodyFont) ctx.font = bodyFont;
@@ -1274,7 +1322,7 @@ function drawOriginalBlock(ctx, lines, x, y, lineHeight, translated, bodyFont, b
   if (!lines.length) return y;
   if (translated) {
     y += 12;
-    ctx.font = '600 11px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+    ctx.font = exportFont(11, 600);
     ctx.fillStyle = COLORS.warn;
     ctx.fillText('原文', x, y + 17);
     y += labelBlockHeight;
@@ -1310,11 +1358,11 @@ function drawMediaBox(ctx, image, media, x, y, width, height, sensitive, contain
 function drawArticlePanel(ctx, layout, x, y, width) {
   drawPanel(ctx, x, y, width, layout.height);
   let top = y + 10;
-  ctx.font = '600 10px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  ctx.font = exportFont(10, 600);
   ctx.fillStyle = COLORS.meta;
   ctx.fillText('长文章', x + 10, top + 10);
   top += 15;
-  ctx.font = '600 15px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  ctx.font = exportFont(15, 600);
   ctx.fillStyle = COLORS.text;
   for (const line of layout.titleLines) {
     ctx.fillText(line, x + 10, top + 15, layout.textWidth);
@@ -1322,7 +1370,7 @@ function drawArticlePanel(ctx, layout, x, y, width) {
   }
   if (layout.descLines.length) {
     top += 4;
-    ctx.font = '13px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+    ctx.font = exportFont(13);
     ctx.fillStyle = COLORS.text2;
     for (const line of layout.descLines) {
       ctx.fillText(line, x + 10, top + 13, layout.textWidth);
@@ -1331,7 +1379,7 @@ function drawArticlePanel(ctx, layout, x, y, width) {
   }
   if (layout.source) {
     top += 8;
-    ctx.font = '600 11px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+    ctx.font = exportFont(11, 600);
     ctx.fillStyle = COLORS.accent;
     ctx.fillText(layout.source, x + 10, top + 11, layout.textWidth);
   }
@@ -1343,11 +1391,11 @@ function drawArticlePanel(ctx, layout, x, y, width) {
 function drawPollPanel(ctx, layout, x, y, width) {
   drawPanel(ctx, x, y, width, layout.height);
   let top = y + 10;
-  ctx.font = '600 12px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  ctx.font = exportFont(12, 600);
   ctx.fillStyle = COLORS.text;
   ctx.fillText(layout.title, x + 10, top + 12, width - 20);
   if (layout.status) {
-    ctx.font = '500 11px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+    ctx.font = exportFont(11, 500);
     ctx.fillStyle = COLORS.meta;
     ctx.textAlign = 'right';
     ctx.fillText(layout.status, x + width - 10, top + 12);
@@ -1367,10 +1415,10 @@ function drawPollPanel(ctx, layout, x, y, width) {
       ctx.fillRect(x + 10, top, (width - 20) * pct / 100, 14);
       ctx.restore();
     }
-    ctx.font = '500 13px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+    ctx.font = exportFont(13, 500);
     ctx.fillStyle = COLORS.text2;
     ctx.fillText(String(option.label ?? ''), x + 14, top + 11, width - 60);
-    ctx.font = '500 12px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+    ctx.font = exportFont(12, 500);
     ctx.textAlign = 'right';
     ctx.fillText(`${Math.round(pct)}%`, x + width - 14, top + 11);
     ctx.textAlign = 'left';
@@ -1381,11 +1429,11 @@ function drawPollPanel(ctx, layout, x, y, width) {
 function drawNotePanel(ctx, layout, x, y, width) {
   drawPanel(ctx, x, y, width, layout.height);
   let top = y + 10;
-  ctx.font = '600 10px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  ctx.font = exportFont(10, 600);
   ctx.fillStyle = COLORS.meta;
   ctx.fillText('社区笔记', x + 10, top + 10);
   top += 21;
-  ctx.font = '13px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  ctx.font = exportFont(13);
   ctx.fillStyle = COLORS.text2;
   for (const line of layout.lines) {
     ctx.fillText(line, x + 10, top + 13, width - 20);
@@ -1400,9 +1448,9 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
   const qrSize = 64;
   const lineMain = 25;
   const lineSub = 21;
-  const fontMain = '17px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
-  const fontSub = '14px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
-  const fontLabel = '600 11px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  const fontMain = exportFont(17);
+  const fontSub = exportFont(14);
+  const fontLabel = exportFont(11, 600);
 
   const chain = [];
   let parent = tweet.parent;
@@ -1545,15 +1593,14 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
     const linkLayout = card ? measureLinkCard(measure, card, parentInner, Boolean(pCardImage)) : null;
     const bodyHeight = originalBlockHeight(lines, lineSub, transLines.length > 0);
     const transHeight = translationBlockHeight(transLines, lineSub);
+    const footer = measureExportFooter(measure, item, parentInner, true);
     const cardHeight = 10 + 50 + bodyHeight + transHeight
-      + (pMediaH ? 8 + pMediaH : 0) + (linkLayout ? 8 + linkLayout.height : 0) + 8 + 22 + 10;
+      + (pMediaH ? 8 + pMediaH : 0) + (linkLayout ? 8 + linkLayout.height : 0) + 8 + 22 + footer.extraHeight + 10;
     chainData.push({
       label: `回复 ${chain.length - chainData.length}`,
       author: item.author ?? {}, avatar: pAvatar, lines, transLines,
       partial: translationIsPartial(item), mediaItem, mediaImage: pMediaImage, mediaH: pMediaH,
-      link: linkLayout, linkImage: pCardImage, height: cardHeight,
-      createdAt: item.createdAt ?? '', likes: item.likes ?? 0, retweets: item.retweets ?? 0,
-      replies: item.replies ?? 0, views: item.views ?? 0, bookmarks: item.bookmarks ?? 0,
+      link: linkLayout, linkImage: pCardImage, height: cardHeight, footer,
       sensitive: Boolean(item.possiblySensitive),
     });
   }
@@ -1604,9 +1651,9 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
     const coverHeight = 84;
     const hasCover = Boolean(articleCover);
     const textWidth = articleInner - (hasCover ? coverWidth + 8 : 0);
-    measure.font = '600 15px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+    measure.font = exportFont(15, 600);
     const titleLines = wrapText(measure, decodeEntities(article.title), textWidth).slice(0, 2);
-    measure.font = '13px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+    measure.font = exportFont(13);
     const preview = article.previewText ? decodeEntities(article.previewText) : '';
     let descLines = preview ? wrapText(measure, preview, textWidth) : [];
     if (descLines.length > 3) {
@@ -1639,7 +1686,7 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
   const noteText = String(tweet.communityNote?.text ?? '').trim();
   let noteLayout = null;
   if (noteText) {
-    measure.font = '13px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+    measure.font = exportFont(13);
     const lines = wrapText(measure, noteText, width - padding * 2 - 20).slice(0, 5);
     noteLayout = { lines, height: 10 + 21 + lines.length * 17 + 10 };
   }
@@ -1668,8 +1715,8 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
   const extrasTop = bodyEnd + 14;
   const extrasHeight = extras.reduce((sum, block, index) => sum + block.height + (index ? 12 : 0), 0);
   const footerDividerY = extrasHeight ? extrasTop + extrasHeight + 14 : bodyEnd + 14;
-  const statsHeight = 36;
-  const height = footerDividerY + statsHeight + padding - 4;
+  const footer = measureExportFooter(measure, tweet, mainTextW);
+  const height = footerDividerY + 36 + footer.extraHeight + padding - 4;
 
   const canvas = document.createElement('canvas');
   canvas.width = width * scale;
@@ -1686,7 +1733,7 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
   drawAvatar(ctx, avatar, tweet.author, padding, mainHeaderTop, avatarSize);
   const nameX = padding + avatarSize + 14;
   const nameY = mainHeaderTop + 24;
-  ctx.font = '600 17px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  ctx.font = exportFont(17, 600);
   ctx.fillStyle = COLORS.text;
   ctx.fillText(tweet.author?.name ?? '', nameX, nameY);
   let badgeX = nameX + ctx.measureText(tweet.author?.name ?? '').width + 6;
@@ -1696,9 +1743,9 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
     ctx.beginPath(); ctx.moveTo(badgeX + 4.2, badgeCy + 0.4); ctx.lineTo(badgeX + 7.2, badgeCy + 3.4); ctx.lineTo(badgeX + 12.4, badgeCy - 3);
     ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.7; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke();
   }
-  ctx.font = '14px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  ctx.font = exportFont(14);
   ctx.fillStyle = COLORS.meta;
-  drawHandleText(ctx, `@${tweet.author?.screenName ?? ''}`, nameX, nameY + 20, 14);
+  ctx.fillText(`@${tweet.author?.screenName ?? ''}`, nameX, nameY + 20);
   if (tweet.traceId) {
     ctx.font = fontLabel;
     ctx.fillStyle = COLORS.meta;
@@ -1759,23 +1806,7 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
       drawLinkCardPanel(ctx, context.link, context.linkImage, cx, cy, parentInner);
       cy += context.link.height;
     }
-    const statY = cy + 8;
-    let sx = cx;
-    ctx.font = '500 11px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
-    for (const [type, value] of [['heart', context.likes], ['retweet', context.retweets], ['reply', context.replies], ['views', context.views], ['bookmark', context.bookmarks]]) {
-      const label = formatStat(value);
-      drawXIcon(ctx, type, sx, statY, 12, COLORS.meta);
-      ctx.fillStyle = COLORS.text2;
-      ctx.fillText(label, sx + 17, statY + 10);
-      sx += 17 + ctx.measureText(label).width + 14;
-    }
-    const pDate = formatDate(context.createdAt);
-    if (pDate) {
-      ctx.fillStyle = COLORS.meta;
-      ctx.textAlign = 'right';
-      ctx.fillText(pDate, padding + parentWidth - 12, statY + 10);
-      ctx.textAlign = 'left';
-    }
+    drawExportFooter(ctx, context.footer, cx, cy + 18);
     parentY += context.height + 10;
   }
 
@@ -1789,7 +1820,7 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
         ctx.beginPath(); ctx.moveTo(padding + avatarSize / 2, previousBottom); ctx.lineTo(padding + avatarSize / 2, nodeY + 8); ctx.stroke();
       }
       drawAvatar(ctx, node.avatar, node.author, padding, nodeY, avatarSize);
-      ctx.font = '600 14px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+      ctx.font = exportFont(14, 600);
       ctx.fillStyle = COLORS.text;
       ctx.fillText(node.author?.name ?? '', quoteTextX, nodeY + 10, quoteTextW);
       ctx.font = fontLabel;
@@ -1798,9 +1829,9 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
       ctx.fillText(node.label, width - padding, nodeY + 10);
       ctx.textAlign = 'left';
       if (node.author?.screenName) {
-        ctx.font = '12px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+        ctx.font = exportFont(12);
         ctx.fillStyle = COLORS.meta;
-        drawHandleText(ctx, `@${node.author.screenName}`, quoteTextX, nodeY + 28, 12);
+        ctx.fillText(`@${node.author.screenName}`, quoteTextX, nodeY + 28);
       }
       ctx.font = fontSub;
       ctx.fillStyle = COLORS.text2;
@@ -1872,33 +1903,7 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
   ctx.lineWidth = 0.5;
   ctx.beginPath(); ctx.moveTo(padding, footerDividerY); ctx.lineTo(width - padding, footerDividerY); ctx.stroke();
 
-  const baseline = footerDividerY + 23;
-  const statsData = [['heart', tweet.likes], ['retweet', tweet.retweets], ['reply', tweet.replies], ['views', tweet.views ?? 0], ['bookmark', tweet.bookmarks]];
-  const iconSize = 16;
-  ctx.font = '500 14px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
-  const labels = statsData.map(([type, value]) => [type, formatStat(value), ctx.measureText(formatStat(value)).width]);
-  const dateText = formatDate(tweet.createdAt);
-  const dateWidth = dateText ? ctx.measureText(dateText).width : 0;
-  const naturalWidth = labels.reduce((sum, entry) => sum + iconSize + 6 + entry[2], 0)
-    + (dateText ? 12 + dateWidth : 0);
-  const spacing = naturalWidth + 20 * (labels.length - 1) > width - padding * 2 ? 12 : 20;
-  let sx = padding;
-  for (const [type, label, labelWidth] of labels) {
-    const iconBottom = X_ICON_BOTTOM[type] ?? 24;
-    const size = type === 'retweet' ? iconSize * 1.15 : iconSize;
-    let iconY = baseline - iconBottom * size / 24;
-    if (type === 'reply') iconY += 1.5;
-    drawXIcon(ctx, type, sx, iconY, size, COLORS.meta);
-    ctx.fillStyle = COLORS.text2;
-    ctx.fillText(label, sx + iconSize + 6, baseline);
-    sx += iconSize + 6 + labelWidth + spacing;
-  }
-  if (dateText) {
-    ctx.fillStyle = COLORS.meta;
-    ctx.textAlign = 'right';
-    ctx.fillText(dateText, width - padding, baseline);
-    ctx.textAlign = 'left';
-  }
+  drawExportFooter(ctx, footer, padding, footerDividerY + 23);
 
   const toBlob = (target) => new Promise((resolve, reject) => {
     target.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('生成图片失败'))), mime, quality);
