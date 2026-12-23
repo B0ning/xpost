@@ -288,6 +288,12 @@ registerFixture(tweetFixture(9410, {
   translation: '',
   lang: 'en',
 }));
+const mobilePasteId = '9800000000000000012';
+const mobilePasteUrl = `https://x.com/fixture/status/${mobilePasteId}?s=20&t=${'a'.repeat(185)}`;
+const mobilePasteSource = '第一行的原文保留 XPost 和 99%。\n第二行含英文 URL：https://example.com。\n\n第三段保留原有空行。';
+const mobilePasteTranslation = 'First translated line.\nSecond translated line.\n\nOriginal blank line stays.';
+registerFixture(tweetFixture(mobilePasteId, { text: mobilePasteSource, translation: mobilePasteTranslation }));
+
 const longName = 'VeryLongAuthorNameWithoutSpaces'.repeat(4);
 const veryLongText = `长文排版检查 ${'连续文字'.repeat(80)} https://example.com/${'path'.repeat(40)}\nSecond line for wrapping.`;
 registerFixture(tweetFixture(9407, {
@@ -338,22 +344,24 @@ function projectTranslationOnly(tweet) {
   projectTranslationOnly(tweet.quote);
 }
 
-async function preparePage(page) {
-  await page.addInitScript(() => {
+async function preparePage(page, { mockClipboard = true } = {}) {
+  await page.addInitScript((mockClipboard) => {
     window.__copied = null;
     window.__played = [];
-    try {
-      Object.defineProperty(navigator, 'clipboard', {
-        configurable: true,
-        value: { writeText: async (value) => { window.__copied = value; } },
-      });
-    } catch { /* ignore */ }
+    if (mockClipboard) {
+      try {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: async (value) => { window.__copied = value; } },
+        });
+      } catch { /* ignore */ }
+    }
     HTMLMediaElement.prototype.play = function playStub() {
       window.__played.push(this.src);
       this.dispatchEvent(new Event('play'));
       return Promise.resolve();
     };
-  });
+  }, mockClipboard);
   await page.route('**/api/img**', (route) => {
     const target = new URL(route.request().url()).searchParams.get('u') ?? '';
     let seed = 0;
@@ -622,6 +630,54 @@ try {
   }
   await mobile.screenshot({ path: path.join(shotDir, 'mobile-home.png'), fullPage: true });
   console.log('首页与 only-dark 语义 token/焦点环 OK');
+
+  // Use native paste and submit, not direct navigation to a result fixture.
+  await mobileContext.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: base });
+  const pastePage = await mobileContext.newPage();
+  await preparePage(pastePage, { mockClipboard: false });
+  await pastePage.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+  const pasteInput = pastePage.locator('#go-input');
+  await pasteInput.tap();
+  async function checkPastedText(value) {
+    await pastePage.evaluate((value) => navigator.clipboard.writeText(value), value);
+    await pastePage.keyboard.press(process.platform === 'darwin' ? 'Meta+v' : 'Control+v');
+    const layout = await pasteInput.evaluate((input, expected) => ({
+      sameText: input.value === expected,
+      widthOverflow: input.scrollWidth - input.clientWidth,
+      heightOverflow: input.scrollHeight - input.clientHeight,
+    }), value);
+    if (!layout.sameText || layout.widthOverflow > 1 || layout.heightOverflow > 1) {
+      throw new Error(`手机粘贴文字未完整显示：${JSON.stringify(layout)}`);
+    }
+    await assertNoOverflow(pastePage, '手机粘贴输入框');
+  }
+  await checkPastedText(mobilePasteUrl);
+  await pastePage.screenshot({ path: path.join(shotDir, 'mobile-home-pasted.png') });
+
+  // Shared text with a description must also remain visible and submit the link.
+  const sharedText = '这是一段需要自然换行的分享说明。'.repeat(6) + '\n' + mobilePasteUrl;
+  await pasteInput.selectText();
+  await checkPastedText(sharedText);
+  await pastePage.getByRole('button', { name: '解析', exact: true }).tap();
+  await pastePage.waitForURL(`${base}/fixture/status/${mobilePasteId}`);
+  await waitFixture(pastePage, mobilePasteId);
+  await assertNoOverflow(pastePage, '手机粘贴结果');
+  const pasteResult = await pastePage.evaluate(() =>
+    ['.card-main .text', '.card-main .translation-text'].map((selector) => {
+      const body = document.querySelector(selector);
+      const lines = [...body.children].map((line) => line.getBoundingClientRect());
+      return { text: body.textContent, gap: lines[1] && lines[1].top - lines[0].bottom,
+        blankHeight: lines[2]?.height, overflow: body.scrollWidth - body.clientWidth };
+    }));
+  for (const [index, expected] of [mobilePasteSource, mobilePasteTranslation].entries()) {
+    const result = pasteResult[index];
+    if (result.text !== expected || !(result.gap >= 7.5) || !(result.blankHeight >= 24) || result.overflow > 1) {
+      throw new Error(`手机粘贴结果的原文/译文排版异常：${JSON.stringify(pasteResult)}`);
+    }
+  }
+  await pastePage.screenshot({ path: path.join(shotDir, 'mobile-paste-result.png'), fullPage: true });
+  await pastePage.close();
+  console.log('手机剪贴板粘贴、长链接完整显示、原文与译文分段 OK');
 
   // ---- 1. 真实解析页：解析后二维码立即可见、标签、操作区、PC/手机布局 ----
   await desktop.goto(`${base}/alice/status/300`, { waitUntil: 'domcontentloaded' });

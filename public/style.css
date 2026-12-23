@@ -140,6 +140,7 @@ blockquote { margin: 0; }
   }
   .go-form:focus-within { border-color: transparent; box-shadow: none; }
   .go-form textarea {
+    flex: none;
     width: 100%;
     height: 160px;
     min-height: 160px;
@@ -152,7 +153,6 @@ blockquote { margin: 0; }
     line-height: 1.6;
     overflow-y: hidden;
     overflow-wrap: anywhere;
-    word-break: break-all;
   }
   .go-form textarea:focus {
     border-color: var(--primary);
@@ -502,6 +502,8 @@ blockquote { margin: 0; }
 .quote-nested-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .quote-nested-handle { font-size: 12px; }
 .quote-nested-text { margin-top: 4px; font-size: 13px; line-height: 19px; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.post-lines { white-space: normal; }
+.post-line { margin: 0; white-space: pre-wrap; }
 /* 标题与正文统一间距：对齐 Go card 的 translationLabelGap；无译文时不改变正文布局。 */
 .translation-label + .text,
 .translation-label + .quote-text,
@@ -621,6 +623,7 @@ blockquote { margin: 0; }
   .avatar { width: 48px; height: 48px; }
   .name { font-size: 17px; }
   .text, .translation-text { font-size: 16px; line-height: 25px; }
+  .post-line:not(.is-blank) + .post-line:not(.is-blank) { margin-block-start: 8px; }
   .media { gap: 4px; }
   .media--cols-3 { --media-cols: 2; }
   .qr-card { padding: 11px; gap: 11px; }

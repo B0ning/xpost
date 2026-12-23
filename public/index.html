@@ -15,7 +15,7 @@
     </header>
 
     <form id="go-form" class="go-form" autocomplete="off">
-      <textarea id="go-input" rows="1" inputmode="url" placeholder="https://x.com/..." required aria-label="推文或长文章链接"></textarea>
+      <textarea id="go-input" rows="1" inputmode="url" dir="ltr" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://x.com/..." required aria-label="推文或长文章链接"></textarea>
       <button class="btn btn-primary" type="submit">解析</button>
     </form>
   </main>
@@ -28,10 +28,10 @@
       goInput.style.removeProperty('height');
       goInput.style.removeProperty('overflow-y');
       if (!mobile.matches) return;
-      goInput.style.height = '160px';
-      const target = Math.min(goInput.scrollHeight + 2, Math.round(window.innerHeight * 0.45));
-      if (target > 160) goInput.style.height = target + 'px';
-      if (goInput.scrollHeight + 2 > target) goInput.style.overflowY = 'auto';
+      const required = goInput.scrollHeight + goInput.offsetHeight - goInput.clientHeight;
+      const cap = Math.max(goInput.offsetHeight, Math.round(window.innerHeight * 0.45));
+      goInput.style.height = `${Math.min(required, cap)}px`;
+      if (required > cap) goInput.style.overflowY = 'auto';
     }
 
     goInput.addEventListener('input', fitInput);
