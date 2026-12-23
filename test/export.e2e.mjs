@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { createCanvas } from '@napi-rs/canvas';
 import { startMockUpstream, getFreePort } from './mock-upstream.mjs';
+import { checkMobileExportTypography } from './export-typography.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 if (process.env.SKIP_E2E === '1') {
@@ -657,6 +658,7 @@ try {
     console.log('移动端独立原图横排 OK（390px）');
     console.log('移动端三图导出 OK（3 张全部加载）');
     console.log(`移动端 E2E OK（390×844，预览 ${Math.round(box.width)}×${Math.round(box.height)}）`);
+    await checkMobileExportTypography(mobile, base, path.join(repo, 'test-results', 'export-typography'));
   } finally {
     await mobile.close();
   }
