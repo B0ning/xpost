@@ -79,8 +79,7 @@ function qrMatrix(value) {
   return rows;
 }
 
-function renderQrCanvas(tweet) {
-  const url = tweetShareUrl(tweet);
+function renderQrCanvas(url) {
   if (!url) return null;
   let matrix;
   try {
@@ -95,6 +94,7 @@ function renderQrCanvas(tweet) {
   const canvas = h('canvas', {
     class: 'qr-canvas',
     role: 'img',
+    title: '扫码打开原帖',
     'aria-label': `原帖二维码：${url}`,
     'data-qr-url': url,
   });
@@ -111,20 +111,6 @@ function renderQrCanvas(tweet) {
     }
   }
   return canvas;
-}
-
-function renderQrCard(tweet) {
-  const url = tweetShareUrl(tweet);
-  const canvas = renderQrCanvas(tweet);
-  const display = String(url).replace(/^https?:\/\//, '');
-  return h('section', { class: 'qr-card', 'aria-label': '原帖二维码' },
-    canvas ? h('div', { class: 'qr-frame' }, canvas) : null,
-    h('div', { class: 'qr-info' },
-      h('div', { class: 'qr-title' }, '扫码打开原帖'),
-      display ? h('div', { class: 'qr-url muted small', title: url }, display) : null,
-      h('div', { class: 'qr-hint muted small' }, '手机扫描二维码或在浏览器打开'),
-    ),
-  );
 }
 
 function mediaSummaryText(items) {
@@ -2318,6 +2304,7 @@ function renderTweet(tweet, onExport) {
               h('div', { class: 'name' }, authorDisplayName(author), author.verified ? h('span', { class: 'verified', title: '已认证' }, '✔') : null),
               handle ? h('div', { class: 'handle muted' }, handle) : null,
             ),
+            renderQrCanvas(shareUrl),
           ),
           tweet.translationPending ? h('div', { class: 'pending muted small', role: 'status' }, '译文补全中…') : null,
           translationBlock(translation, translationIsPartial(tweet)),
@@ -2334,8 +2321,7 @@ function renderTweet(tweet, onExport) {
         ),
         trace,
       ),
-      h('aside', { class: 'side-rail', 'aria-label': '原帖信息与操作' },
-        renderQrCard(tweet),
+      h('aside', { class: 'side-rail', 'aria-label': '帖子操作' },
         h('div', { class: 'side-actions' }, exportBtn, originalLink, copyBtn),
       ),
     ),

@@ -1,4 +1,4 @@
-// 网页端审查 E2E：解析后常驻二维码、媒体完整展示、标签与 PC/手机响应式布局。
+// 网页端审查 E2E：帖内二维码、媒体完整展示、标签与 PC/手机响应式布局。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -426,13 +426,27 @@ async function waitFixture(page, id) {
   await page.waitForFunction((expected) => String(window.tweet?.id) === String(expected), id);
 }
 
-async function decodeCanvasQr(page, selector) {
-  return page.evaluate((sel) => {
-    const canvas = document.querySelector(sel);
+async function assertInlineQr(page, label, expectedUrl) {
+  const result = await page.evaluate(() => {
+    const canvas = document.querySelector('.card-main > .head > .qr-canvas');
     if (!canvas) return { missing: true };
-    const ctx = canvas.getContext('2d');
-    const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const code = window.jsQR?.(data, width, height, { inversionAttempts: 'attemptBoth' });
+    const header = canvas.parentElement;
+    const author = header.querySelector('.author');
+    const box = canvas.getBoundingClientRect();
+    const headerBox = header.getBoundingClientRect();
+    const topRight = Math.abs(box.top - headerBox.top) < 1 && Math.abs(box.right - headerBox.right) < 1;
+    const authorClear = box.left >= author.getBoundingClientRect().right && author.scrollWidth <= author.clientWidth + 1;
+    const count = document.querySelectorAll('.qr-canvas').length;
+    if (box.width < 80 || Math.abs(box.width - box.height) > 1) return { size: [box.width, box.height] };
+
+    // Decode at the displayed size, not only from the larger backing bitmap.
+    const displayed = document.createElement('canvas');
+    displayed.width = displayed.height = Math.round(box.width);
+    const ctx = displayed.getContext('2d');
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(canvas, 0, 0, displayed.width, displayed.height);
+    const { data, width, height } = ctx.getImageData(0, 0, displayed.width, displayed.height);
+    const text = window.jsQR(data, width, height, { inversionAttempts: 'attemptBoth' })?.data;
     let dark = 0;
     let light = 0;
     for (let i = 0; i < data.length; i += 4) {
@@ -441,16 +455,15 @@ async function decodeCanvasQr(page, selector) {
       else if (value > 700) light += 1;
     }
     return {
-      text: code?.data ?? null,
-      width,
-      height,
-      darkRatio: dark / (width * height),
-      lightRatio: light / (width * height),
-      corner: [data[0], data[1], data[2]],
-      cssWidth: canvas.getBoundingClientRect().width,
-      cssHeight: canvas.getBoundingClientRect().height,
+      text, count, topRight, authorClear,
+      darkRatio: dark / (width * height), lightRatio: light / (width * height),
+      darkCorner: data[0] < 30 && data[1] < 30 && data[2] < 30,
     };
-  }, selector);
+  });
+  if (result.count !== 1 || !result.topRight || !result.authorClear || result.text !== expectedUrl ||
+      !result.darkCorner || result.darkRatio < 0.35 || result.lightRatio < 0.08) {
+    throw new Error(`${label}帖内二维码位置、可扫码性或配色异常：${JSON.stringify(result)}`);
+  }
 }
 
 async function assertNoOverflow(page, label) {
@@ -463,7 +476,6 @@ async function assertOnlyDarkTheme(page, label) {
     const root = getComputedStyle(document.documentElement);
     const body = getComputedStyle(document.body);
     const card = document.querySelector('.card-main, .iv-body.card, .player-shell');
-    const qr = document.querySelector('.qr-card');
     const button = document.querySelector('.btn');
     const tokens = {};
     for (const name of [
@@ -482,7 +494,6 @@ async function assertOnlyDarkTheme(page, label) {
       metaScheme: document.querySelector('meta[name="color-scheme"]')?.content ?? '',
       tokens,
       cardBg: card ? getComputedStyle(card).backgroundColor : '',
-      qrBg: qr ? getComputedStyle(qr).backgroundColor : '',
       buttonBg: button ? getComputedStyle(button).backgroundColor : '',
       toggleCount: document.querySelectorAll('[data-theme-toggle], .theme-toggle, #theme-toggle').length,
       lightControlCount: [...document.querySelectorAll('button, a, label')].filter((node) => /浅色|深色模式|主题切换/.test(node.textContent ?? '')).length,
@@ -520,7 +531,7 @@ async function assertOnlyDarkTheme(page, label) {
   if (theme.bodyBg !== 'rgb(10, 10, 11)' || theme.bodyColor !== 'rgb(245, 245, 246)') {
     throw new Error(`${label} 页面背景/文本异常：${JSON.stringify(theme)}`);
   }
-  if (theme.cardBg === 'rgb(0, 0, 0)' || (theme.qrBg && (theme.qrBg === 'rgb(0, 0, 0)' || theme.qrBg === theme.bodyBg))) {
+  if (theme.cardBg === 'rgb(0, 0, 0)') {
     throw new Error(`${label} 卡片层级未区分纯黑：${JSON.stringify(theme)}`);
   }
   if (theme.buttonBg === 'rgb(0, 0, 0)') {
@@ -686,23 +697,17 @@ try {
   await pastePage.close();
   console.log('手机剪贴板粘贴、链接完整、普通字符字体、原文与译文分段 OK');
 
-  // ---- 1. 真实解析页：解析后二维码立即可见、标签、操作区、PC/手机布局 ----
+  // ---- 1. 真实解析页：帖内二维码、标签、操作区、PC/手机布局 ----
+  const rootUrl = 'https://x.com/alice/status/300';
   await desktop.goto(`${base}/alice/status/300`, { waitUntil: 'domcontentloaded' });
   await waitTweet(desktop);
   await desktop.waitForFunction(() => window.tweet?.translation && window.tweet?.parent?.parent?.id === '98');
-  await desktop.waitForSelector('.qr-canvas');
   await assertOnlyDarkTheme(desktop, '桌面解析页');
   if (await desktop.locator('.export-overlay').count()) throw new Error('未点击导出却出现了导出预览');
-  const desktopQr = await decodeCanvasQr(desktop, '.qr-canvas');
-  if (!desktopQr.text?.includes('/alice/status/300')) throw new Error(`桌面二维码解码失败：${JSON.stringify(desktopQr)}`);
-  if (desktopQr.darkRatio < 0.35 || desktopQr.lightRatio < 0.08) {
-    throw new Error(`桌面二维码不是深底浅色模块：${JSON.stringify(desktopQr)}`);
-  }
-  if (desktopQr.corner.some((value) => value > 30)) throw new Error(`桌面二维码存在浅色底板：${JSON.stringify(desktopQr)}`);
+  await assertInlineQr(desktop, '桌面', rootUrl);
   const desktopLayout = await desktop.evaluate(() => {
     const main = document.querySelector('.main-col').getBoundingClientRect();
     const rail = document.querySelector('.side-rail').getBoundingClientRect();
-    const qr = document.querySelector('.qr-card').getBoundingClientRect();
     const labels = [...document.querySelectorAll('.translation-label')].map((node) => node.textContent);
     const labelColors = {
       original: getComputedStyle(document.querySelector('.original-label')).color,
@@ -715,21 +720,18 @@ try {
     return {
       mainRight: main.right, railLeft: rail.left, railTop: rail.top,
       railPosition,
-      qrVisible: qr.top >= 0 && qr.bottom <= window.innerHeight && qr.width > 100,
       labels, labelColors, parents,
       quoteTag: document.querySelector('.quote-tag')?.textContent,
       quoteLabels,
       stats,
       date: document.querySelector('.stat-date')?.textContent,
-      qrTitle: document.querySelector('.qr-title')?.textContent,
       trace: document.querySelector('.card-trace')?.textContent ?? '',
     };
   });
   if (!(desktopLayout.railLeft > desktopLayout.mainRight)) throw new Error(`桌面双栏未生效：${JSON.stringify(desktopLayout)}`);
   if (desktopLayout.railPosition !== 'sticky' || desktopLayout.railTop < 0 || desktopLayout.railTop > 120) {
-    throw new Error(`桌面二维码侧栏未吸顶常驻：${JSON.stringify(desktopLayout)}`);
+    throw new Error(`桌面操作侧栏未吸顶：${JSON.stringify(desktopLayout)}`);
   }
-  if (!desktopLayout.qrVisible) throw new Error('桌面二维码不在首屏可见范围');
   if (desktopLayout.labels.indexOf('译文') < 0 || desktopLayout.labels.indexOf('原文') < 0 ||
       desktopLayout.labels.indexOf('译文') > desktopLayout.labels.indexOf('原文')) {
     throw new Error(`桌面译文/原文标签顺序异常：${JSON.stringify(desktopLayout.labels)}`);
@@ -746,21 +748,22 @@ try {
   if (desktopLayout.stats.length < 5 || !desktopLayout.stats.some((label) => label?.startsWith('喜欢'))) {
     throw new Error(`统计 meta 标签异常：${JSON.stringify(desktopLayout.stats)}`);
   }
-  if (!desktopLayout.date || desktopLayout.qrTitle !== '扫码打开原帖') {
-    throw new Error(`meta/二维码标签异常：${JSON.stringify(desktopLayout)}`);
+  if (!desktopLayout.date) {
+    throw new Error(`统计时间缺失：${JSON.stringify(desktopLayout)}`);
   }
   await assertTranslationLabelGaps(desktop, '桌面');
 
   await desktop.evaluate(() => scrollTo(0, 700));
   await desktop.waitForTimeout(100);
-  const stickyBox = await desktop.locator('.qr-card').boundingBox();
+  const stickyBox = await desktop.locator('.side-rail').boundingBox();
   if (!stickyBox || stickyBox.y < 0 || stickyBox.y > 90) {
-    throw new Error(`桌面滚动后二维码未常驻可见：${JSON.stringify(stickyBox)}`);
+    throw new Error(`桌面滚动后操作侧栏未吸顶：${JSON.stringify(stickyBox)}`);
   }
   await desktop.evaluate(() => scrollTo(0, 0));
   const originalHref = await desktop.locator('.side-actions a.fab').getAttribute('href');
   if (originalHref !== 'https://x.com/alice/status/300') throw new Error(`查看原帖链接异常：${originalHref}`);
   await desktop.screenshot({ path: path.join(shotDir, 'desktop-300-qr-labels-actions.png'), fullPage: true });
+  await desktop.locator('.card-main > .head').screenshot({ path: path.join(shotDir, 'desktop-inline-qr.png') });
   await desktop.locator('.js-copy').click();
   await desktop.waitForFunction(() => window.__copied);
   const copied = await desktop.evaluate(() => ({
@@ -779,25 +782,20 @@ try {
   await desktop.locator('.export-overlay .viewer-close').click();
   await desktop.waitForSelector('.export-overlay', { state: 'detached' });
   if (!(await desktop.locator('.qr-canvas').isVisible())) throw new Error('关闭导出预览后二维码消失');
-  console.log('PC 解析页：二维码、标签、操作区与双栏布局 OK');
+  console.log('PC 解析页：帖内二维码、标签、操作侧栏 OK');
 
   await mobile.goto(`${base}/alice/status/300`, { waitUntil: 'domcontentloaded' });
   await waitTweet(mobile);
   await mobile.waitForFunction(() => window.tweet?.translation && window.tweet?.parent?.parent?.id === '98');
-  await mobile.waitForSelector('.qr-canvas');
   await assertNoOverflow(mobile, '手机 status/300');
   await assertTranslationLabelGaps(mobile, '手机');
-  const mobileQr = await decodeCanvasQr(mobile, '.qr-canvas');
-  if (!mobileQr.text?.includes('/alice/status/300')) throw new Error(`手机二维码解码失败：${JSON.stringify(mobileQr)}`);
+  await assertInlineQr(mobile, '手机', rootUrl);
   const mobileLayout = await mobile.evaluate(() => {
-    const qr = document.querySelector('.qr-card').getBoundingClientRect();
-    const main = document.querySelector('.card-main').getBoundingClientRect();
     const actions = document.querySelector('.side-actions');
     const fab = document.querySelector('.fab');
     const fabBox = fab.getBoundingClientRect();
     const chips = [...document.querySelectorAll('.view-chip')].map((node) => node.getBoundingClientRect().height);
     return {
-      qrTop: qr.top, qrBottom: qr.bottom, mainTop: main.top,
       actionsPosition: getComputedStyle(actions).position,
       fabBox: { y: fabBox.y, height: fabBox.height, bottom: fabBox.bottom },
       chipMinHeight: Math.min(...chips),
@@ -805,9 +803,6 @@ try {
       viewportHeight: window.innerHeight,
     };
   });
-  if (!(mobileLayout.qrTop >= 0 && mobileLayout.qrTop < 500 && mobileLayout.qrBottom < mobileLayout.mainTop)) {
-    throw new Error(`手机二维码未在正文前直接显示：${JSON.stringify(mobileLayout)}`);
-  }
   if (mobileLayout.actionsPosition !== 'fixed' || mobileLayout.fabBox.bottom > mobileLayout.viewportHeight + 0.5) {
     throw new Error(`手机操作栏未固定或超出视口：${JSON.stringify(mobileLayout)}`);
   }
@@ -822,6 +817,7 @@ try {
     throw new Error(`手机固定操作栏随滚动移动：${JSON.stringify({ fabBefore, fabAfter })}`);
   }
   await mobile.screenshot({ path: path.join(shotDir, 'mobile-300-qr-labels-actions.png'), fullPage: true });
+  await mobile.locator('.card-main > .head').screenshot({ path: path.join(shotDir, 'mobile-inline-qr.png') });
   await mobile.locator('.js-copy').click();
   await mobile.waitForFunction(() => window.__copied === 'https://x.com/alice/status/300');
   await mobile.locator('.js-export').click();
@@ -837,7 +833,7 @@ try {
   await mobile.locator('.export-overlay .viewer-close').click();
   await mobile.waitForSelector('.export-overlay', { state: 'detached' });
   await checkMobileExportSnapshot(mobileContext, base);
-  console.log('手机解析页：二维码前置、固定操作栏、触控目标与标签 OK');
+  console.log('手机解析页：帖内二维码、固定操作栏、触控目标与标签 OK');
 
   // ---- 2. 媒体数量与类型矩阵（桌面 + 手机） ----
   const photoCounts = [
@@ -1247,7 +1243,10 @@ try {
   await mobile.evaluate(() => document.getElementById('overflow-probe')?.remove());
   if (!probeCaught) throw new Error('assertNoOverflow 未能捕获真实横向溢出');
   await assertNoOverflow(mobile, '手机长文（移除探针后）');
-  console.log('手机长文/长用户名/多图/投票/社区笔记排版 OK');
+  await mobile.setViewportSize({ width: 320, height: 844 });
+  await assertInlineQr(mobile, '320px 手机长用户名', 'https://x.com/fixture/status/9407');
+  await assertNoOverflow(mobile, '320px 手机长用户名');
+  console.log('手机长文/长用户名/帖内二维码/多图/投票/社区笔记排版 OK');
 
   console.log('网页端审查 E2E 全部通过 ✅');
   console.log(`截图目录：${shotDir}`);

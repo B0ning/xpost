@@ -23,15 +23,15 @@
 ### 1.2 当前实现证据
 - Admin token/布局：`public/admin/providers.css`（only-dark 语义 token：`--bg/--surface-1..3/--border/--input-border/--focus-ring/--radius-*/--shadow-*`，保留 XPost 蓝；PC 双栏、`@media (max-width: 860px)` 手机单列/底部固定保存条/44px 触控）。
 - Admin 行为：`public/admin/providers.js`（`renderProviderEditor` 基本信息/连接/模型/高级分区、`renderModelField`/`fetchProviderModels` 模型拉取状态机、`renderProviderTestCard` 连接测试与内联连接反馈、保存/ETag/冲突与旧响应保护）。
-- 公网 token/布局：`public/style.css`（only-dark 语义 token：`#0A0A0B` 背景/分层表面/10%·16% 边框/XPost 蓝/状态色/elevation/focus-visible；PC 双栏 + sticky 侧栏/QR 卡、≤960px 单列、QR 前置、底部固定操作栏、44px 触控）；`public/tweet.html`、`public/index.html`（固定 `data-theme="dark"` / `color-scheme: only dark`）。
-- 公网功能/渲染入口：`public/tweet.js:79-126`（QR canvas/card）、`:2208`（`renderTweet`）、`:2357`（`boot`）、`:1923-1941`（quick/full 加载）；导出/媒体/查看器在 `tweet.js` 与 `style.css` 内。
+- 公网 token/布局：`public/style.css`（only-dark 语义 token：`#0A0A0B` 背景/分层表面/10%·16% 边框/XPost 蓝/状态色/elevation/focus-visible；原帖二维码位于主帖右上角，桌面操作栏吸顶、≤960px 单列且操作栏固定在底部，触控目标 ≥44px）；`public/tweet.html`、`public/index.html`（固定 `data-theme="dark"` / `color-scheme: only dark`）。
+- 公网功能/渲染入口：`public/tweet.js`（`renderTweet`、`renderQrCanvas`、`boot` 以及 quick/full 加载）；导出/媒体/查看器在 `tweet.js` 与 `style.css` 内。
 - 现有 E2E 契约：`test/admin-providers.e2e.mjs`（mock `/v1/chat/completions` 与 `/v1/models` 各场景、CRUD/ETag/冲突/整链/密钥只写/PC 手机布局/截图）；`test/web-review.e2e.mjs`（Go-backed `xpostd`，only-dark token、QR 暗底/标签颜色、PC/手机布局与触控）；`test/export.e2e.mjs` 为 Go 导出 E2E。
 
 ## 2. Owner 已定方向与设计原则
 
 1. **保留 XPost 蓝**（`--primary` 继续使用 XPost 蓝系），只引入 Read Frog 风格的**暗色语义 token/表面层级/elevation/状态色/焦点环**；不采用 Read Frog 的柠檬/矢车菊品牌色作为主色。
 2. **only-dark**：公网与 Admin 都不做浅色切换、不做系统主题切换、不引入 `.dark` 切换逻辑；`:root` 直接定义深色语义 token，保留 `color-scheme: only dark`。
-3. 保留所有现有功能与布局契约：QR 默认展示/可解码/深底浅色/无浅色底板；PC 双栏 + sticky 侧栏；手机单列 + QR 前置 + 底部固定操作栏 + ≥44px 触控；媒体完整展示；导出预览/下载；Admin PC 双栏/手机单列/底部保存条/ETag/冲突重载/只写密钥/整链测试/无公开入口。
+3. QR 默认在主帖右上角展示，桌面与手机一致，可解码且无浅色底板。保留桌面吸顶操作栏、手机底部固定操作栏和 ≥44px 触控目标、完整媒体及导出预览/下载；Admin PC 双栏/手机单列/底部保存条/ETag/冲突重载/只写密钥/整链测试/无公开入口。
 4. 不改变业务逻辑/接口；Admin 的模型拉取由 #46/#47 完成；公网改造不引入 React/Tailwind/外部 CDN，继续原生 HTML/CSS/JS。
 
 ## 3. 语义 Token 契约（only-dark）
@@ -84,13 +84,13 @@
 
 ### 5.1 范围与视觉
 - 页面：`public/index.html`、`public/tweet.html`、`public/player.html`、`public/style.css`、`public/tweet.js`（仅样式/渲染 class 相关）。
-- 用 §3 token 替换硬编码纯黑/边框/蓝的分散值：卡片/引用/父帖/链接卡/文章/投票/社区笔记/媒体 chip/视频遮罩/查看器/导出 overlay/二维码卡/操作按钮/输入框统一层级与 focus-visible。
+- 用 §3 token 替换硬编码纯黑/边框/蓝的分散值：卡片/引用/父帖/链接卡/文章/投票/社区笔记/媒体 chip/视频遮罩/查看器/导出 overlay/操作按钮/输入框统一层级与 focus-visible。
 - 借鉴 Read Frog：中性分层背景、10% 边框、状态色 tint、elevation、清晰 section 间距/按钮层级；**不照搬** extension options 的导航/表单结构；不加入浅色模式。
 - 保留 XPost 蓝作为链接/主操作/选中/翻译标签色；可调整中性表面和边框，但需保持既有语义标签顺序/可读对比。
-- 首页保留现有居中输入布局（手机输入区自动增高/完整显示链接/按钮独立居中）；解析页保留 PC 双栏/QR sticky/媒体完整展示/移动 QR 前置/底部固定操作栏/44px 触控；导出/查看器/二维码功能不变。
+- 首页保留现有居中输入布局（手机输入区自动增高/完整显示链接/按钮独立居中）；桌面和手机解析页在主帖内显示二维码，保留桌面吸顶操作栏、手机底部固定操作栏及 44px 触控目标。导出、查看器与媒体不变。
 
 ### 5.2 兼容与测试风险
-- 现有 E2E 精确断言：`test/web-review.e2e.mjs:478-520`（QR 暗底比例/无浅色底板、译文/原文标签顺序与颜色 `rgb(227,179,65)`/`rgb(29,155,240)`）、`:565-623`（手机 QR 位置/操作栏 fixed/触控 ≥44/导出 overlay）；改色/改布局必须**有意更新断言并保存新截图**，不能无说明放宽。
+- `test/web-review.e2e.mjs` 断言主帖右上角只有一个二维码且按显示尺寸可解码，验证暗底、译文/原文标签顺序与颜色、手机固定操作栏、≥44px 触控目标和导出预览；改色/改布局应更新对应断言及截图。
 - `test/web-review.e2e.mjs` 已迁移为构建并启动 Go `xpostd`（配合 `test/mock-upstream.mjs` 假上游）并校验 `/api/version` 构建号，验收对应当前生产实现。
 - 导出功能继续由 `test/export.e2e.mjs`（Go）覆盖；不改变导出卡逻辑（服务端卡/浏览器 Canvas 导出不在本 UI 改版范围）。
 - 截图更新：`test-results/web-review/desktop-300-qr-labels-actions.png`、`mobile-300-qr-labels-actions.png`、`desktop-media-9.png`、`mobile-media-9.png`（以及新增的首页/暗色 token 截图，若 E2E 生成）。
