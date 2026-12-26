@@ -2245,7 +2245,7 @@ func leadingPunctuation(value string) (string, string) {
 	for end < len(runes) {
 		switch runes[end] {
 		case '.', ',', ';', ':', '!', '?', '。', '，', '、', '；', '：', '！', '？',
-			'）', '】', '》', '…':
+			')', ']', '}', '）', '】', '》', '」', '』', '”', '’', '］', '｝', '〉', '〕', '〗', '〙', '〛', '…':
 			end++
 		default:
 			return string(runes[:end]), string(runes[end:])

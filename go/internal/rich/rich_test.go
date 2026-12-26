@@ -72,6 +72,18 @@ func TestBuildRichMessageStructure(t *testing.T) {
 	}
 }
 
+func TestBuildFoldSpacesUnitsWithoutChangingURLs(t *testing.T) {
+	tweet := sampleTweet()
+	tweet.Text = "有99%的人看https://x.test/中%25文?q=25℃以上&n=1"
+	tweet.Translation = "约3‰左右，转90°时"
+	html := BuildWithoutMedia(tweet, "https://xpost.test/api/card/123", "https://xpost.test")
+	_, fold, ok := strings.Cut(html, "<details>")
+	if !ok || !strings.Contains(fold, "<p>约 3‰ 左右，转 90° 时</p>") ||
+		!strings.Contains(fold, "<p>有 99% 的人看 https://x.test/中%25文?q=25℃以上&amp;n=1</p>") {
+		t.Fatalf("unexpected folded text: %s", html)
+	}
+}
+
 func TestBuildWithoutMedia(t *testing.T) {
 	html := BuildWithoutMedia(sampleTweet(), "https://xpost.test/api/card/123", "https://xpost.test")
 	if strings.Contains(html, "<video") || strings.Contains(html, "/api/img") {

@@ -6,72 +6,64 @@ package textutil
 import (
 	"strings"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/go-text/typesetting/segmenter"
 )
 
-// SpaceCJK inserts one space between a CJK ideograph/kana/hangul and an ASCII
-// letter or digit, in both directions. This is the rule popularised by
-// pangu.js: "中文English" reads as "中文 English" without touching punctuation,
-// URLs, or existing whitespace.
+// SpaceCJK separates CJK text from Latin words, numbers and units, without
+// changing punctuation, URL contents or existing whitespace.
 func SpaceCJK(value string) string {
-	if value == "" {
-		return ""
-	}
-	runes := []rune(value)
-	var protected []bool
-	if spans := findURLs(value); len(spans) > 0 {
-		protected = make([]bool, len(runes))
-		for _, span := range spans {
-			start := utf8.RuneCountInString(value[:span.start])
-			end := start + utf8.RuneCountInString(value[span.start:span.end])
-			for i := start; i < end && i < len(protected); i++ {
-				protected[i] = true
-			}
+	// Both range and findURLs use byte offsets. Copy the original slices
+	// verbatim and only insert spaces outside the URL spans.
+	spans := findURLs(value)
+	var out strings.Builder
+	var prev rune
+	start := 0
+	for i, r := range value {
+		if len(spans) > 0 && i >= spans[0].end {
+			spans = spans[1:]
 		}
-	}
-	out := make([]rune, 0, len(runes)+len(runes)/8)
-	for i, r := range runes {
-		if i > 0 {
-			prev := runes[i-1]
-			insideURL := protected != nil && protected[i-1] && protected[i]
-			if !insideURL && needsSpacing(prev, r) {
-				out = append(out, ' ')
-			}
+		// Combining marks belong to the preceding base character.
+		if unicode.IsMark(r) {
+			continue
 		}
-		out = append(out, r)
+		insideURL := len(spans) > 0 && i > spans[0].start
+		if !insideURL && NeedsCJKSpacing(prev, r) {
+			out.WriteString(value[start:i])
+			out.WriteByte(' ')
+			start = i
+		}
+		prev = r
 	}
-	return string(out)
+	if start == 0 {
+		return value
+	}
+	out.WriteString(value[start:])
+	return out.String()
 }
 
 // NeedsCJKSpacing reports whether SpaceCJK inserts a space between left and
 // right. Callers that restore URL placeholders use it to keep document
 // boundaries spaced without inserting bytes inside a URL.
 func NeedsCJKSpacing(left, right rune) bool {
-	return needsSpacing(left, right)
+	return isIdeograph(left) && isSpacingToken(right, false) ||
+		isIdeograph(right) && isSpacingToken(left, true)
 }
 
-// needsSpacing reports whether a space belongs between two adjacent runes.
-func needsSpacing(left, right rune) bool {
-	if unicode.IsSpace(left) || unicode.IsSpace(right) {
-		return false
-	}
-	switch {
-	case isIdeograph(left) && isLatinOrDigit(right):
-		return true
-	case isLatinOrDigit(left) && isIdeograph(right):
-		return true
-	}
-	return false
-}
-
-func isLatinOrDigit(r rune) bool {
+// Keep in sync with public/tweet.js. Superscripts attach to the preceding
+// word, even when it is CJK, but need a space before the next CJK word.
+func isSpacingToken(r rune, allowSuffix bool) bool {
 	switch {
 	case r >= '0' && r <= '9', r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
 		return true
+	case strings.ContainsRune("®¹²³⁰ⁱ⁾ⁿ℠™", r), r >= '\u2074' && r <= '\u207c':
+		return allowSuffix
+	// Latin-1 letters and selected symbols, letterlike symbols (℃, ℉, №)
+	// and number forms (fractions, Roman numerals). Exclude NBSP and punctuation.
+	case r >= 'À' && r <= 'ÿ', r >= '\u2100' && r <= '\u218f':
+		return true
 	}
-	return false
+	return strings.ContainsRune("$%％‰‱¢£¤¥￥€©ª¬°±µº¼½¾μΩ", r)
 }
 
 // isIdeograph covers Han, kana, and hangul: the scripts written without spaces

@@ -75,6 +75,14 @@ func TestCardURLKeepsSentencePunctuation(t *testing.T) {
 	}
 }
 
+func TestCardSpacesProseAfterQuotedURL(t *testing.T) {
+	const url = "https://x.test/中%25文?q=99%25人&n=(1)"
+	lines := cardRenderer(t).wrapParagraphs("看「"+url+"」有99%的人", 1008, 34, 500)
+	if got := strings.Join(lineTexts(lines), "\n"); !strings.HasSuffix(got, url+"」\n有 99% 的人") {
+		t.Fatalf("quoted URL and following text = %q", got)
+	}
+}
+
 // lineTexts flattens a laid-out block for string assertions; cardLine carries
 // the paragraph gap, which the text checks do not care about.
 func lineTexts(lines []cardLine) []string {
@@ -276,7 +284,7 @@ func TestCardTranslationBeforeOriginal(t *testing.T) {
 func TestCardSkipsTranslationThatOnlyDiffersByCJKSpacing(t *testing.T) {
 	r := cardRenderer(t)
 	tweet := &model.Tweet{
-		ID: "1", Text: "用React开发", Translation: "用 React 开发",
+		ID: "1", Text: "用React开发，覆盖99%的人", Translation: "用 React 开发，覆盖 99% 的人",
 		Author: model.Author{Name: "A", ScreenName: "a"},
 	}
 	node := &cardNode{tweet: tweet, fontSize: bodySizeSub, lineHeight: bodyLineSub}
@@ -285,7 +293,7 @@ func TestCardSkipsTranslationThatOnlyDiffersByCJKSpacing(t *testing.T) {
 	if len(blocks) != 1 || blocks[0].label != "" {
 		t.Fatalf("spacing-only translation should not add a block: %#v", blocks)
 	}
-	if got := strings.Join(lineTexts(blocks[0].lines), "\n"); got != "用 React 开发" {
+	if got := strings.Join(lineTexts(blocks[0].lines), "\n"); got != tweet.Translation {
 		t.Fatalf("card body = %q", got)
 	}
 }
