@@ -377,6 +377,7 @@ func projectTweetTranslation(tweet *model.Tweet) {
 	translated := strings.TrimSpace(tweet.Translation)
 	tweet.Translation = ""
 	tweet.TranslationPending = false
+	tweet.TranslationFailed = false
 	switch {
 	case original == "":
 		// An empty source body has nothing to translate; in particular a
@@ -590,6 +591,7 @@ func (s *Service) buildFull(parent context.Context, id string, parentDepth int, 
 				tweet.Translation = translation
 				trace.Log(ctx, "translate", "main ok runes=%d", len([]rune(translation)))
 			} else {
+				tweet.TranslationFailed = true
 				partial.Store(true)
 				metrics.IncTranslateFailure(metrics.TranslateTweet, metrics.ReasonForError(ctx, err))
 				trace.Log(ctx, "translate", "main failed: %v", err)
@@ -660,8 +662,11 @@ func (s *Service) translateQuoteTree(ctx context.Context, tweet *model.Tweet) bo
 		if s.cfg.Translator != nil && cursor.Text != "" && cursor.Translation == "" && translate.ShouldTranslate(cursor.Text, cursor.Lang) {
 			if translation, err := s.cfg.Translator.Translate(ctx, cursor.Text); err == nil {
 				cursor.Translation = translation
+				trace.Log(ctx, "translate", "quote ok depth=%d runes=%d", level+1, len([]rune(translation)))
 			} else {
+				cursor.TranslationFailed = true
 				metrics.IncTranslateFailure(metrics.TranslateQuote, metrics.ReasonForError(ctx, err))
+				trace.Log(ctx, "translate", "quote failed depth=%d: %v", level+1, err)
 				ok = false
 			}
 		}
