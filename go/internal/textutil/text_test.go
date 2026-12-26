@@ -15,6 +15,19 @@ func TestSpaceCJK(t *testing.T) {
 		"AI根本没有":        "AI 根本没有",
 		"2026年11月":      "2026 年 11 月",
 		"":              "",
+
+		"有99%的人":                     "有 99% 的人",
+		"气温25℃以上或77℉以下":              "气温 25℃ 以上或 77℉ 以下",
+		"约3‰左右，转90°时":                "约 3‰ 左右，转 90° 时",
+		"涨幅1.5％或2‱左右":                "涨幅 1.5％ 或 2‱ 左右",
+		"面积20m²以上，体积3m³以内":           "面积 20m² 以上，体积 3m³ 以内",
+		"中文²注和品牌™版、商标®权":             "中文² 注和品牌™ 版、商标® 权",
+		"版本Ⅳ和½杯café咖啡":               "版本 Ⅳ 和 ½ 杯 café 咖啡",
+		"编号№3和±5°C误差":                "编号 №3 和 ±5°C 误差",
+		"長さ5µm以上、온도25℃이상":            "長さ 5µm 以上、온도 25℃ 이상",
+		"普通e\u0301中文1️⃣个人":           "普通 e\u0301 中文 1️⃣ 个人",
+		"已有  99%\t的人\r\n25℃\u00a0以上": "已有  99%\t的人\r\n25℃\u00a0以上",
+		"中文·标点（99%），90°。":            "中文·标点（99%），90°。",
 	}
 	for input, want := range cases {
 		if got := SpaceCJK(input); got != want {
@@ -38,6 +51,11 @@ func TestSpaceCJKPreservesURLs(t *testing.T) {
 		"看https://example.com/上海2024?q=中文1。继续React": "看 https://example.com/上海2024?q=中文1。继续 React",
 		"(https://example.com/上海2024),":             "(https://example.com/上海2024),",
 		"路径 https://example.com/上海2024?q=中文1 结束":    "路径 https://example.com/上海2024?q=中文1 结束",
+
+		"看https://x.test/中%25文?q=99%25的人&n=25℃以上。占3‰左右": "看 https://x.test/中%25文?q=99%25的人&n=25℃以上。占 3‰ 左右",
+		"看HTTPS://x.test/中%25文\u00a0有99%的人":             "看 HTTPS://x.test/中%25文\u00a0有 99% 的人",
+		"(https://x.test/a_(中%25文))有99%的人":              "(https://x.test/a_(中%25文))有 99% 的人",
+		"看「https://x.test/中%25文」温度25℃以上":                "看「https://x.test/中%25文」温度 25℃ 以上",
 	}
 	for input, want := range cases {
 		if got := SpaceCJK(input); got != want {

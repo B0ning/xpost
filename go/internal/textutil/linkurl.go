@@ -137,6 +137,10 @@ type urlSpan struct {
 	end   int
 }
 
+func hasPrefixFold(value, prefix string) bool {
+	return len(value) >= len(prefix) && strings.EqualFold(value[:len(prefix)], prefix)
+}
+
 // findURLs lists the http(s) URLs in value, trailing punctuation excluded so
 // "see https://x.com/a." does not swallow the full stop. Japanese posts often
 // put a CJK stop right after the URL with no space, so the scan is rune-based.
@@ -146,7 +150,11 @@ type urlSpan struct {
 func findURLs(value string) []urlSpan {
 	var spans []urlSpan
 	for index := 0; index < len(value); index++ {
-		if !strings.HasPrefix(value[index:], "https://") && !strings.HasPrefix(value[index:], "http://") {
+		if value[index] != 'h' && value[index] != 'H' {
+			continue
+		}
+		rest := value[index:]
+		if !hasPrefixFold(rest, "https://") && !hasPrefixFold(rest, "http://") {
 			continue
 		}
 		end := index
@@ -202,10 +210,10 @@ func findURLs(value string) []urlSpan {
 // punctuation that Japanese and Chinese posts put directly after a link.
 func isURLStop(r rune) bool {
 	switch r {
-	case ' ', '\t', '\n', '\r', '<', '>', '"', '\'', '`', '。', '，', '、', '；', '：', '！', '？', '）', '】', '》', '」', '』', '”', '’', '］', '｝', '〉', '〕', '〗', '〙', '〛', '…':
+	case '<', '>', '"', '\'', '`', '。', '，', '、', '；', '：', '！', '？', '）', '】', '》', '」', '』', '”', '’', '］', '｝', '〉', '〕', '〗', '〙', '〛', '…':
 		return true
 	}
-	return false
+	return unicode.IsSpace(r)
 }
 
 // isURLPunctuation reports trailing characters that belong to the sentence, not

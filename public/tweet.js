@@ -213,7 +213,7 @@ function videoFilename(tweet) {
 
 function renderPostText(value, className, withLinks = false) {
   const text = value.replace(/\r\n?/g, '\n');
-  const contents = (line) => withLinks ? linkifyText(line) : line;
+  const contents = (line) => withLinks ? linkifyText(line) : spaceCJK(line);
   if (!text.includes('\n')) return h('div', { class: className }, contents(text));
   const body = h('div', { class: `${className} post-lines` });
   for (const [index, line] of text.split('\n').entries()) {
@@ -343,26 +343,18 @@ function displayUrl(value) {
 }
 
 function linkifyText(value) {
-  const text = String(value ?? '');
-  const nodes = [];
-  const regex = /https?:\/\/[^\s<>"'。，、；：！？）】》]+/g;
-  let last = 0;
-  for (const match of text.matchAll(regex)) {
-    const start = match.index ?? 0;
-    const url = match[0].replace(/[.,;:!?)\]}。，、；：！？）】》]+$/, '');
-    if (start > last) nodes.push(spaceCJK(text.slice(last, start)));
+  return spacedSegments(value).map((segment) => {
+    if (!segment.url) return segment.text;
+    const url = segment.text;
     const articleLink = /^https?:\/\/(?:x|twitter)\.com\/i\/article\/(\d+)/.exec(url);
-    nodes.push(h('a', {
+    return h('a', {
       class: 'url-token',
       href: articleLink ? `/i/article/${articleLink[1]}` : url,
       title: url,
       target: '_blank',
       rel: 'noreferrer noopener',
-    }, displayUrl(url)));
-    last = start + url.length;
-  }
-  if (last < text.length) nodes.push(spaceCJK(text.slice(last)));
-  return nodes;
+    }, displayUrl(url));
+  });
 }
 
 function linkCardDomain(card) {
@@ -426,18 +418,36 @@ function linkCardDuration(card) {
   return seconds > 0 ? formatDuration(seconds) : '';
 }
 
-/** Split one line into text and atomic URL segments, trailing punctuation excluded. */
+// Match textutil.findURLs: a closing bracket ends the URL only if it has
+// no matching opener inside the link (e.g. a wiki title or an IPv6 host).
+const URL_STOP_RE = /[\p{White_Space}<>"'`。，、；：！？）】》」』”’］｝〉〕〗〙〛…]/u;
+const URL_BRACKETS = { '(': ')', '[': ']', '{': '}' };
+
 function splitUrlSegments(value) {
   const text = String(value ?? '');
   const segments = [];
+  const scheme = /https?:\/\//gi;
   let last = 0;
-  for (const match of text.matchAll(/https?:\/\/[^\s<>"'。，、；：！？）】》]+/g)) {
-    const start = match.index ?? 0;
-    const token = match[0].replace(/[.,;:!?)\]}]+$/, '');
+  let match;
+  while ((match = scheme.exec(text))) {
+    const start = match.index;
+    const depth = { ')': 0, ']': 0, '}': 0 };
+    let end = scheme.lastIndex;
+    for (; end < text.length; end += 1) {
+      const char = text[end];
+      if (URL_STOP_RE.test(char)) break;
+      if (URL_BRACKETS[char]) depth[URL_BRACKETS[char]] += 1;
+      if (char in depth) {
+        if (!depth[char]) break;
+        depth[char] -= 1;
+      }
+    }
+    while (end > scheme.lastIndex && /[.,;:!?]/.test(text[end - 1])) end -= 1;
+    if (end === scheme.lastIndex) continue;
     if (start > last) segments.push({ text: text.slice(last, start) });
-    segments.push({ text: token, url: true });
-    if (token.length < match[0].length) segments.push({ text: match[0].slice(token.length) });
-    last = start + match[0].length;
+    segments.push({ text: text.slice(start, end), url: true });
+    last = end;
+    scheme.lastIndex = end;
   }
   if (last < text.length) segments.push({ text: text.slice(last) });
   return segments;
@@ -455,15 +465,14 @@ function stripLinkCardUrl(value, card) {
   const kept = [];
   for (const line of text.split('\n')) {
     let removed = false;
-    const next = line.replace(/https?:\/\/[^\s<>"'。，、；：！？）】》]+/g, (match) => {
-      const url = match.replace(/[.,;:!?)\]}]+$/, '');
-      if (linkKey(url) !== key) return match;
+    const next = splitUrlSegments(line).map(segment => {
+      if (!segment.url || linkKey(segment.text) !== key) return segment.text;
       removed = true;
-      return match.slice(url.length);
-    });
+      return '';
+    }).join('');
     if (!removed) { kept.push(line); continue; }
     const clean = next.replace(/[ \t]+/g, ' ').trim();
-    if (!clean || /^[.,;:!?。，、；：！？）】》…]+$/.test(clean)) continue;
+    if (!clean || /^[\p{P}\s]+$/u.test(clean)) continue;
     kept.push(clean);
   }
   return kept.join('\n');
@@ -618,11 +627,14 @@ function exportFont(size, weight = 400) {
   return `${weight} ${size}px ${exportFontFamily}`;
 }
 
-/** 中英文之间插入空格（pangu 规则）：不碰标点、URL 与已有空白。 */
-const CJK_RE = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]/;
-const LATIN_RE = /[0-9A-Za-z]/;
-// Han/kana/hangul only — CJK punctuation must not trigger spacing.
-const CJK_TEXT_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
+// Mirror internal/textutil: superscripts bind to the word on their left.
+const CJK_TEXT_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const SPACING_TOKEN_RE = /^[0-9A-Za-zÀ-ÿ$%％‰‱¢£¤¥￥€©ª¬°±µº¼½¾μΩ\u2100-\u218f]/u;
+const SUPERSCRIPT_RE = /^[®¹²³⁰ⁱ\u2074-\u207c⁾ⁿ℠™]/u;
+
+function isSpacingToken(char, allowSuffix) {
+  return SUPERSCRIPT_RE.test(char) ? allowSuffix : SPACING_TOKEN_RE.test(char);
+}
 
 let graphemeSegmenter = null;
 try {
@@ -638,21 +650,26 @@ function graphemes(value) {
   return Array.from(text);
 }
 
-function spaceCJK(value) {
-  const chars = graphemes(value);
-  let out = '';
-  for (let i = 0; i < chars.length; i += 1) {
-    const prev = chars[i - 1];
-    const cur = chars[i];
-    if (prev && cur && !/\s/.test(prev) && !/\s/.test(cur)) {
-      // Punctuation is excluded: "arXiv，" must never become "arXiv ，".
-      const prevIsText = CJK_TEXT_RE.test(prev);
-      const curIsText = CJK_TEXT_RE.test(cur);
-      if ((prevIsText && LATIN_RE.test(cur)) || (LATIN_RE.test(prev) && curIsText)) out += ' ';
+function spacedSegments(value) {
+  const segments = splitUrlSegments(value);
+  for (const [index, segment] of segments.entries()) {
+    if (segment.url) continue;
+    let out = '', prev = '';
+    for (const cur of graphemes(segment.text)) {
+      if ((CJK_TEXT_RE.test(prev) && isSpacingToken(cur, false)) ||
+          (CJK_TEXT_RE.test(cur) && isSpacingToken(prev, true))) out += ' ';
+      out += cur;
+      prev = cur;
     }
-    out += cur;
+    // The next token starts with the 'h' in http(s). Keep the gap outside the link.
+    if (segments[index + 1]?.url && CJK_TEXT_RE.test(prev)) out += ' ';
+    segment.text = out;
   }
-  return out;
+  return segments;
+}
+
+function spaceCJK(value) {
+  return spacedSegments(value).map(segment => segment.text).join('');
 }
 
 // 不允许出现在行首的标点，与不允许出现在行尾的标点（避头尾 / kinsoku）。
@@ -755,7 +772,8 @@ function fitUrl(ctx, raw, maxWidth) {
 function wrapBody(ctx, value, maxWidth) {
   const lines = [];
   let pendingGap = 0;
-  const text = spaceCJK(String(value ?? '').replace(/\r\n?/g, '\n'));
+  // wrapText spaces the prose after URLs have been isolated.
+  const text = String(value ?? '').replace(/\r\n?/g, '\n');
   for (const paragraph of text.split('\n')) {
     if (!paragraph.trim()) {
       if (lines.length) pendingGap = 8;
@@ -772,7 +790,7 @@ function wrapBody(ctx, value, maxWidth) {
       let rest = segment.text;
       if (previousUrl) {
         rest = rest.replace(/^[ \t]+/, '');
-        const punctuation = /^[.,;:!?。，、；：！？）】》…]+/.exec(rest);
+        const punctuation = /^[.,;:!?)\]}。，、；：！？）】》」』”’］｝〉〕〗〙〛…]+/.exec(rest);
         if (punctuation && lines.length) {
           lines[lines.length - 1].text += punctuation[0];
           rest = rest.slice(punctuation[0].length);
