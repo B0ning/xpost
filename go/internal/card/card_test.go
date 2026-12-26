@@ -290,6 +290,20 @@ func TestCardSkipsTranslationThatOnlyDiffersByCJKSpacing(t *testing.T) {
 	}
 }
 
+func TestCardMarksOnlyFailedTranslations(t *testing.T) {
+	tweet := &model.Tweet{Text: "English main post.", Lang: "en"}
+	node := &cardNode{tweet: tweet, lines: []cardLine{{text: tweet.Text}}}
+	if got := node.textBlocks()[0].label; got != "" {
+		t.Fatalf("unattempted translation grew a label: %q", got)
+	}
+	tweet.TranslationFailed = true
+	blocks := node.textBlocks()
+	if len(blocks) != 1 || !strings.Contains(blocks[0].label, model.TranslationUnavailable) ||
+		strings.Join(lineTexts(blocks[0].lines), "") != tweet.Text {
+		t.Fatalf("failed translation lost the original or its notice: %+v", blocks)
+	}
+}
+
 // Translation-only cards carry one body block: the translation, with no 原文
 // label and no original text behind it.
 func TestCardTranslationOnlyDropsOriginalBlock(t *testing.T) {

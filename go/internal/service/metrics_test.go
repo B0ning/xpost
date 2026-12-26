@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -11,6 +12,7 @@ import (
 
 	"xpost/internal/metrics"
 	"xpost/internal/model"
+	"xpost/internal/trace"
 	"xpost/internal/translate"
 	"xpost/internal/upstream"
 )
@@ -61,6 +63,22 @@ func TestServiceCountsTranslationFailures(t *testing.T) {
 	}
 	if got := metrics.TranslateFailureCount(metrics.TranslateTweet, metrics.ReasonError); got != beforeTweet+1 {
 		t.Fatalf("tweet translation failures = %d, want %d", got, beforeTweet+1)
+	}
+
+	beforeQuote := metrics.TranslateFailureCount(metrics.TranslateQuote, metrics.ReasonError)
+	traces := trace.NewStore(1, 32)
+	id := traces.Start()
+	quoted := &model.Tweet{Text: "English quote.", Lang: "en"}
+	main := &model.Tweet{Text: "中文主帖", Quote: &model.Tweet{Text: "中文引用", Quote: quoted}}
+	if svc.translateQuoteTree(traces.ToContext(t.Context(), id), main) ||
+		main.TranslationFailed || main.Quote.TranslationFailed || !quoted.TranslationFailed {
+		t.Fatal("only the nested quote should report a failed translation")
+	}
+	if got := metrics.TranslateFailureCount(metrics.TranslateQuote, metrics.ReasonError); got != beforeQuote+1 {
+		t.Fatalf("quote translation failures = %d, want %d", got, beforeQuote+1)
+	}
+	if events, _ := traces.Lookup(id); !bytes.Contains(events, []byte("quote failed depth=2")) {
+		t.Fatalf("missing quote failure in trace: %s", events)
 	}
 
 	beforeArticle := metrics.TranslateFailureCount(metrics.TranslateArticle, metrics.ReasonError)
