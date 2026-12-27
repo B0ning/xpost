@@ -104,10 +104,12 @@ function checkFooter(draws, counters, timestamp, mustWrap) {
   return { statBaselines: stats.map(s => s.y), timestampBaseline: date.y, timestampLeft: date.left };
 }
 
-export async function checkExportTypography(page, { handle, trace, body, counters, timestamp, wrap, parent }, output) {
+export async function checkExportTypography(page, { handle, trace, bodyLines, counters, timestamp, wrap, parent }, output) {
   const png = await openPreview(page);
   const inspect = (draws) => {
-    for (const text of [handle, trace, body].filter(Boolean)) checkText(draws.find(draw => draw.text === text), text);
+    for (const text of [handle, trace, ...bodyLines]) {
+      checkText(draws.find(draw => draw.text === text), text);
+    }
     if (parent) checkFooter(draws, parent.counters, parent.timestamp, parent.wrap);
     return checkFooter(draws, counters, timestamp, wrap);
   };
@@ -129,7 +131,16 @@ export async function checkMobileExportTypography(context, base, shotDir) {
     const keys = ['likes', 'retweets', 'replies', 'views', 'bookmarks'];
     const counts = values => Object.fromEntries(keys.map((key, index) => [key, values[index]]));
     const trace = 'ZND1TJBD';
-    const body = '普通数字 99%，XPost 123。';
+    const url = 'https://t.co/中%25文?q=99%25人&n=(1)';
+    const input = [
+      '普通数字99%的人，XPost 123。', '25℃以上，约3‰左右，转90°时。',
+      '品牌™版占5m²以上。', '版本Ⅳ和½杯café咖啡。', '已有  99%\u00a0的人。', url,
+    ].join('\n');
+    const lines = [
+      '普通数字 99% 的人，XPost 123。', '25℃ 以上，约 3‰ 左右，转 90° 时。',
+      '品牌™ 版占 5m² 以上。', '版本 Ⅳ 和 ½ 杯 café 咖啡。', '已有  99%\u00a0的人。', url,
+    ];
+    const body = lines.join('\n');
     const createdAt = '2026-12-23T13:50:59.000Z';
     const timestamp = '2026/12/23 21:50:59';
     const author = { name: '手机导出', screenName: 'fixture64' };
@@ -140,14 +151,18 @@ export async function checkMobileExportTypography(context, base, shotDir) {
       createdAt: '2026-12-22T13:50:59.000Z',
       ...counts([6789123400000000, 7891234500000000, 8912345600000000, 1234598700000000, 2345698700000000]),
     };
-    const fixtures = new Map([['91', { values: short }], ['92', { values: wide, parent }]]);
+    const fixtures = new Map([
+      ['91', { text: input, values: short }],
+      ['92', { text: body, values: wide, parent }],
+    ]);
     await page.route('**/api/tweet?**', route => {
       const postPath = new URL(route.request().url()).searchParams.get('url');
       const id = postPath?.split('/').at(-1);
       const fixture = fixtures.get(id);
       if (!fixture) return route.fallback();
       return route.fulfill({ json: {
-        id, url: `https://x.com${postPath}`, author, text: `${body}\n👩‍💻`, createdAt,
+        id, url: `https://x.com${postPath}`, author, text: `${fixture.text}\n👩‍💻`, createdAt,
+        translation: `看「${url}」有99%的人`,
         ...counts(fixture.values), parent: fixture.parent, media: [], standalone: !fixture.parent,
       }, headers: { 'x-trace-id': trace } });
     });
@@ -155,8 +170,13 @@ export async function checkMobileExportTypography(context, base, shotDir) {
     for (const [id, fixture] of fixtures) {
       await page.goto(`${base}/fixture64/status/${id}`, { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(id => window.tweet?.id === id, id);
+      const source = page.locator('.card-main .text');
+      assert.equal(await source.textContent(), `${body}\n👩‍💻`);
+      assert.equal(await source.locator('a').getAttribute('href'), url);
+      assert.equal(await page.locator('.card-main .translation-text').textContent(), `看「${url}」有 99% 的人`);
       await checkExportTypography(page, {
-        handle: '@fixture64', trace: `#${trace}`, body, timestamp, wrap: Boolean(fixture.parent),
+        handle: '@fixture64', trace: `#${trace}`, timestamp, wrap: Boolean(fixture.parent),
+        bodyLines: [`${url}」`, '有 99% 的人', ...lines],
         counters: fixture.parent ? ['1234567.8B', '2345678.9B', '3456789.1B', '4567891.2B', '5678912.3B'] : ['64', '2', '4', '2K', '8'],
         parent: fixture.parent && {
           counters: ['6789123.4B', '7891234.5B', '8912345.6B', '1234598.7B', '2345698.7B'],
