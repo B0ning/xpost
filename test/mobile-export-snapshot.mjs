@@ -55,9 +55,10 @@ async function checkExport(page, expected, jpeg = false) {
     return { qr, drawn, matches, saved };
   }, { expected, jpeg });
   assert.equal(result.qr, expected.url);
-  for (const text of [expected.text, expected.translation, expected.quote?.text, `#${expected.traceId}`].filter(Boolean)) {
+  for (const text of [expected.text, expected.translation, expected.quote?.text].filter(Boolean)) {
     assert.ok(result.drawn.includes(text), `预览缺少 ${text}: ${JSON.stringify(result.drawn)}`);
   }
+  assert.equal(result.drawn.includes(`#${expected.traceId}`), false, `预览不应绘制作者日志编号：#${expected.traceId}`);
   assert.ok(result.matches, '预览 PNG 与预期主帖快照不同');
   if (jpeg) {
     await page.selectOption('.export-format', 'image/jpeg');

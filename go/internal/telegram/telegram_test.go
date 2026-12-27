@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -2541,6 +2542,55 @@ func TestInlineTraceEventsDoNotLeakLinkOrComment(t *testing.T) {
 		if strings.Contains(event.Detail, "这句是评价") || strings.Contains(event.Detail, "x.com") {
 			t.Fatalf("trace leaked link/comment: %q", event.Detail)
 		}
+	}
+}
+
+func TestInlineUppercaseRefreshInvalidatesCachedTweet(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"status":{"id":"123456","url":"https://x.com/alice/status/123456","text":"hello world","lang":"en","author":{"name":"Alice","screen_name":"alice","avatar_url":""}}}`))
+	}))
+	t.Cleanup(upstreamServer.Close)
+	serviceUnderTest := service.New(service.Config{Upstream: upstream.New(upstream.Config{
+		FXBase: upstreamServer.URL, VXBase: upstreamServer.URL, FXFallback: upstreamServer.URL,
+		Timeout: time.Second, HTTPClient: upstreamServer.Client(),
+	})})
+	fake := &telegramFake{}
+	telegramServer := httptest.NewServer(http.HandlerFunc(fake.handler))
+	t.Cleanup(telegramServer.Close)
+	handler := New(Config{
+		Token: "abc", APIBase: telegramServer.URL, PublicBase: "https://xpost.test",
+		Client: telegramServer.Client(), Traces: trace.NewStore(20, 20),
+	}, serviceUnderTest)
+
+	query := "https://x.com/alice/status/123456"
+	resultIDs := make([]string, 0, 2)
+	for index, rawQuery := range []string{query, query + " -R"} {
+		queryID := fmt.Sprintf("q-refresh-%d", index)
+		if err := handler.Handle(context.Background(), map[string]any{"inline_query": map[string]any{
+			"id": queryID, "query": rawQuery,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		results, _ := fake.last("answerInlineQuery")["results"].([]any)
+		resultID := text(objectOf(results[0])["id"])
+		resultIDs = append(resultIDs, resultID)
+		if index == 1 && !strings.Contains(resultID, "-r.") {
+			t.Fatalf("uppercase -R result id = %q, want refresh suffix", resultID)
+		}
+		if err := handler.Handle(context.Background(), map[string]any{"chosen_inline_result": map[string]any{
+			"result_id": resultID, "query": rawQuery, "inline_message_id": fmt.Sprintf("im-refresh-%d", index),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if resultIDs[0] == resultIDs[1] {
+		t.Fatalf("refresh and default result ids collided: %#v", resultIDs)
+	}
+	if got := upstreamCalls.Load(); got != 2 {
+		t.Fatalf("upstream requests = %d, want 2 after -R invalidates the cached tweet", got)
 	}
 }
 

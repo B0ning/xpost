@@ -107,9 +107,10 @@ function checkFooter(draws, counters, timestamp, mustWrap) {
 export async function checkExportTypography(page, { handle, trace, bodyLines, counters, timestamp, wrap, parent }, output) {
   const png = await openPreview(page);
   const inspect = (draws) => {
-    for (const text of [handle, trace, ...bodyLines]) {
+    for (const text of [handle, ...bodyLines]) {
       checkText(draws.find(draw => draw.text === text), text);
     }
+    assert.equal(draws.some(draw => draw.text === trace), false, `Export includes author trace row: ${trace}`);
     if (parent) checkFooter(draws, parent.counters, parent.timestamp, parent.wrap);
     return checkFooter(draws, counters, timestamp, wrap);
   };
