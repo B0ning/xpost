@@ -727,7 +727,8 @@ try {
   await assertInlineQr(desktop, '桌面', rootUrl);
   const desktopLayout = await desktop.evaluate(() => {
     const main = document.querySelector('.main-col').getBoundingClientRect();
-    const rail = document.querySelector('.side-rail').getBoundingClientRect();
+    const railElement = document.querySelector('.side-rail');
+    const rail = railElement.getBoundingClientRect();
     const labels = [...document.querySelectorAll('.translation-label')].map((node) => node.textContent);
     const labelColors = {
       original: getComputedStyle(document.querySelector('.original-label')).color,
@@ -736,9 +737,21 @@ try {
     const parents = [...document.querySelectorAll('.card-parent .context-tag')].map((node) => node.textContent);
     const stats = [...document.querySelectorAll('.stats .stat')].map((node) => node.getAttribute('aria-label'));
     const quoteLabels = [...document.querySelectorAll('.quote-card .translation-label')].map((node) => node.textContent);
-    const railPosition = getComputedStyle(document.querySelector('.side-rail')).position;
+    const railPosition = getComputedStyle(railElement).position;
+    const trace = document.querySelector('.side-rail .card-trace');
+    const traceBox = trace?.getBoundingClientRect();
+    const railBox = railElement.getBoundingClientRect();
+    const viewActions = [...document.querySelectorAll('.view-chip')].map((node) => ({
+      label: node.getAttribute('aria-label'), text: node.textContent.trim(),
+    }));
     return {
       mainRight: main.right, railLeft: rail.left, railTop: rail.top,
+      traceBottomGap: traceBox ? railBox.bottom - traceBox.bottom : null,
+      viewActions,
+      exportButtons: document.querySelectorAll('.js-export').length,
+      exportLabel: document.querySelector('.js-export .action-label')?.textContent ?? '',
+      photoActions: [...document.querySelectorAll('.view-chip')].filter(node => node.textContent.includes('图片存档')).length,
+      toolbarInSidebar: Boolean(document.querySelector('.side-actions > .view-bar')),
       railPosition,
       labels, labelColors, parents,
       quoteTag: document.querySelector('.quote-tag')?.textContent,
@@ -751,6 +764,14 @@ try {
   if (!(desktopLayout.railLeft > desktopLayout.mainRight)) throw new Error(`桌面双栏未生效：${JSON.stringify(desktopLayout)}`);
   if (desktopLayout.railPosition !== 'sticky' || desktopLayout.railTop < 0 || desktopLayout.railTop > 120) {
     throw new Error(`桌面操作侧栏未吸顶：${JSON.stringify(desktopLayout)}`);
+  }
+  const expectedViewActions = ['无上文-F', '无引用-S', '仅译文-T', '重新解析-R'];
+  const expectedAccessibleActions = ['无上文（-F）', '无引用（-S）', '仅译文（-T）', '重新解析（-R）'];
+  if (JSON.stringify(desktopLayout.viewActions.map(action => action.text.replace(/\s+/g, ''))) !== JSON.stringify(expectedViewActions) ||
+      JSON.stringify(desktopLayout.viewActions.map(action => action.label)) !== JSON.stringify(expectedAccessibleActions) ||
+      desktopLayout.exportButtons !== 1 || desktopLayout.exportLabel !== '图片存档' || desktopLayout.photoActions !== 0 ||
+      !desktopLayout.toolbarInSidebar || desktopLayout.traceBottomGap === null || desktopLayout.traceBottomGap > 2) {
+    throw new Error(`桌面操作集或追踪编号位置异常：${JSON.stringify(desktopLayout)}`);
   }
   if (desktopLayout.labels.indexOf('译文') < 0 || desktopLayout.labels.indexOf('原文') < 0 ||
       desktopLayout.labels.indexOf('译文') > desktopLayout.labels.indexOf('原文')) {
@@ -776,8 +797,9 @@ try {
   await desktop.evaluate(() => scrollTo(0, 700));
   await desktop.waitForTimeout(100);
   const stickyBox = await desktop.locator('.side-rail').boundingBox();
-  if (!stickyBox || stickyBox.y < 0 || stickyBox.y > 90) {
-    throw new Error(`桌面滚动后操作侧栏未吸顶：${JSON.stringify(stickyBox)}`);
+  const stickyTraceBox = await desktop.locator('.side-rail .card-trace').boundingBox();
+  if (!stickyBox || !stickyTraceBox || stickyTraceBox.y < 0 || stickyTraceBox.bottom > 900) {
+    throw new Error(`桌面滚动后追踪编号未保持可见：${JSON.stringify({ stickyBox, stickyTraceBox })}`);
   }
   await desktop.evaluate(() => scrollTo(0, 0));
   await desktop.screenshot({ path: path.join(shotDir, 'desktop-300-qr-labels-actions.png'), fullPage: true });
@@ -817,6 +839,10 @@ try {
       actionsPosition: getComputedStyle(actions).position,
       fabBox: { y: fabBox.y, height: fabBox.height, bottom: fabBox.bottom },
       chipMinHeight: Math.min(...chips),
+      chipsInsideViewport: [...document.querySelectorAll('.view-chip')].every((node) => {
+        const box = node.getBoundingClientRect();
+        return box.left >= 0 && box.right <= window.innerWidth;
+      }),
       actionHeights: [...document.querySelectorAll('.side-actions .fab')].map((node) => node.getBoundingClientRect().height),
       viewportHeight: window.innerHeight,
     };
@@ -824,8 +850,8 @@ try {
   if (mobileLayout.actionsPosition !== 'fixed' || mobileLayout.fabBox.bottom > mobileLayout.viewportHeight + 0.5) {
     throw new Error(`手机操作栏未固定或超出视口：${JSON.stringify(mobileLayout)}`);
   }
-  if (mobileLayout.chipMinHeight < 44 || Math.min(...mobileLayout.actionHeights) < 44) {
-    throw new Error(`手机触控目标过小：${JSON.stringify(mobileLayout)}`);
+  if (mobileLayout.chipMinHeight < 44 || Math.min(...mobileLayout.actionHeights) < 44 || !mobileLayout.chipsInsideViewport) {
+    throw new Error(`手机触控目标过小或视图操作溢出：${JSON.stringify(mobileLayout)}`);
   }
   const fabBefore = await mobile.locator('.fab').first().boundingBox();
   await mobile.evaluate(() => scrollTo(0, document.body.scrollHeight));

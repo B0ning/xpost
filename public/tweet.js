@@ -2,7 +2,7 @@
 import qrcode from '/assets/qrcode.mjs';
 
 const state = { tweet: null, photos: [] };
-const WEB_POST_MARK_SIZE = 88;
+const POST_MARK_SIZE = 64;
 
 function decodeEntities(value) {
   const area = document.createElement('textarea');
@@ -95,7 +95,7 @@ function renderQrCanvas(url) {
   const total = matrix.length + quiet * 2;
   // For normal post URLs, paint whole modules at the displayed size instead
   // of resampling a larger bitmap into uneven modules at small viewports.
-  const size = Math.max(WEB_POST_MARK_SIZE, total);
+  const size = Math.max(POST_MARK_SIZE, total);
   const cell = Math.floor(size / total);
   const inset = Math.floor((size - matrix.length * cell) / 2);
   const canvas = h('canvas', {
@@ -108,8 +108,6 @@ function renderQrCanvas(url) {
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d');
-  ctx.fillStyle = COLORS.bg;
-  ctx.fillRect(0, 0, size, size);
   ctx.fillStyle = '#ffffff';
   for (let row = 0; row < matrix.length; row++) {
     for (let col = 0; col < matrix.length; col++) {
@@ -1455,8 +1453,8 @@ function drawNotePanel(ctx, layout, x, y, width) {
 async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, paginate = false, sliceHeight = 1600, scale = 3 } = {}) {
   const width = 540;
   const padding = 18;
-  const avatarSize = 56;
-  const qrSize = 64;
+  const qrSize = POST_MARK_SIZE;
+  const avatarSize = qrSize;
   const lineMain = 25;
   const lineSub = 21;
   const fontMain = exportFont(17);
@@ -1757,12 +1755,6 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
   ctx.font = exportFont(14);
   ctx.fillStyle = COLORS.meta;
   ctx.fillText(`@${tweet.author?.screenName ?? ''}`, nameX, nameY + 20);
-  if (tweet.traceId) {
-    ctx.font = fontLabel;
-    ctx.fillStyle = COLORS.meta;
-    ctx.fillText(`#${tweet.traceId}`, nameX, nameY + 38);
-  }
-
   let qrModules = [];
   try {
     qrModules = qrMatrix(tweetShareUrl(tweet));
@@ -1773,8 +1765,6 @@ async function renderImageUncached(tweet, { mime = 'image/png', quality = 0.94, 
   const qrY = mainHeaderTop;
   const qrQuiet = 2;
   const qrCell = qrSize / (qrModules.length + qrQuiet * 2);
-  ctx.fillStyle = COLORS.bg;
-  ctx.fillRect(qrX, qrY, qrSize, qrSize);
   ctx.fillStyle = '#fff';
   for (let row = 0; row < qrModules.length; row++) {
     for (let col = 0; col < qrModules.length; col++) {
@@ -2179,19 +2169,15 @@ function viewToolbar() {
     type: 'button',
     class: `view-chip${state[key] ? ' is-active' : ''}`,
     title,
+    'aria-label': `${label}（-${flag}）`,
     'aria-pressed': state[key] ? 'true' : 'false',
     onClick: () => toggle(key, alias),
   }, label, h('span', { class: 'view-key' }, `-${flag}`)));
   chips.push(h('button', {
     type: 'button',
-    class: 'view-chip view-chip--photo',
-    title: '导出图片卡片，便于直接存档（-P）',
-    onClick: () => document.querySelector('.js-export')?.click(),
-  }, '图片存档', h('span', { class: 'view-key' }, '-P')));
-  chips.push(h('button', {
-    type: 'button',
     class: 'view-chip view-chip--refresh',
     title: '跳过缓存，重新解析这条帖子（-R）',
+    'aria-label': '重新解析（-R）',
     onClick: () => {
       const next = new URLSearchParams(location.search);
       next.set('refresh', '1');
@@ -2296,10 +2282,10 @@ function renderTweet(tweet, onExport) {
   const exportBtn = h('button', {
     class: 'btn btn-primary fab js-export',
     type: 'button',
-    title: '导出成图片（-P）',
-    'aria-label': '导出图片',
+    title: '图片存档（-P）',
+    'aria-label': '图片存档（-P）',
     onClick: onExport,
-  }, downloadIcon(), h('span', { class: 'action-label' }, '导出图片'));
+  }, downloadIcon(), h('span', { class: 'action-label' }, '图片存档'), h('span', { class: 'action-key' }, '-P'));
   const originalLink = h('a', {
     class: 'btn btn-ghost fab',
     href: shareUrl,
@@ -2325,10 +2311,9 @@ function renderTweet(tweet, onExport) {
     ),
     renderQrCanvas(shareUrl),
   );
-  header.style.setProperty('--post-mark-size', `${WEB_POST_MARK_SIZE}px`);
+  header.style.setProperty('--post-mark-size', `${POST_MARK_SIZE}px`);
 
   return h('div', { class: 'thread-wrap' },
-    viewToolbar(),
     h('div', { class: 'content-grid' },
       h('div', { class: 'main-col' },
         chain.length ? h('div', { class: 'thread' }, ...chain) : null,
@@ -2347,10 +2332,10 @@ function renderTweet(tweet, onExport) {
           quoteOmitted,
           stats,
         ),
-        trace,
       ),
       h('aside', { class: 'side-rail', 'aria-label': '帖子操作' },
-        h('div', { class: 'side-actions' }, exportBtn, originalLink, copyBtn),
+        h('div', { class: 'side-actions' }, viewToolbar(), exportBtn, originalLink, copyBtn),
+        trace,
       ),
     ),
   );
