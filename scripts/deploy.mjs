@@ -568,6 +568,7 @@ if (existing) {
     const priorBotToken = vars.find((variable) => variable.key === 'TELEGRAM_BOT_TOKEN');
     if (priorBotToken?.isSecret && !localBotToken) {
       resolvedBotToken = (await api(`/workspaces/${wsSlug}/apps/${appName}/vars/${priorBotToken.id}/reveal${query}`)).value;
+      deployBody.values.TELEGRAM_BOT_TOKEN = resolvedBotToken;
     }
     await prepareProviderStore({ backupExisting: false, allowExplicitBackup: false });
     const targetSlug = existing.slug ?? appName;
