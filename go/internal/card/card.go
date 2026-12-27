@@ -1307,6 +1307,24 @@ func articleHost(link string) string {
 	return parsed.Host
 }
 
+func (r *Renderer) hasRenderableGlyph(value string, size float64, weight int) bool {
+	face := r.face(size, weight)
+	if face == nil {
+		return false
+	}
+	sawGlyph := false
+	for _, char := range value {
+		if unicode.IsSpace(char) || unicode.Is(unicode.Mn, char) || unicode.Is(unicode.Cf, char) {
+			continue
+		}
+		if _, ok := face.GlyphAdvance(char); !ok {
+			return false
+		}
+		sawGlyph = true
+	}
+	return sawGlyph
+}
+
 func (r *Renderer) prepareNode(ctx context.Context, node *cardNode, images []image.Image) {
 	if ctx.Err() != nil {
 		return
@@ -1328,13 +1346,15 @@ func (r *Renderer) prepareNode(ctx context.Context, node *cardNode, images []ima
 		return
 	}
 	node.name = node.tweet.Author.Name
-	if node.name == "" {
+	if node.name != "" && node.tweet.Author.ScreenName != "" && !r.hasRenderableGlyph(node.name, node.fontSize, 600) {
+		node.name = "@" + node.tweet.Author.ScreenName
+	} else if node.name == "" {
 		node.name = node.tweet.Author.ScreenName
 	}
 	if node.name == "" {
 		node.name = "引用"
 	}
-	if node.tweet.Author.ScreenName != "" {
+	if node.tweet.Author.ScreenName != "" && node.name != "@"+node.tweet.Author.ScreenName {
 		node.handle = "@" + node.tweet.Author.ScreenName
 	}
 	if len(images) > 0 {

@@ -1999,11 +1999,111 @@ func TestVideoDirectFallbackKeepsExportCard(t *testing.T) {
 	if media := rt.find("editMessageMedia"); len(media) != 0 {
 		t.Fatalf("photo-card recovery preempted rich media: %d calls", len(media))
 	}
+	match := traceRef.FindStringSubmatch(second)
+	if match == nil {
+		t.Fatalf("accepted HTML lost trace id: %s", second)
+	}
+	events, ok := handler.cfg.Traces.Snapshot(match[1])
+	if !ok {
+		t.Fatal("missing video delivery trace")
+	}
+	var sawRejected bool
+	for _, event := range events {
+		if strings.Contains(event.Detail, "variant 0 rejected") {
+			sawRejected = strings.Contains(event.Detail, "video_blocks=") && strings.Contains(event.Detail, "video_max_height=") && strings.Contains(event.Detail, "error_class=http_url_content")
+		}
+		if strings.Contains(event.Detail, "failed to get HTTP URL") || strings.Contains(event.Detail, "video.twimg.com") {
+			t.Fatalf("rich trace leaked raw error or media URL: %s", event.Detail)
+		}
+	}
+	if !sawRejected {
+		t.Fatalf("video rejection diagnostics missing: %#v", events)
+	}
 }
 
 // Photo-only posts render identical HTML for every video option, so the new
 // card-bearing video downgrades must be skipped as duplicates: one card
 // attempt, then the existing cardless album.
+func TestVideo360FallbackKeepsPlayableRichMedia(t *testing.T) {
+	rt := &roundTripFake{}
+	rt.handle = func(req *http.Request, method string, payload map[string]any) (*http.Response, error) {
+		if method != "editMessageText" || payloadIsProgress(payload) {
+			return nil, nil
+		}
+		html := richHTML(payload)
+		if strings.Contains(html, "1280x720") || strings.Contains(html, "854x480") {
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"content-type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"ok":false,"error_code":400,"description":"Bad Request: failed to get HTTP URL content"}`)),
+				Request:    req,
+			}, nil
+		}
+		return nil, nil
+	}
+	handler := newTestHandlerWithClient(t, videoFallbackStatus, &http.Client{Transport: rt, Timeout: 5 * time.Second})
+	if err := handler.Handle(context.Background(), map[string]any{
+		"chosen_inline_result": map[string]any{
+			"result_id": "xpost-s123456", "inline_message_id": "im-video-360", "query": "https://x.com/alice/status/123456",
+		},
+	}); err != nil {
+		t.Fatalf("delivery: %v", err)
+	}
+	finals := finalTextEdits(rt)
+	if len(finals) != 4 {
+		t.Fatalf("final edits = %d, want 720p, 480p direct/proxy, then 360p: %#v", len(finals), finals)
+	}
+	accepted := richHTML(finals[len(finals)-1].payload)
+	if !strings.Contains(accepted, "640x360") || !strings.Contains(accepted, "<video src=") || strings.Contains(accepted, "/api/img") {
+		t.Fatalf("360p playable variant was not accepted before cover: %s", accepted)
+	}
+}
+
+func TestVideoCoverFallbackRecordsSafeDiagnostic(t *testing.T) {
+	rt := &roundTripFake{}
+	rt.handle = func(req *http.Request, method string, payload map[string]any) (*http.Response, error) {
+		if method != "editMessageText" || payloadIsProgress(payload) || !strings.Contains(richHTML(payload), "<video src=") {
+			return nil, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"content-type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"ok":false,"error_code":400,"description":"Bad Request: failed to get HTTP URL content"}`)),
+			Request:    req,
+		}, nil
+	}
+	handler := newTestHandlerWithClient(t, videoFallbackStatus, &http.Client{Transport: rt, Timeout: 5 * time.Second})
+	if err := handler.Handle(context.Background(), map[string]any{
+		"chosen_inline_result": map[string]any{
+			"result_id": "xpost-s123456", "inline_message_id": "im-video-cover", "query": "https://x.com/alice/status/123456",
+		},
+	}); err != nil {
+		t.Fatalf("delivery: %v", err)
+	}
+	finals := finalTextEdits(rt)
+	accepted := richHTML(finals[len(finals)-1].payload)
+	match := traceRef.FindStringSubmatch(accepted)
+	if match == nil || strings.Contains(accepted, "<video src=") {
+		t.Fatalf("cover fallback final HTML = %s", accepted)
+	}
+	events, ok := handler.cfg.Traces.Snapshot(match[1])
+	if !ok {
+		t.Fatal("missing cover fallback trace")
+	}
+	found := false
+	for _, event := range events {
+		if strings.Contains(event.Detail, "cover_fallback reason=playable_media_rejected") && strings.Contains(event.Detail, "error_class=http_url_content") {
+			found = true
+		}
+		if strings.Contains(event.Detail, "failed to get HTTP URL") || strings.Contains(event.Detail, "video.twimg.com") {
+			t.Fatalf("trace leaked raw video failure: %s", event.Detail)
+		}
+	}
+	if !found {
+		t.Fatalf("cover fallback diagnostic missing: %#v", events)
+	}
+}
+
 func TestPhotoOnlyFallbackSkipsVideoVariants(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -2207,6 +2307,7 @@ const videoFallbackStatus = `{"status":{
 		"thumbnail_url":"https://pbs.twimg.com/tweet_video_thumb/clip.jpg",
 		"width":1280,"height":720,"duration":4,
 		"formats":[
+			{"container":"mp4","url":"https://video.twimg.com/tweet_video/clip/vid/avc1/640x360/clip.mp4","bitrate":512000,"width":640,"height":360},
 			{"container":"mp4","url":"https://video.twimg.com/tweet_video/clip/vid/avc1/854x480/clip.mp4","bitrate":832000,"width":854,"height":480},
 			{"container":"mp4","url":"https://video.twimg.com/tweet_video/clip/vid/avc1/1280x720/clip.mp4","bitrate":2176000,"width":1280,"height":720}
 		]

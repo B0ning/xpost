@@ -199,10 +199,12 @@ func FailureClasses() []string {
 }
 
 type chainCandidate struct {
-	groupID   string
-	groupName string
-	provider  provider.Provider
-	legacy    bool
+	groupID          string
+	groupName        string
+	provider         provider.Provider
+	providerRevision uint64
+	chainIndex       int
+	legacy           bool
 }
 
 type cooldownEntry struct {
@@ -475,9 +477,10 @@ func providerMaxAttempts(p provider.Provider) int {
 
 func (e *providerEngine) traceAttempt(ctx context.Context, entry chainCandidate, attempt, maxAttempts int,
 	class, errorDetail string, duration time.Duration, outcome string, fallback bool, sanitize func(string) string) {
-	detail := fmt.Sprintf("group_id=%s group_name=%q provider_id=%s provider_name=%q attempt=%d max_attempts=%d error_class=%s error_detail=%s duration_ms=%d outcome=%s fallback=%t",
+	selected := outcome == "success"
+	detail := fmt.Sprintf("group_id=%s group_name=%q provider_id=%s provider_name=%q provider_revision=%d chain_index=%d attempt=%d max_attempts=%d error_class=%s error_detail=%s duration_ms=%d outcome=%s fallback=%t selected=%t",
 		entry.groupID, entry.groupName, entry.provider.ID, entry.provider.Name,
-		attempt, maxAttempts, class, errorDetail, duration.Milliseconds(), outcome, fallback)
+		entry.providerRevision, entry.chainIndex, attempt, maxAttempts, class, errorDetail, duration.Milliseconds(), outcome, fallback, selected)
 	groupName := entry.groupName
 	providerName := entry.provider.Name
 	if sanitize != nil {
@@ -492,15 +495,17 @@ func (e *providerEngine) traceAttempt(ctx context.Context, entry chainCandidate,
 	trace.Log(ctx, "translate", "%s", detail)
 	if outcome == "success" {
 		logging.Debug(ctx, "translate attempt", "group_id", entry.groupID, "group_name", groupName,
-			"provider_id", entry.provider.ID, "provider_name", providerName, "attempt", attempt,
+			"provider_id", entry.provider.ID, "provider_name", providerName, "provider_revision", entry.providerRevision,
+			"chain_index", entry.chainIndex, "attempt", attempt,
 			"error_class", class, "error_detail", errorDetail,
-			"duration_ms", duration.Milliseconds(), "outcome", outcome, "fallback", fallback)
+			"duration_ms", duration.Milliseconds(), "outcome", outcome, "fallback", fallback, "selected", selected)
 		return
 	}
 	logging.Warn(ctx, "translate attempt failed", "group_id", entry.groupID, "group_name", groupName,
-		"provider_id", entry.provider.ID, "provider_name", providerName, "attempt", attempt,
+		"provider_id", entry.provider.ID, "provider_name", providerName, "provider_revision", entry.providerRevision,
+		"chain_index", entry.chainIndex, "attempt", attempt,
 		"error_class", class, "error_detail", errorDetail,
-		"duration_ms", duration.Milliseconds(), "outcome", outcome, "fallback", fallback)
+		"duration_ms", duration.Milliseconds(), "outcome", outcome, "fallback", fallback, "selected", selected)
 }
 
 func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, value string, fallback, hasNext bool,
@@ -670,6 +675,15 @@ func (e *providerEngine) translateSingle(ctx context.Context, value string) (str
 		text, summary, err := e.tryProvider(ctx, entry, value, index > 0, index+1 < len(ordered), sanitize)
 		runs = append(runs, summary)
 		if err == nil {
+			groupName, providerName := summary.groupName, summary.providerName
+			if sanitize != nil {
+				groupName, providerName = sanitize(groupName), sanitize(providerName)
+			}
+			trace.Log(ctx, "translate", "winner group_id=%s group_name=%q provider_id=%s provider_name=%q provider_revision=%d chain_index=%d attempts=%d selected=true",
+				summary.groupID, groupName, summary.providerID, providerName, entry.providerRevision, entry.chainIndex, summary.attempts)
+			logging.Info(ctx, "translate winner", "group_id", summary.groupID, "group_name", groupName,
+				"provider_id", summary.providerID, "provider_name", providerName, "provider_revision", entry.providerRevision,
+				"chain_index", entry.chainIndex, "attempts", summary.attempts, "selected", true)
 			return text, nil
 		}
 		if ctx.Err() != nil {
@@ -700,6 +714,7 @@ func buildProviderChain(snap *provider.Snapshot) []chainCandidate {
 	}
 	seen := make(map[string]bool)
 	var chain []chainCandidate
+	chainIndex := 0
 	for _, group := range snap.Groups() {
 		if !group.Enabled {
 			continue
@@ -711,8 +726,9 @@ func buildProviderChain(snap *provider.Snapshot) []chainCandidate {
 			}
 			seen[id] = true
 			chain = append(chain, chainCandidate{
-				groupID: group.ID, groupName: group.Name, provider: p,
+				groupID: group.ID, groupName: group.Name, provider: p, chainIndex: chainIndex,
 			})
+			chainIndex++
 		}
 	}
 	return chain
@@ -724,7 +740,7 @@ func legacyChainCandidate(cfg Config) chainCandidate {
 		timeout = 45 * time.Second
 	}
 	return chainCandidate{
-		groupID: "legacy", groupName: "Default",
+		groupID: "legacy", groupName: "Default", chainIndex: 0, providerRevision: 0,
 		legacy: true,
 		provider: provider.Provider{
 			ID: "legacy-translate", Name: "Legacy Translate", Enabled: true,
@@ -738,14 +754,22 @@ func legacyChainCandidate(cfg Config) chainCandidate {
 func (t *Translator) resolveChain() ([]chainCandidate, func(string) string, uint64) {
 	if t.fixedSnapshot != nil {
 		snap := t.fixedSnapshot
-		return buildProviderChain(snap), snap.Sanitize, snap.Revision()
+		chain, sanitize, revision := buildProviderChain(snap), snap.Sanitize, snap.Revision()
+		for i := range chain {
+			chain[i].providerRevision = revision
+		}
+		return chain, sanitize, revision
 	}
 	if t.providers != nil {
 		snap := t.providers.Snapshot()
 		if snap == nil {
 			return nil, func(value string) string { return value }, 0
 		}
-		return buildProviderChain(snap), snap.Sanitize, snap.Revision()
+		chain, sanitize, revision := buildProviderChain(snap), snap.Sanitize, snap.Revision()
+		for i := range chain {
+			chain[i].providerRevision = revision
+		}
+		return chain, sanitize, revision
 	}
 	return []chainCandidate{t.legacy}, t.sanitizeLegacy, 0
 }

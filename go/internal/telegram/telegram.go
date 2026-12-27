@@ -1272,6 +1272,45 @@ func timedOut(err error) bool {
 	return errors.As(err, &timeout) && timeout.Timeout()
 }
 
+const (
+	richErrorHTTPURLContent = "http_url_content"
+	richErrorWrongFile      = "wrong_file"
+	richErrorEntities       = "entities"
+	richErrorRateLimited    = "rate_limited"
+	richErrorTimeout        = "timeout"
+	richErrorOther          = "other"
+)
+
+func richErrorClass(err error) string {
+	if err == nil {
+		return "none"
+	}
+	if _, limited := rateLimitWait(err); limited {
+		return richErrorRateLimited
+	}
+	if timedOut(err) {
+		return richErrorTimeout
+	}
+	var api *apiError
+	if errors.As(err, &api) {
+		description := strings.ToLower(api.description)
+		switch {
+		case strings.Contains(description, "failed to get http url") || strings.Contains(description, "http url content"):
+			return richErrorHTTPURLContent
+		case strings.Contains(description, "wrong file"):
+			return richErrorWrongFile
+		case strings.Contains(description, "entity"):
+			return richErrorEntities
+		}
+	}
+	return richErrorOther
+}
+
+func richVariantDiagnostics(index int, options rich.Options, videoBlocks int, errorClass string) string {
+	return fmt.Sprintf("variant=%d video_blocks=%d direct=%t cover=%t video_max_height=%d error_class=%s",
+		index, videoBlocks, options.DirectVideo, options.VideoAsCover, options.VideoMaxHeight, errorClass)
+}
+
 func (h *Handler) editRichAttempt(total context.Context, limit time.Duration, session *deliverySession, target deliveryTarget, html string) error {
 	attemptCtx, cancel := finalAttemptContext(total, limit)
 	defer cancel()
@@ -1537,6 +1576,8 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		// accepts the URL. The proxy streams the same 480p rendition; it does
 		// not store the bytes.
 		withCard(tier(rich.Options{IncludeMedia: true, VideoMaxHeight: 480})),
+		withCard(tier(rich.Options{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 360})),
+		withCard(tier(rich.Options{IncludeMedia: true, VideoMaxHeight: 360})),
 		withCard(tier(rich.Options{IncludeMedia: true, VideoAsCover: true})),
 		withCard(tier(rich.Options{IncludeMedia: true, AllowMedia: photosOnly(tweet)})),
 	}
@@ -1545,6 +1586,8 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		{IncludeMedia: true, DirectVideo: true},
 		{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 480},
 		{IncludeMedia: true, VideoMaxHeight: 480},
+		{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 360},
+		{IncludeMedia: true, VideoMaxHeight: 360},
 		{IncludeMedia: true, VideoAsCover: true},
 		{IncludeMedia: true, AllowMedia: photosOnly(tweet)},
 		// Safe keeps original photos as plain <img> (no tg-slideshow).
@@ -1562,6 +1605,8 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 	sent := false
 	seen := map[string]bool{}
 	cardRecovered := false
+	playableRejected := false
+	lastPlayableErrorClass := richErrorOther
 	for index := 0; index < len(variants); index++ {
 		options := variants[index]
 		if finalBudgetExpired(finalCtx) {
@@ -1574,14 +1619,15 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 			html += recoveryHTML
 		}
 		videoBlocks := strings.Count(html, "<video src=")
-		trace.Log(ctx, "rich", "variant %d prepared: %d bytes video_blocks=%d direct=%v cover=%v", index, len(html), videoBlocks, options.DirectVideo, options.VideoAsCover)
+		trace.Log(ctx, "rich", "variant %d prepared: %d bytes %s", index, len(html), richVariantDiagnostics(index, options, videoBlocks, "none"))
 		if len(html) > maxRichBytes {
-			trace.Log(ctx, "rich", "variant %d skipped: %d bytes", index, len(html))
-			logging.Debug(ctx, "rich variant skipped", "variant", index, "bytes", len(html), "reason", "too large")
+			trace.Log(ctx, "rich", "variant %d skipped: %d bytes %s", index, len(html), richVariantDiagnostics(index, options, videoBlocks, richErrorOther))
+			logging.Debug(ctx, "rich variant skipped", "variant", index, "bytes", len(html), "reason", "too large", "error_class", richErrorOther,
+				"video_blocks", videoBlocks, "direct", options.DirectVideo, "cover", options.VideoAsCover, "video_max_height", options.VideoMaxHeight)
 			continue
 		}
 		if seen[html] {
-			trace.Log(ctx, "rich", "variant %d skipped: duplicate html", index)
+			trace.Log(ctx, "rich", "variant %d skipped: duplicate html %s", index, richVariantDiagnostics(index, options, videoBlocks, richErrorOther))
 			continue
 		}
 		seen[html] = true
@@ -1592,6 +1638,11 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		}
 		if editErr == nil {
 			trace.Log(ctx, "rich", "variant %d sent: %d bytes", index, len(html))
+			if options.VideoAsCover && playableRejected {
+				trace.Log(ctx, "rich", "cover_fallback reason=playable_media_rejected variant=%d error_class=%s", index, lastPlayableErrorClass)
+				logging.Warn(ctx, "rich cover fallback", "variant", index, "error_class", lastPlayableErrorClass,
+					"video_blocks", videoBlocks, "direct", options.DirectVideo, "cover", options.VideoAsCover, "video_max_height", options.VideoMaxHeight)
+			}
 			sent = true
 			variant, size = index, len(html)
 			finalHTML = html
@@ -1600,15 +1651,26 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		}
 		if isNotModified(editErr) {
 			// The message already shows this exact content: a duplicate update.
-			trace.Log(ctx, "rich", "variant %d already applied (not modified)", index)
+			trace.Log(ctx, "rich", "variant %d already applied (not modified) %s", index, richVariantDiagnostics(index, options, videoBlocks, "none"))
+			if options.VideoAsCover && playableRejected {
+				trace.Log(ctx, "rich", "cover_fallback reason=playable_media_rejected variant=%d error_class=%s", index, lastPlayableErrorClass)
+				logging.Warn(ctx, "rich cover fallback", "variant", index, "error_class", lastPlayableErrorClass,
+					"video_blocks", videoBlocks, "direct", options.DirectVideo, "cover", options.VideoAsCover, "video_max_height", options.VideoMaxHeight)
+			}
 			sent = true
 			variant, size = index, len(html)
 			finalHTML = html
 			logging.Debug(ctx, "rich variant already applied", "variant", index, "bytes", len(html))
 			break
 		}
-		trace.Log(ctx, "rich", "variant %d rejected outcome=%s", index, botOutcome(0, nil, editErr))
-		logging.Debug(ctx, "rich variant rejected", "variant", index, "bytes", len(html))
+		errorClass := richErrorClass(editErr)
+		if videoBlocks > 0 && !options.VideoAsCover {
+			playableRejected = true
+			lastPlayableErrorClass = errorClass
+		}
+		trace.Log(ctx, "rich", "variant %d rejected outcome=%s %s", index, botOutcome(0, nil, editErr), richVariantDiagnostics(index, options, videoBlocks, errorClass))
+		logging.Debug(ctx, "rich variant rejected", "variant", index, "bytes", len(html), "error_class", errorClass,
+			"video_blocks", videoBlocks, "direct", options.DirectVideo, "cover", options.VideoAsCover, "video_max_height", options.VideoMaxHeight)
 		if timedOut(editErr) {
 			// Multi-item albums (photos or GIFs) must try cardless rich-with-media
 			// before any no-fold single card. Other messages retain the original
@@ -1654,13 +1716,24 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 			}
 			if editErr == nil || isNotModified(editErr) {
 				trace.Log(ctx, "rich", "variant %d sent after rate limit", index)
+				if options.VideoAsCover && playableRejected {
+					trace.Log(ctx, "rich", "cover_fallback reason=playable_media_rejected variant=%d error_class=%s", index, lastPlayableErrorClass)
+					logging.Warn(ctx, "rich cover fallback", "variant", index, "error_class", lastPlayableErrorClass,
+						"video_blocks", videoBlocks, "direct", options.DirectVideo, "cover", options.VideoAsCover, "video_max_height", options.VideoMaxHeight)
+				}
 				variant, size = index, len(html)
 				finalHTML = html
 				sent = true
 				break
 			}
-			trace.Log(ctx, "rich", "variant %d rejected after wait outcome=%s", index, botOutcome(0, nil, editErr))
-			logging.Debug(ctx, "rich variant rejected after wait", "variant", index, "bytes", len(html))
+			errorClass = richErrorClass(editErr)
+			if videoBlocks > 0 && !options.VideoAsCover {
+				playableRejected = true
+				lastPlayableErrorClass = errorClass
+			}
+			trace.Log(ctx, "rich", "variant %d rejected after wait outcome=%s %s", index, botOutcome(0, nil, editErr), richVariantDiagnostics(index, options, videoBlocks, errorClass))
+			logging.Debug(ctx, "rich variant rejected after wait", "variant", index, "bytes", len(html), "error_class", errorClass,
+				"video_blocks", videoBlocks, "direct", options.DirectVideo, "cover", options.VideoAsCover, "video_max_height", options.VideoMaxHeight)
 		}
 		if !isRichRetryable(editErr) {
 			break
@@ -1743,6 +1816,8 @@ func (h *Handler) sendDirectRich(ctx context.Context, chatID, replyTo, kind, id,
 	variants := []rich.Options{
 		withCard(tier(rich.Options{IncludeMedia: true})),
 		withCard(tier(rich.Options{IncludeMedia: true, VideoMaxHeight: 480})),
+		withCard(tier(rich.Options{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 360})),
+		withCard(tier(rich.Options{IncludeMedia: true, VideoMaxHeight: 360})),
 		withCard(tier(rich.Options{IncludeMedia: true, VideoAsCover: true})),
 		withCard(tier(rich.Options{IncludeMedia: true, AllowMedia: photosOnly(tweet)})),
 	}
@@ -1750,6 +1825,8 @@ func (h *Handler) sendDirectRich(ctx context.Context, chatID, replyTo, kind, id,
 	for _, options := range []rich.Options{
 		{IncludeMedia: true},
 		{IncludeMedia: true, VideoMaxHeight: 480},
+		{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 360},
+		{IncludeMedia: true, VideoMaxHeight: 360},
 		{IncludeMedia: true, VideoAsCover: true},
 		{IncludeMedia: true, AllowMedia: photosOnly(tweet)},
 		{IncludeMedia: true, Safe: true},
@@ -1761,16 +1838,20 @@ func (h *Handler) sendDirectRich(ctx context.Context, chatID, replyTo, kind, id,
 	}
 	var lastErr error
 	seen := map[string]bool{}
+	playableRejected := false
+	lastPlayableErrorClass := richErrorOther
 	for index := 0; index < len(variants); index++ {
 		options := variants[index]
 		options.TraceID = traceID
 		html := rich.BuildWith(tweet, options)
+		videoBlocks := strings.Count(html, "<video src=")
+		trace.Log(ctx, "send", "variant %d prepared: %d bytes %s", index, len(html), richVariantDiagnostics(index, options, videoBlocks, "none"))
 		if len(html) > maxRichBytes {
-			trace.Log(ctx, "send", "variant %d skipped: %d bytes", index, len(html))
+			trace.Log(ctx, "send", "variant %d skipped: %d bytes %s", index, len(html), richVariantDiagnostics(index, options, videoBlocks, richErrorOther))
 			continue
 		}
 		if seen[html] {
-			trace.Log(ctx, "send", "variant %d skipped: duplicate html", index)
+			trace.Log(ctx, "send", "variant %d skipped: duplicate html %s", index, richVariantDiagnostics(index, options, videoBlocks, richErrorOther))
 			continue
 		}
 		seen[html] = true
@@ -1778,9 +1859,19 @@ func (h *Handler) sendDirectRich(ctx context.Context, chatID, replyTo, kind, id,
 		lastErr = h.request(ctx, "sendRichMessage", payload)
 		if lastErr == nil {
 			trace.Log(ctx, "send", "variant %d ok: %d bytes", index, len(html))
+			if options.VideoAsCover && playableRejected {
+				trace.Log(ctx, "send", "cover_fallback reason=playable_media_rejected variant=%d error_class=%s", index, lastPlayableErrorClass)
+				logging.Warn(ctx, "rich cover fallback", "variant", index, "error_class", lastPlayableErrorClass,
+					"video_blocks", videoBlocks, "direct", options.DirectVideo, "cover", options.VideoAsCover, "video_max_height", options.VideoMaxHeight)
+			}
 			return nil
 		}
-		trace.Log(ctx, "send", "variant %d rejected outcome=%s", index, botOutcome(0, nil, lastErr))
+		errorClass := richErrorClass(lastErr)
+		if videoBlocks > 0 && !options.VideoAsCover {
+			playableRejected = true
+			lastPlayableErrorClass = errorClass
+		}
+		trace.Log(ctx, "send", "variant %d rejected outcome=%s %s", index, botOutcome(0, nil, lastErr), richVariantDiagnostics(index, options, videoBlocks, errorClass))
 		// A timeout is charged to the card: skip the rest of the card-bearing
 		// tiers the same way the edit ladder does.
 		if timedOut(lastErr) && index < cardlessStart {
