@@ -481,8 +481,18 @@ async function assertInlineQr(page, label, expectedUrl) {
     else if (value > 700) light += 1;
   }
   const darkCorner = data[0] + data[1] + data[2] < 80;
-  if (text !== expectedUrl || !darkCorner || dark / (width * height) < 0.35 || light / (width * height) < 0.08) {
-    throw new Error(`${label}帖内二维码无法解码或配色异常：${JSON.stringify({ text, dark, light, width, height })}`);
+  let minX = width, minY = height, maxX = -1, maxY = -1;
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const offset = (y * width + x) * 4;
+    if (data[offset] > 220 && data[offset + 1] > 220 && data[offset + 2] > 220 && data[offset + 3] > 180) {
+      minX = Math.min(minX, x); minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x); maxY = Math.max(maxY, y);
+    }
+  }
+  const visible = { width: maxX - minX + 1, height: maxY - minY + 1 };
+  if (text !== expectedUrl || !darkCorner || dark / (width * height) < 0.35 || light / (width * height) < 0.08 ||
+      visible.width < 45 || visible.height < 45) {
+    throw new Error(`${label}帖内二维码无法解码、配色异常或图案过小：${JSON.stringify({ text, dark, light, visible, width, height })}`);
   }
 }
 
@@ -650,6 +660,18 @@ try {
   if (!desktopHome.centered || desktopHome.buttonHeight < 44) {
     throw new Error(`桌面首页布局异常：${JSON.stringify(desktopHome)}`);
   }
+  const desktopLongUrl = `https://x.com/fixture/status/${'7'.repeat(18)}?${'q='.repeat(65)}${'a'.repeat(130)}`;
+  await desktop.locator('#go-input').fill(desktopLongUrl);
+  const desktopLongInput = await desktop.locator('#go-input').evaluate((input) => {
+    const form = input.closest('.go-form').getBoundingClientRect();
+    const button = input.closest('.go-form').querySelector('.btn').getBoundingClientRect();
+    return { height: input.getBoundingClientRect().height, scrollHeight: input.scrollHeight, clientHeight: input.clientHeight,
+      overflow: getComputedStyle(input).overflowY, buttonTop: button.top, buttonBottom: button.bottom, formTop: form.top, formBottom: form.bottom };
+  });
+  if (desktopLongInput.height <= 48 || desktopLongInput.scrollHeight - desktopLongInput.clientHeight > 1 ||
+      desktopLongInput.buttonTop < desktopLongInput.formTop || desktopLongInput.buttonBottom > desktopLongInput.formBottom + 0.5) {
+    throw new Error(`桌面长链接输入框未自动增高或按钮遮挡：${JSON.stringify(desktopLongInput)}`);
+  }
   await desktop.screenshot({ path: path.join(shotDir, 'desktop-home.png'), fullPage: true });
 
   await mobile.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
@@ -738,15 +760,20 @@ try {
     const stats = [...document.querySelectorAll('.stats .stat')].map((node) => node.getAttribute('aria-label'));
     const quoteLabels = [...document.querySelectorAll('.quote-card .translation-label')].map((node) => node.textContent);
     const railPosition = getComputedStyle(railElement).position;
-    const trace = document.querySelector('.side-rail .card-trace');
-    const traceBox = trace?.getBoundingClientRect();
-    const railBox = railElement.getBoundingClientRect();
+    const trace = document.querySelector('.side-actions .card-trace');
+    const actionNodes = [...document.querySelectorAll('.side-actions .view-chip, .side-actions .fab')];
+    const actionStyles = actionNodes.map((node) => {
+      const style = getComputedStyle(node);
+      return { height: node.getBoundingClientRect().height, radius: style.borderRadius, border: style.borderColor };
+    });
     const viewActions = [...document.querySelectorAll('.view-chip')].map((node) => ({
       label: node.getAttribute('aria-label'), text: node.textContent.trim(),
     }));
     return {
       mainRight: main.right, railLeft: rail.left, railTop: rail.top,
-      traceBottomGap: traceBox ? railBox.bottom - traceBox.bottom : null,
+      traceAdjacent: trace?.previousElementSibling?.classList.contains('js-copy') ?? false,
+      actionStyles,
+      parseInput: Boolean(document.querySelector('.side-parse-input')),
       viewActions,
       exportButtons: document.querySelectorAll('.js-export').length,
       exportLabel: document.querySelector('.js-export .action-label')?.textContent ?? '',
@@ -770,7 +797,8 @@ try {
   if (JSON.stringify(desktopLayout.viewActions.map(action => action.text.replace(/\s+/g, ''))) !== JSON.stringify(expectedViewActions) ||
       JSON.stringify(desktopLayout.viewActions.map(action => action.label)) !== JSON.stringify(expectedAccessibleActions) ||
       desktopLayout.exportButtons !== 1 || desktopLayout.exportLabel !== '图片存档' || desktopLayout.photoActions !== 0 ||
-      !desktopLayout.toolbarInSidebar || desktopLayout.traceBottomGap === null || desktopLayout.traceBottomGap > 2) {
+      !desktopLayout.toolbarInSidebar || !desktopLayout.parseInput || !desktopLayout.traceAdjacent ||
+      desktopLayout.actionStyles.length !== 7 || desktopLayout.actionStyles.some((action) => action.height < 45 || action.radius !== desktopLayout.actionStyles[0].radius || action.border !== desktopLayout.actionStyles[0].border)) {
     throw new Error(`桌面操作集或追踪编号位置异常：${JSON.stringify(desktopLayout)}`);
   }
   if (desktopLayout.labels.indexOf('译文') < 0 || desktopLayout.labels.indexOf('原文') < 0 ||
@@ -793,6 +821,23 @@ try {
     throw new Error(`统计时间缺失：${JSON.stringify(desktopLayout)}`);
   }
   await assertTranslationLabelGaps(desktop, '桌面');
+
+  const sideParse = desktop.locator('.side-parse');
+  await sideParse.locator('.side-parse-input').fill('https://example.org/not-an-x-link');
+  await sideParse.locator('.side-parse-submit').click();
+  const invalidParse = await sideParse.locator('.side-parse-error').textContent();
+  if (!invalidParse || !/x\.com|twitter\.com/.test(invalidParse) || !desktop.url().endsWith('/alice/status/300')) {
+    throw new Error(`侧栏非法链接提示或导航异常：${JSON.stringify({ invalidParse, url: desktop.url() })}`);
+  }
+  await sideParse.locator('.side-parse-input').fill('https://twitter.com/fixture/status/9301?s=20');
+  await sideParse.locator('.side-parse-submit').click();
+  await desktop.waitForURL(`${base}/fixture/status/9301`);
+  await waitFixture(desktop, 9301);
+  await desktop.locator('.side-parse-input').fill('https://x.com/i/article/7007');
+  await desktop.locator('.side-parse-submit').click();
+  await desktop.waitForURL(`${base}/i/article/7007`);
+  await desktop.goto(`${base}/alice/status/300`, { waitUntil: 'domcontentloaded' });
+  await waitTweet(desktop);
 
   await desktop.evaluate(() => scrollTo(0, 700));
   await desktop.waitForTimeout(100);

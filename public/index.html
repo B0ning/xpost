@@ -25,11 +25,12 @@
     const mobile = window.matchMedia('(max-width: 640px)');
 
     function fitInput() {
-      goInput.style.removeProperty('height');
+      goInput.style.height = 'auto';
       goInput.style.removeProperty('overflow-y');
-      if (!mobile.matches) return;
-      const required = goInput.scrollHeight + goInput.offsetHeight - goInput.clientHeight;
-      const cap = Math.max(goInput.offsetHeight, Math.round(window.innerHeight * 0.45));
+      const required = mobile.matches
+        ? goInput.scrollHeight + goInput.offsetHeight - goInput.clientHeight
+        : Math.max(48, goInput.scrollHeight);
+      const cap = mobile.matches ? Math.max(goInput.offsetHeight, Math.round(window.innerHeight * 0.45)) : 180;
       goInput.style.height = `${Math.min(required, cap)}px`;
       if (required > cap) goInput.style.overflowY = 'auto';
     }
