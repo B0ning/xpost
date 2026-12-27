@@ -6,8 +6,8 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { zipSync } from 'fflate';
 import {
-  acquireDeployLock, changelogUnreleased, clipReleaseNotes, collectPackageFiles, DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled,
-  findProviderVolume, goBuildId, MAX_PROVIDER_BACKUP_BYTES, packageInclude, planDeployAction, planProviderMigration,
+  acquireDeployLock, changelogUnreleased, classifyDeployFrame, clipReleaseNotes, collectPackageFiles, DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled,
+  findProviderVolume, formatVersionFailure, goBuildId, MAX_PROVIDER_BACKUP_BYTES, packageInclude, planDeployAction, planProviderMigration,
   PROVIDER_VOLUME_MOUNT, providerStoreWithinMount, readProviderBackup, requireProviderBackupFiles,
   resolveEffectiveBotToken, resolveProviderMigrationPaths, restoreProviderBackup, sha256Hex, verifyProviderBackup,
 } from './deploy-lib.mjs';
@@ -391,7 +391,7 @@ async function printDryRunPlan() {
   log('dry-run：仅只读查询，不上传/删除/创建任何资源');
   log(`应用：${appName}（${existing ? `现有 ${existing.source?.type ?? 'unknown'}` : '新建'}，${env}/${region}），build=${BUILD}，打包 ${Object.keys(files).length} 个文件`);
   if (deployAction.action === 'update-in-place') {
-    log('现有 upload 应用将原地更新，PATCH 新 uploadId 并保留 provider 持久卷、变量与域名');
+    log('现有 upload 应用将原地更新：PATCH 新 uploadId → POST trigger deploy → 等待目标 deploy 终态并确认 /api/version.build；保留 provider 持久卷、变量与域名');
   }
   log(`provider 存储（目标应用）：${storePath}（持久卷 ${PROVIDER_VOLUME_MOUNT} ${persistent ? '内' : '外，部署会中止'}）；docker-compose.yml=${composeIncluded ? '已打包' : '缺失，部署会中止'}`);
   if (deployAction.action === 'update-in-place') {
@@ -441,27 +441,67 @@ async function waitForRunning(slug) {
   return url;
 }
 
-async function verifyVersion(url) {
+async function triggerAppDeploy(slug) {
+  const response = await api(`/workspaces/${wsSlug}/apps/${slug}/deploy${query}`, { method: 'POST', body: {} });
+  const deploy = response?.deploy ?? response;
+  if (!deploy?.id) throw new Error('Cloady deploy trigger response did not include a deploy id');
+  log(`已触发 app deploy：id=${deploy.id} status=${deploy.status ?? 'unknown'}`);
+  return deploy;
+}
+
+async function waitForDeploy(slug, requested) {
+  const expectedId = String(requested?.id ?? '');
+  const deadline = Date.now() + 8 * 60 * 1000;
+  let last = requested ?? {};
+  let lastError = '';
+  while (Date.now() < deadline) {
+    try {
+      const frame = await api(`/workspaces/${wsSlug}/apps/${slug}/deploys/active${query}`);
+      const deploy = frame?.deploy ?? null;
+      const state = classifyDeployFrame(frame, expectedId);
+      if (deploy) last = deploy;
+      if (state.terminal && state.id === expectedId) {
+        if (!state.ok) throw new Error(`目标 deploy 失败：id=${state.id} status=${state.status}`);
+        log(`目标 deploy 已完成：id=${state.id} status=${state.status}`);
+        return deploy;
+      }
+      log(`目标 deploy 状态：id=${state.id || expectedId || 'unknown'} status=${state.status || 'unknown'}`);
+    } catch (e) {
+      lastError = e.message;
+      if (e.message.startsWith('目标 deploy 失败：')) throw e;
+      log(`deploy 状态查询失败（继续重试）：${e.message}`);
+    }
+    await sleep(5000);
+  }
+  throw new Error(`目标 deploy 等待超时：id=${expectedId || last.id || 'unknown'} status=${last.status || 'unknown'}${lastError ? `，${lastError}` : ''}`);
+}
+
+async function verifyVersion(url, deploy = {}) {
   if (!url) {
-    console.error('未取得 endpoint，无法校验 build');
+    console.error(formatVersionFailure({
+      targetBuild: BUILD, deployId: deploy.id, deployStatus: deploy.status,
+    }));
     process.exit(2);
   }
-  for (let i = 0; i < 15; i++) {
+  const deadline = Date.now() + 3 * 60 * 1000;
+  let onlineBuild = '';
+  while (Date.now() < deadline) {
     try {
       const response = await fetch(new URL('/api/version', url), { signal: AbortSignal.timeout(15000) });
       if (response.ok) {
         const info = await response.json();
-        if (info.build === BUILD) {
+        onlineBuild = String(info?.build ?? '');
+        if (onlineBuild === BUILD) {
           log(`健康检查通过 ✅ build=${BUILD}`);
           return;
         }
-        console.error(`build 不匹配：本地 ${BUILD}，线上 ${info.build}（git 来源请先 push）`);
-        process.exit(2);
       }
-    } catch { /* retry */ }
+    } catch { /* 滚动期间可能短暂不可用 */ }
     await sleep(5000);
   }
-  console.error('版本校验失败：/api/version 无响应');
+  console.error(formatVersionFailure({
+    targetBuild: BUILD, onlineBuild, deployId: deploy.id, deployStatus: deploy.status,
+  }));
   process.exit(2);
 }
 
@@ -559,6 +599,7 @@ if (deployBody.scale.memory > 1) {
 let restoreDomains = [];
 let inPlace = deployAction.action === 'update-in-place';
 let existingVars = [];
+let requestedDeploy = null;
 if (existing) {
   const vars = (await api(`/workspaces/${wsSlug}/apps/${appName}/vars${query}`)).vars ?? [];
   existingVars = vars;
@@ -581,6 +622,12 @@ if (existing) {
       process.exit(2);
     }
     log(`现有 upload 应用已原地更新：${targetSlug}（provider 持久卷、变量与域名保留）`);
+    try {
+      requestedDeploy = await triggerAppDeploy(targetSlug);
+    } catch (e) {
+      console.error(`${formatVersionFailure({ targetBuild: BUILD })}；触发 deploy 失败：${e.message}`);
+      process.exit(2);
+    }
   } else {
   const secretKeys = [];
   for (const variable of vars) {
@@ -648,6 +695,16 @@ if (!inPlace) {
   }
   log('已创建，等待运行…');
   slug = (created.app ?? created).slug ?? appName;
+}
+if (inPlace) {
+  try {
+    requestedDeploy = await waitForDeploy(slug, requestedDeploy);
+  } catch (e) {
+    console.error(`${formatVersionFailure({
+      targetBuild: BUILD, deployId: requestedDeploy?.id, deployStatus: requestedDeploy?.status,
+    })}；${e.message}`);
+    process.exit(2);
+  }
 }
 url = await waitForRunning(slug);
 if (!inPlace) {
@@ -761,7 +818,7 @@ for (const domain of restoreDomains) {
   });
   log(`域名已恢复（不申请证书）：${domain.host}`);
 }
-await verifyVersion(url);
+await verifyVersion(url, requestedDeploy ?? {});
 const providerConfigEnabled = Boolean(process.env.PROVIDER_CONFIG_KEY)
   || currentVars.some((variable) => variable.key === 'PROVIDER_CONFIG_KEY');
 try {

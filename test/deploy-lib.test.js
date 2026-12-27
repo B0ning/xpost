@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  acquireDeployLock, changelogUnreleased, clipReleaseNotes, collectPackageFiles, createS3VolumeClient,
-  DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled, findProviderVolume, goBuildId, hashPackageFiles,
+  acquireDeployLock, changelogUnreleased, classifyDeployFrame, clipReleaseNotes, collectPackageFiles, createS3VolumeClient,
+  DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled, findProviderVolume, formatVersionFailure, goBuildId, hashPackageFiles,
   normalizeContainerPath, packageInclude, planDeployAction, planProviderMigration, providerBackupEntries, providerStoreWithinMount,
   providerVolumeObjectKey, readProviderBackup, requireProviderBackupFiles, resolveEffectiveBotToken, resolveProviderMigrationPaths,
   resolveProviderStorePath, restoreProviderBackup, sha256Hex, signS3Request, verifyProviderBackup,
@@ -113,14 +113,14 @@ test('provider 持久卷路径、挂载映射与卷选择规则', () => {
 
 
 test('upload 应用始终原地更新并保留 provider 卷', () => {
-  assert.deepEqual(planDeployAction(), { action: 'create', inPlace: false, retainProviderVolume: false });
+  assert.deepEqual(planDeployAction(), { action: 'create', inPlace: false, retainProviderVolume: false, triggerDeploy: false });
   assert.deepEqual(
     planDeployAction({ existing: { source: { type: 'upload' } }, replace: false }),
-    { action: 'update-in-place', inPlace: true, retainProviderVolume: true },
+    { action: 'update-in-place', inPlace: true, retainProviderVolume: true, triggerDeploy: true },
   );
   assert.deepEqual(
     planDeployAction({ existing: { source: { type: 'upload' } }, replace: true }),
-    { action: 'update-in-place', inPlace: true, retainProviderVolume: true },
+    { action: 'update-in-place', inPlace: true, retainProviderVolume: true, triggerDeploy: true },
   );
   assert.equal(planDeployAction({ existing: { source: { type: 'git' } } }).action, 'git-redeploy');
   assert.equal(planDeployAction({ existing: { source: { type: 'other' } } }).action, 'reject-existing');
@@ -131,6 +131,22 @@ test('upload 应用始终原地更新并保留 provider 卷', () => {
   });
   assert.equal(retained.ok, true);
   assert.equal(retained.backupEntries.length, 0);
+
+  assert.deepEqual(classifyDeployFrame({ deploy: { id: 'old', status: 'live' } }, 'new'), {
+    terminal: false, ok: false, reason: 'different-deploy', id: 'old', status: 'live',
+  });
+  assert.equal(classifyDeployFrame({ deploy: { id: 'new', status: 'building' } }, 'new').terminal, false);
+  assert.deepEqual(classifyDeployFrame({ deploy: { id: 'new', status: 'live' } }, 'new'), {
+    terminal: true, ok: true, reason: 'succeeded', id: 'new', status: 'live',
+  });
+  assert.deepEqual(classifyDeployFrame({ deploy: { id: 'new', status: 'failed' } }, 'new'), {
+    terminal: true, ok: false, reason: 'failed', id: 'new', status: 'failed',
+  });
+  assert.equal(classifyDeployFrame({ deploy: { id: 'new', status: 'running' } }, 'new').terminal, false);
+  assert.equal(
+    formatVersionFailure({ targetBuild: 'go-new', onlineBuild: 'go-old', deployId: 'd1', deployStatus: 'failed' }),
+    '版本校验失败：目标 build=go-new，线上 build=go-old，deploy id=d1 status=failed',
+  );
 });
 
 test('旧应用默认路径与本地自定义路径分离迁移且 dry-run 计划一致', async () => {
