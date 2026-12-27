@@ -162,6 +162,43 @@ func TestFileStoreEncryptedRoundtripAndView(t *testing.T) {
 	}
 }
 
+func TestFileStoreReopenPreservesProviderOrderAndKeyPresence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "providers.json")
+	key := testEncodedKey()
+	store := openTempStore(t, StoreOptions{Path: path, Key: key})
+	firstSecret := "{{API_KEY_reload_first}}"
+	secondSecret := "{{API_KEY_reload_second}}"
+	input := baseInput(firstSecret)
+	second := input.Providers[0]
+	second.ID = "p2"
+	second.Name = "Second provider"
+	second.APIKey = &secondSecret
+	input.Providers = append(input.Providers, second)
+	input.Groups[0].ProviderIDs = []string{"p1", "p2"}
+	if _, err := store.Save(context.Background(), input, 0); err != nil {
+		t.Fatalf("save providers: %v", err)
+	}
+
+	reopened, err := NewFileStore(StoreOptions{Path: path, Key: key})
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	snapshot := reopened.Snapshot()
+	view := snapshot.View()
+	if snapshot.Revision() != 1 || snapshot.Source() != SourceFile || len(view.Providers) != 2 ||
+		view.Providers[0].ID != "p1" || view.Providers[1].ID != "p2" ||
+		!view.Providers[0].HasAPIKey || !view.Providers[1].HasAPIKey ||
+		len(view.Groups) != 1 || len(view.Groups[0].ProviderIDs) != 2 ||
+		view.Groups[0].ProviderIDs[0] != "p1" || view.Groups[0].ProviderIDs[1] != "p2" {
+		t.Fatalf("reopened provider metadata/order mismatch: %+v", view)
+	}
+	first, firstOK := snapshot.Provider("p1")
+	secondProvider, secondOK := snapshot.Provider("p2")
+	if !firstOK || !secondOK || first.APIKey != firstSecret || secondProvider.APIKey != secondSecret {
+		t.Fatal("reopened provider keys were not retained")
+	}
+}
+
 func TestFileStoreWrongKeyTamperAndBadSchemaFailClosed(t *testing.T) {
 	store := openTempStore(t, StoreOptions{})
 	secret := "{{API_KEY_tamper_456}}"

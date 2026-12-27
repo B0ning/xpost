@@ -1325,12 +1325,15 @@ func TestConcurrentFallbackRace(t *testing.T) {
 func TestLegacyEnvSingleProvider(t *testing.T) {
 	var calls atomic.Int32
 	var mu sync.Mutex
-	var model, auth, path string
+	var model, auth, path, accept, origin, xOrigin string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		modelValue, _ := decodeTranslationRequest(r)
 		mu.Lock()
 		path = r.URL.Path
 		auth = r.Header.Get("Authorization")
+		accept = r.Header.Get("Accept")
+		origin = r.Header.Get("Origin")
+		xOrigin = r.Header.Get("X-Origin")
 		model = modelValue
 		mu.Unlock()
 		calls.Add(1)
@@ -1361,8 +1364,12 @@ func TestLegacyEnvSingleProvider(t *testing.T) {
 	}
 	mu.Lock()
 	gotPath, gotAuth, gotModel := path, auth, model
+	gotAccept, gotOrigin, gotXOrigin := accept, origin, xOrigin
 	mu.Unlock()
 	if gotPath != "/v1/chat/completions" || gotAuth != "Bearer legacy-test-key" || gotModel != "legacy-model" {
 		t.Fatalf("legacy request path=%q auth=%q model=%q", gotPath, gotAuth, gotModel)
+	}
+	if gotAccept != "application/json" || gotOrigin != "" || gotXOrigin != "" {
+		t.Fatalf("legacy request headers: Accept=%q Origin=%q X-Origin=%q", gotAccept, gotOrigin, gotXOrigin)
 	}
 }

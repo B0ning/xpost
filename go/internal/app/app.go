@@ -718,6 +718,24 @@ func guestQueueDepth(queue *updateQueue) int {
 func (s *server) health(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("cache-control", "no-store")
 	cardReady, ready, degraded, reasons := s.healthStatus()
+	providerStoreStatus := map[string]any{"ready": false}
+	if s.cfg.ProviderStoreErr != nil {
+		providerStoreStatus["status"] = "error"
+	} else if s.cfg.ProviderStore != nil {
+		if snapshot := s.cfg.ProviderStore.Snapshot(); snapshot != nil {
+			view := snapshot.View()
+			keyCount := 0
+			for _, configured := range view.Providers {
+				if configured.HasAPIKey {
+					keyCount++
+				}
+			}
+			providerStoreStatus = map[string]any{
+				"ready": true, "source": view.Source, "revision": view.Revision,
+				"providerCount": len(view.Providers), "configuredKeyCount": keyCount,
+			}
+		}
+	}
 	fyQueue := 0
 	if s.fyTranslate != nil {
 		fyQueue = s.fyTranslate.depth()
@@ -739,6 +757,7 @@ func (s *server) health(w http.ResponseWriter, _ *http.Request) {
 		"chosenQueue":      s.chosen.depth(),
 		"guestQueue":       guestQueueDepth(s.guestUpdates),
 		"fyTranslateQueue": fyQueue,
+		"providerStore":    providerStoreStatus,
 	})
 }
 

@@ -386,10 +386,11 @@ func (t *Translator) chatProvider(ctx context.Context, entry chainCandidate, tex
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("authorization", "Bearer "+p.APIKey)
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("Origin", "https://gemini.google.com")
-	req.Header.Set("X-Origin", "https://gemini.google.com")
+	if p.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.APIKey)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
 	resp, err := t.httpClient(entry).Do(req)
 	if err != nil {
 		return "", err
