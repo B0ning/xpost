@@ -1,4 +1,4 @@
-// XPost 部署：git 来源原地 redeploy；上传来源需 --replace 删除重建（恢复域名，不申请证书）。
+// XPost 部署：git 与 upload 来源均支持原地更新（恢复域名，不申请证书）。
 // 用法：CLOADY_TOKEN=cldy_… npm run deploy [-- --replace]
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { zipSync } from 'fflate';
 import {
   acquireDeployLock, changelogUnreleased, clipReleaseNotes, collectPackageFiles, DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled,
-  findProviderVolume, goBuildId, MAX_PROVIDER_BACKUP_BYTES, packageInclude, planProviderMigration,
+  findProviderVolume, goBuildId, MAX_PROVIDER_BACKUP_BYTES, packageInclude, planDeployAction, planProviderMigration,
   PROVIDER_VOLUME_MOUNT, providerStoreWithinMount, readProviderBackup, requireProviderBackupFiles,
   resolveEffectiveBotToken, resolveProviderMigrationPaths, restoreProviderBackup, sha256Hex, verifyProviderBackup,
 } from './deploy-lib.mjs';
@@ -37,6 +37,11 @@ const TG_LOG_CHAT = String(process.env.CLOADY_TG_LOG_CHAT ?? '946019147');
 // 已发布版本段不会再次读取；没有 CHANGELOG.md 时回退 CLOADY_CHANGELOG。
 const CHANGELOG_FILE = path.join(repo, 'CHANGELOG.md');
 const RELEASE_NOTES_MAX_RUNES = 3500;
+
+const GENERATED_VAR_KEYS = [
+  'BUILD', 'PORT', 'PUBLIC_DIR', 'FONT_FILE', 'FONT_FILE_SEMIBOLD', 'FONT_FILE_EMOJI',
+  'FONT_FILE_FALLBACKS', 'DEPLOY_LOG_CHAT', 'DEPLOY_NOTES',
+];
 
 // 本次要发送的条目只计算一次：注入应用的 DEPLOY_NOTES 与脚本自己发的日志
 // 都使用同一份内容。
@@ -240,7 +245,7 @@ async function backupProviderStore(appSlug, storePath) {
   return { entries: result.entries, retainedPath: saved.file };
 }
 
-async function prepareProviderStore({ backupExisting }) {
+async function prepareProviderStore({ backupExisting, allowExplicitBackup = true }) {
   const { priorStorePath, storePath } = resolveProviderMigrationPaths(deployBody.values, process.env);
   providerStorePath = storePath;
   if (!providerStoreWithinMount(providerStorePath, PROVIDER_VOLUME_MOUNT)) {
@@ -248,7 +253,7 @@ async function prepareProviderStore({ backupExisting }) {
     process.exit(2);
   }
   deployBody.values.PROVIDER_STORE_PATH = providerStorePath;
-  if (!backupExisting && !providerBackupOverride) return;
+  if (!backupExisting && (!providerBackupOverride || !allowExplicitBackup)) return;
   try {
     const backupPath = providerBackupOverride || !backupExisting ? providerStorePath : priorStorePath;
     providerBackup = await backupProviderStore(appName, backupPath);
@@ -322,7 +327,7 @@ async function verifyProviderStore(slug, storePath, entries) {
           .join(', ');
         log(`provider 配置可读校验通过（内容不打印）：${summary}`);
       } else {
-        log(`持久卷可读校验通过：${result.volume.kind}/${result.volume.name}(${result.volume.mountPath})；当前无 providers.json`);
+        log(`持久卷存在性校验通过：${result.volume.kind}/${result.volume.name}(${result.volume.mountPath})；未读取 provider 文件`);
       }
       return;
     } catch (e) {
@@ -333,6 +338,35 @@ async function verifyProviderStore(slug, storePath, entries) {
   throw new Error(`provider 配置健康校验失败：${lastError?.message ?? '未知错误'}`);
 }
 
+async function verifyProviderHealth(url, enabled, requireFile = false) {
+  if (!enabled || !url) return;
+  let lastStatus = '无响应';
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      const response = await fetch(new URL('/api/health', url), { signal: AbortSignal.timeout(15000) });
+      const health = await response.json();
+      const status = health?.providerStore;
+      if (status?.ready === true && typeof status.source === 'string'
+        && (!requireFile || status.source === 'file')
+        && Number.isInteger(status.revision)
+        && Number.isInteger(status.providerCount)
+        && Number.isInteger(status.configuredKeyCount)) {
+        log(`providerStore 健康诊断通过：ready=true source=${status.source} revision=${status.revision} providerCount=${status.providerCount} configuredKeyCount=${status.configuredKeyCount}`);
+        return;
+      }
+      lastStatus = JSON.stringify({
+        ready: status?.ready, source: status?.source, requireFile,
+        revision: status?.revision,
+        providerCount: status?.providerCount, configuredKeyCount: status?.configuredKeyCount,
+      });
+    } catch (e) {
+      lastStatus = e.message;
+    }
+    if (attempt < 5) await sleep(2000);
+  }
+  throw new Error(`providerStore 健康诊断失败：${lastStatus}`);
+}
+
 async function printDryRunPlan() {
   const vars = existing ? (await api(`/workspaces/${wsSlug}/apps/${appName}/vars${query}`)).vars ?? [] : [];
   const plainValues = {};
@@ -341,12 +375,14 @@ async function printDryRunPlan() {
   }
   const volumes = existing ? await listAppVolumes(appName) : [];
   const composeIncluded = Object.prototype.hasOwnProperty.call(files, 'docker-compose.yml');
+  const deployAction = planDeployAction({ existing, replace });
   const plan = planProviderMigration({
     values: plainValues,
     env: process.env,
     existing: Boolean(existing),
     volumes,
     composeIncluded,
+    inPlace: deployAction.action === 'update-in-place',
   });
   const storePath = plan.storePath;
   const priorStorePath = plan.priorStorePath;
@@ -354,8 +390,13 @@ async function printDryRunPlan() {
   const persistent = plan.persistent;
   log('dry-run：仅只读查询，不上传/删除/创建任何资源');
   log(`应用：${appName}（${existing ? `现有 ${existing.source?.type ?? 'unknown'}` : '新建'}，${env}/${region}），build=${BUILD}，打包 ${Object.keys(files).length} 个文件`);
-  log(`provider 存储（新应用）：${storePath}（持久卷 ${PROVIDER_VOLUME_MOUNT} ${persistent ? '内' : '外，部署会中止'}）；docker-compose.yml=${composeIncluded ? '已打包' : '缺失，部署会中止'}`);
-  if (existing) {
+  if (deployAction.action === 'update-in-place') {
+    log('现有 upload 应用将原地更新，PATCH 新 uploadId 并保留 provider 持久卷、变量与域名');
+  }
+  log(`provider 存储（目标应用）：${storePath}（持久卷 ${PROVIDER_VOLUME_MOUNT} ${persistent ? '内' : '外，部署会中止'}）；docker-compose.yml=${composeIncluded ? '已打包' : '缺失，部署会中止'}`);
+  if (deployAction.action === 'update-in-place') {
+    log(`原地更新将保留现有 provider 持久卷；${volume ? `检测到 ${volume.kind}/${volume.name}@${volume.mountPath}` : `未找到包含 ${storePath} 的持久卷，部署会中止`}`);
+  } else if (existing) {
     const pathNote = priorStorePath === storePath
       ? `路径 ${priorStorePath}`
       : `旧路径 ${priorStorePath} → 新路径 ${storePath}`;
@@ -452,7 +493,8 @@ try {
 process.on('exit', releaseDeployLock);
 process.on('SIGINT', () => { releaseDeployLock(); process.exit(130); });
 process.on('SIGTERM', () => { releaseDeployLock(); process.exit(143); });
-if (existing?.source?.type === 'git' && !replace) {
+const deployAction = planDeployAction({ existing, replace });
+if (deployAction.action === 'git-redeploy') {
   log(`检测到 git 来源，原地重新部署：${appName}（请确保已 push）`);
   await api(`/workspaces/${wsSlug}/apps/${appName}/redeploy${query}`, { method: 'POST' });
   const url = await waitForRunning(appName);
@@ -461,8 +503,8 @@ if (existing?.source?.type === 'git' && !replace) {
   log('部署完成 ✅');
   process.exit(0);
 }
-if (existing && !replace) {
-  console.error(`应用 ${appName} 已存在（来源：${existing.source?.type ?? '未知'}）。上传来源需删除重建（会丢失应用数据），加 --replace；git 来源会自动原地 redeploy。已停止，未上传或删除任何内容。`);
+if (deployAction.action === 'reject-existing') {
+  console.error(`应用 ${appName} 已存在（来源：${existing.source?.type ?? '未知'}）。请使用支持的来源或 --replace；已停止，未上传或删除任何内容。`);
   process.exit(2);
 }
 
@@ -515,8 +557,30 @@ if (deployBody.scale.memory > 1) {
   process.exit(2);
 }
 let restoreDomains = [];
+let inPlace = deployAction.action === 'update-in-place';
+let existingVars = [];
 if (existing) {
   const vars = (await api(`/workspaces/${wsSlug}/apps/${appName}/vars${query}`)).vars ?? [];
+  existingVars = vars;
+  if (inPlace) {
+    const priorProviderPath = vars.find((variable) => variable.key === 'PROVIDER_STORE_PATH')?.value;
+    if (priorProviderPath) deployBody.values.PROVIDER_STORE_PATH = priorProviderPath;
+    const priorBotToken = vars.find((variable) => variable.key === 'TELEGRAM_BOT_TOKEN');
+    if (priorBotToken?.isSecret && !localBotToken) {
+      resolvedBotToken = (await api(`/workspaces/${wsSlug}/apps/${appName}/vars/${priorBotToken.id}/reveal${query}`)).value;
+    }
+    await prepareProviderStore({ backupExisting: false, allowExplicitBackup: false });
+    const targetSlug = existing.slug ?? appName;
+    try {
+      await api(`/workspaces/${wsSlug}/apps/${targetSlug}${query}`, {
+        method: 'PATCH', body: { source: deployBody.source },
+      });
+    } catch (e) {
+      console.error(`部署中止：原地更新 upload 应用失败，旧应用保持不变：${e.message}`);
+      process.exit(2);
+    }
+    log(`现有 upload 应用已原地更新：${targetSlug}（provider 持久卷、变量与域名保留）`);
+  } else {
   const secretKeys = [];
   for (const variable of vars) {
     // RAILPACK_START_CMD 由平台按 startCmd 生成；随包注入会让 deploy 接口 500。
@@ -543,6 +607,7 @@ if (existing) {
     if (!list.some((item) => (item.slug === appName || item.name === appName) && item.env === env && item.region === region)) break;
     await sleep(3000);
   }
+  }
 } else {
   restoreDomains = readDomains();
   if (restoreDomains.length) log(`从本地记录恢复域名：${restoreDomains.map((d) => d.host).join(', ')}`);
@@ -562,36 +627,42 @@ for (const key of localSecretKeys) {
   }
 }
 
-log(`创建新应用：${appName}`);
 let created;
-for (let attempt = 1; attempt <= 6 && !created; attempt++) {
-  try {
-    created = await api(`/workspaces/${wsSlug}/deploy`, { method: 'POST', body: deployBody });
-  } catch (e) {
-    log(`创建失败（第 ${attempt} 次）：${e.message}`);
-    if (attempt === 6) {
-      if (providerBackup?.retainedPath) console.error(`旧应用已删除；加密备份保留在 ${providerBackup.retainedPath}`);
-      throw e;
-    }
-    await sleep(15000);
-  }
-}
-log('已创建，等待运行…');
-const slug = (created.app ?? created).slug ?? appName;
-const url = await waitForRunning(slug);
+let slug = existing?.slug ?? appName;
+let url;
 let providerRestore = null;
-try {
-  providerRestore = await restoreProviderStore(slug, providerStorePath, providerBackup);
-} catch (e) {
-  console.error(`部署中止：${e.message}`);
-  if (providerBackup?.retainedPath) {
-    console.error(`加密备份保留在：${providerBackup.retainedPath}；修复后可用 CLOADY_PROVIDER_BACKUP_FILE=${providerBackup.retainedPath} 重新执行 --replace。`);
+if (!inPlace) {
+  log(`创建新应用：${appName}`);
+  for (let attempt = 1; attempt <= 6 && !created; attempt++) {
+    try {
+      created = await api(`/workspaces/${wsSlug}/deploy`, { method: 'POST', body: deployBody });
+    } catch (e) {
+      log(`创建失败（第 ${attempt} 次）：${e.message}`);
+      if (attempt === 6) {
+        if (providerBackup?.retainedPath) console.error(`旧应用已删除；加密备份保留在 ${providerBackup.retainedPath}`);
+        throw e;
+      }
+      await sleep(15000);
+    }
   }
-  log(`新应用已创建：${slug}${url ? ` (${url})` : ''}，但 provider 数据尚未完成恢复。`);
-  process.exit(2);
+  log('已创建，等待运行…');
+  slug = (created.app ?? created).slug ?? appName;
+}
+url = await waitForRunning(slug);
+if (!inPlace) {
+  try {
+    providerRestore = await restoreProviderStore(slug, providerStorePath, providerBackup);
+  } catch (e) {
+    console.error(`部署中止：${e.message}`);
+    if (providerBackup?.retainedPath) {
+      console.error(`加密备份保留在：${providerBackup.retainedPath}；修复后可用 CLOADY_PROVIDER_BACKUP_FILE=${providerBackup.retainedPath} 重新执行 --replace。`);
+    }
+    log(`新应用已创建：${slug}${url ? ` (${url})` : ''}，但 provider 数据尚未完成恢复。`);
+    process.exit(2);
+  }
 }
 const publicBase = String(process.env.CLOADY_PUBLIC_BASE ?? '').trim() || url;
-const currentVars = (await api(`/workspaces/${wsSlug}/apps/${slug}/vars${query}`)).vars ?? [];
+let currentVars = inPlace ? existingVars : (await api(`/workspaces/${wsSlug}/apps/${slug}/vars${query}`)).vars ?? [];
 const upsertVar = async (key, value, isSecret = false) => {
   const found = currentVars.find((v) => v.key === key);
   if (found) {
@@ -602,10 +673,14 @@ const upsertVar = async (key, value, isSecret = false) => {
     currentVars.push({ key, value, isSecret });
   }
 };
+for (const key of GENERATED_VAR_KEYS) {
+  await upsertVar(key, deployBody.values[key]);
+}
 await upsertVar('TELEGRAM_PUBLIC_BASE', publicBase);
 await upsertVar('PUBLIC_ASSET_BASE', publicBase);
 if (providerStorePath) await upsertVar('PROVIDER_STORE_PATH', providerStorePath);
 if (localBotToken) await upsertVar('TELEGRAM_BOT_TOKEN', localBotToken, true);
+if (process.env.PROVIDER_CONFIG_KEY) await upsertVar('PROVIDER_CONFIG_KEY', process.env.PROVIDER_CONFIG_KEY, true);
 resolvedBotToken = resolveEffectiveBotToken(localBotToken, resolvedBotToken);
 // Cloady applies variable updates asynchronously; restarting immediately can
 // start the new process with the previous (non-HTTPS) public base.
@@ -686,6 +761,14 @@ for (const domain of restoreDomains) {
   log(`域名已恢复（不申请证书）：${domain.host}`);
 }
 await verifyVersion(url);
+const providerConfigEnabled = Boolean(process.env.PROVIDER_CONFIG_KEY)
+  || currentVars.some((variable) => variable.key === 'PROVIDER_CONFIG_KEY');
+try {
+  await verifyProviderHealth(url, providerConfigEnabled, inPlace);
+} catch (e) {
+  console.error(`部署中止：${e.message}`);
+  process.exit(2);
+}
 try {
   await verifyProviderStore(slug, providerStorePath, providerRestore?.entries ?? []);
 } catch (e) {

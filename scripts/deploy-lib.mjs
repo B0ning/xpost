@@ -474,12 +474,12 @@ export function resolveProviderMigrationPaths(values = {}, env = {}) {
  * the new app/restore target uses the newly resolved path.
  */
 export function planProviderMigration({
-  values = {}, env = {}, existing = false, volumes = [], composeIncluded = true,
+  values = {}, env = {}, existing = false, volumes = [], composeIncluded = true, inPlace = false,
 } = {}) {
   const { priorStorePath, storePath } = resolveProviderMigrationPaths(values, env);
-  const backupStorePath = existing ? priorStorePath : storePath;
+  const backupStorePath = existing && !inPlace ? priorStorePath : storePath;
   const backupVolume = existing ? findProviderVolume(volumes, backupStorePath) : null;
-  const backupEntries = backupVolume ? providerBackupEntries(backupVolume, backupStorePath) : [];
+  const backupEntries = backupVolume && !inPlace ? providerBackupEntries(backupVolume, backupStorePath) : [];
   const persistent = providerStoreWithinMount(storePath, PROVIDER_VOLUME_MOUNT);
   return {
     priorStorePath,
@@ -491,4 +491,18 @@ export function planProviderMigration({
     composeIncluded: Boolean(composeIncluded),
     ok: persistent && Boolean(composeIncluded) && (!existing || Boolean(backupVolume)),
   };
+}
+
+/** Decide whether an existing app can be updated without replacing its resources. */
+export function planDeployAction({ existing = null, replace = false } = {}) {
+  if (!existing) return { action: 'create', inPlace: false, retainProviderVolume: false };
+  const sourceType = String(existing.source?.type ?? '').toLowerCase();
+  if (sourceType === 'git' && !replace) {
+    return { action: 'git-redeploy', inPlace: true, retainProviderVolume: true };
+  }
+  if (sourceType === 'upload') {
+    return { action: 'update-in-place', inPlace: true, retainProviderVolume: true };
+  }
+  if (!replace) return { action: 'reject-existing', inPlace: false, retainProviderVolume: true };
+  return { action: 'recreate', inPlace: false, retainProviderVolume: false };
 }
