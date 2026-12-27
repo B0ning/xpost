@@ -711,7 +711,7 @@ func TestAllProvidersFailedSanitizedAndTraceMetrics(t *testing.T) {
 			continue
 		}
 		attemptEvents++
-		for _, field := range []string{"group_id=", "group_name=", "provider_id=", "provider_name=", "attempt=", "error_class=", "error_detail=", "duration_ms=", "outcome=", "fallback="} {
+		for _, field := range []string{"group_id=", "group_name=", "provider_id=", "provider_name=", "provider_revision=", "chain_index=", "attempt=", "error_class=", "error_detail=", "duration_ms=", "outcome=", "fallback=", "selected="} {
 			if !strings.Contains(event.Detail, field) {
 				t.Fatalf("trace event missing %s: %s", field, event.Detail)
 			}
@@ -747,6 +747,9 @@ func TestAllProvidersFailedSanitizedAndTraceMetrics(t *testing.T) {
 	logText := logs.String()
 	for _, want := range []string{
 		`"msg":"translate attempt failed"`,
+		`"provider_revision"`,
+		`"chain_index"`,
+		`"selected":false`,
 		`"error_detail":"http_status=503"`,
 		`"error_detail":"http_status=401"`,
 	} {
@@ -758,6 +761,71 @@ func TestAllProvidersFailedSanitizedAndTraceMetrics(t *testing.T) {
 		if strings.Contains(logText, forbidden) {
 			t.Fatalf("translate log leaked %q: %s", forbidden, logText)
 		}
+	}
+}
+
+func TestProviderReorderRefreshesObservableChain(t *testing.T) {
+	var mu sync.Mutex
+	var order []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		model, _ := decodeTranslationRequest(r)
+		mu.Lock()
+		order = append(order, model)
+		mu.Unlock()
+		if model == "p1" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		writeTranslationJSON(w, "这是 p2 提供方的中文译文。")
+	}))
+	defer server.Close()
+	store := newProviderStore(t)
+	inputs := []provider.ProviderInput{
+		testProviderInput("p1", "Provider One", "p1", server.URL, "key-one", 1, 0),
+		testProviderInput("p2", "Provider Two", "p2", server.URL, "key-two", 1, 0),
+	}
+	saveProviderConfig(t, store, inputs, []provider.Group{testGroup("g", true, "p1", "p2")})
+	tr := fastFallbackTranslator(store)
+	traceStore := trace.NewStore(10, 50)
+	firstTrace := traceStore.Start()
+	firstCtx := traceStore.ToContext(context.Background(), firstTrace)
+	if got, err := tr.Translate(firstCtx, "first source"); err != nil || got != "这是 p2 提供方的中文译文。" {
+		t.Fatalf("first Translate = %q, err=%v", got, err)
+	}
+	firstRevision := store.Snapshot().Revision()
+	saveProviderConfig(t, store, inputs, []provider.Group{testGroup("g", true, "p2", "p1")})
+	if store.Snapshot().Revision() <= firstRevision {
+		t.Fatalf("provider revision did not advance: before=%d after=%d", firstRevision, store.Snapshot().Revision())
+	}
+	secondTrace := traceStore.Start()
+	secondCtx := traceStore.ToContext(context.Background(), secondTrace)
+	if got, err := tr.Translate(secondCtx, "second source"); err != nil || got != "这是 p2 提供方的中文译文。" {
+		t.Fatalf("second Translate = %q, err=%v", got, err)
+	}
+	mu.Lock()
+	gotOrder := append([]string(nil), order...)
+	mu.Unlock()
+	if len(gotOrder) < 3 || gotOrder[2] != "p2" {
+		t.Fatalf("request order = %v, want reordered request to start with p2", gotOrder)
+	}
+	events, ok := traceStore.Snapshot(secondTrace)
+	if !ok {
+		t.Fatal("missing second translation trace")
+	}
+	var attempt, winner bool
+	for _, event := range events {
+		if event.Stage != "translate" {
+			continue
+		}
+		if strings.Contains(event.Detail, "provider_id=p2") && strings.Contains(event.Detail, "provider_revision=") && strings.Contains(event.Detail, "chain_index=0") && strings.Contains(event.Detail, "selected=true") {
+			attempt = true
+		}
+		if strings.Contains(event.Detail, "winner ") && strings.Contains(event.Detail, "provider_id=p2") && strings.Contains(event.Detail, "provider_revision=") && strings.Contains(event.Detail, "chain_index=0") && strings.Contains(event.Detail, "selected=true") {
+			winner = true
+		}
+	}
+	if !attempt || !winner {
+		t.Fatalf("second trace missing selected p2 attempt/winner: %#v", events)
 	}
 }
 

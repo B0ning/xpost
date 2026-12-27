@@ -111,6 +111,30 @@ func testTweet() *model.Tweet {
 	}
 }
 
+func TestAuthorNameFallsBackToScreenNameWhenGlyphsAreMissing(t *testing.T) {
+	medium, semibold := fontPaths(t)
+	renderer := New(Config{FontFile: medium, SemiboldFile: semibold})
+	if err := renderer.Ready(); err != nil {
+		t.Skipf("font asset not available: %v", err)
+	}
+	missing := &model.Tweet{ID: "missing", Text: "body", Author: model.Author{Name: "𮭟", ScreenName: "kknmoe"}}
+	node := flatten(missing)[0]
+	renderer.prepareNode(context.Background(), node, []image.Image{nil})
+	if node.name != "@kknmoe" {
+		t.Fatalf("display name = %q, want visible screen-name fallback", node.name)
+	}
+	if node.handle != "" {
+		t.Fatalf("handle = %q, want duplicate handle cleared", node.handle)
+	}
+
+	ordinary := &model.Tweet{ID: "ordinary", Text: "body", Author: model.Author{Name: "Alice", ScreenName: "alice"}}
+	ordinaryNode := flatten(ordinary)[0]
+	renderer.prepareNode(context.Background(), ordinaryNode, []image.Image{nil})
+	if ordinaryNode.name != "Alice" || ordinaryNode.handle != "@alice" {
+		t.Fatalf("ordinary author = name %q handle %q", ordinaryNode.name, ordinaryNode.handle)
+	}
+}
+
 func TestRenderTimelineCard(t *testing.T) {
 	medium, semibold := fontPaths(t)
 	renderer := New(Config{FontFile: medium, SemiboldFile: semibold})
