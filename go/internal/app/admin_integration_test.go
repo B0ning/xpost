@@ -120,6 +120,28 @@ func TestAdminRouteMountedWithEnvStore(t *testing.T) {
 		t.Fatalf("unexpected session: %s", body)
 	}
 
+	status, _, healthBody := adminRequest(t, http.DefaultClient, http.MethodGet, server.URL+"/api/health", "", nil)
+	if status != http.StatusOK || strings.Contains(string(healthBody), "sk-integration-legacy") {
+		t.Fatalf("health diagnostic status=%d body=%s", status, healthBody)
+	}
+	var health struct {
+		ProviderStore struct {
+			Ready              bool   `json:"ready"`
+			Source             string `json:"source"`
+			Revision           uint64 `json:"revision"`
+			ProviderCount      int    `json:"providerCount"`
+			ConfiguredKeyCount int    `json:"configuredKeyCount"`
+		} `json:"providerStore"`
+	}
+	if err := json.Unmarshal(healthBody, &health); err != nil {
+		t.Fatalf("decode health: %v", err)
+	}
+	if !health.ProviderStore.Ready || health.ProviderStore.Source != "legacy_env" ||
+		health.ProviderStore.Revision != 0 || health.ProviderStore.ProviderCount != 1 ||
+		health.ProviderStore.ConfiguredKeyCount != 1 {
+		t.Fatalf("unexpected provider store diagnostic: %s", healthBody)
+	}
+
 	loginBody, err := json.Marshal(map[string]string{"password": adminPassword})
 	if err != nil {
 		t.Fatal(err)
