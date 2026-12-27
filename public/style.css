@@ -81,7 +81,8 @@ blockquote { margin: 0; }
   gap: 8px;
   width: 100%;
   max-width: 760px;
-  height: 66px;
+  min-height: 66px;
+  height: auto;
   padding: 8px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
@@ -96,7 +97,8 @@ blockquote { margin: 0; }
 .go-form textarea {
   flex: 1;
   min-width: 0;
-  height: 100%;
+  min-height: 48px;
+  height: auto;
   padding: 0 14px;
   border: 0;
   background: transparent;
@@ -104,10 +106,12 @@ blockquote { margin: 0; }
   caret-color: var(--primary);
   font-family: inherit;
   font-size: 16px;
-  line-height: 48px;
+  line-height: 1.5;
   outline: none;
   resize: none;
-  overflow: hidden;
+  overflow-y: hidden;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 .go-form textarea::placeholder { color: var(--text-dim); }
 .go-form .btn {
@@ -218,10 +222,38 @@ blockquote { margin: 0; }
   box-shadow: var(--shadow-sm);
   font-size: 14px;
 }
-.side-actions .fab.btn-primary { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
-.side-actions .fab.btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+.side-actions .fab.btn-primary { background: var(--surface-2); border-color: var(--border); color: var(--text-2); font-weight: 400; }
+.side-actions .fab.btn-primary:hover { background: var(--surface-3); border-color: var(--border-strong); color: var(--text); }
 .side-actions .fab.btn-ghost { background: var(--surface-2); border-color: var(--border); color: var(--text); }
 .side-actions .fab.btn-ghost:hover { background: var(--surface-3); border-color: var(--border-strong); color: var(--text); }
+.side-parse {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: start;
+  width: 100%;
+}
+.side-parse-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 46px;
+  max-height: 120px;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  color: var(--text);
+  caret-color: var(--primary);
+  font: inherit;
+  line-height: 22px;
+  resize: none;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.side-parse-input:focus { border-color: var(--primary); }
+.side-parse-input[aria-invalid="true"] { border-color: var(--warn); }
+.side-parse-submit { height: 46px; min-width: 72px; padding: 0 16px; justify-content: center; }
+.side-parse-error { grid-column: 1 / -1; min-height: 18px; color: var(--warn); font-size: 12px; line-height: 18px; }
 .action-label { white-space: nowrap; }
 .action-key { margin-left: auto; color: var(--text-dim); font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font-size: 11px; }
 .view-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
@@ -229,22 +261,22 @@ blockquote { margin: 0; }
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 32px;
+  height: 46px;
   padding: 0 11px;
   border: 1px solid var(--border);
-  border-radius: 999px;
+  border-radius: var(--radius-md);
   background: var(--surface-2);
   color: var(--text-2);
   font-size: 12px;
   line-height: 1;
   white-space: nowrap;
+  box-shadow: var(--shadow-sm);
   transition: background-color .15s ease, border-color .15s ease, color .15s ease;
 }
 .view-chip:hover { background: var(--surface-3); border-color: var(--border-strong); color: var(--text); }
 .view-chip.is-active { border-color: var(--primary-border); background: var(--primary-soft); color: var(--primary); }
 .view-key { color: var(--text-dim); font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font-size: 11px; }
 .view-chip.is-active .view-key { color: var(--primary); }
-.view-chip--refresh { border-style: dashed; }
 .card {
   padding: 20px;
   border: 1px solid var(--divider);
@@ -253,7 +285,7 @@ blockquote { margin: 0; }
   box-shadow: var(--shadow-sm);
 }
 .card-main { box-shadow: var(--shadow-md); }
-.card-trace { margin: auto 0 0; padding-top: 14px; color: var(--text-dim); font-size: 12px; line-height: 18px; text-align: left; font-variant-numeric: tabular-nums; }
+.card-trace { margin: 0; padding-top: 0; color: var(--text-dim); font-size: 12px; line-height: 18px; text-align: left; font-variant-numeric: tabular-nums; }
 .head { display: flex; gap: 12px; margin-bottom: 12px; align-items: flex-start; }
 .qr-canvas {
   display: block;
@@ -579,11 +611,11 @@ blockquote { margin: 0; }
   box-shadow: var(--focus-ring);
 }
 @media (max-width: 960px) {
-  .page { max-width: 800px; padding: 14px 12px calc(156px + env(safe-area-inset-bottom)); }
+  .page { max-width: 800px; padding: 14px 12px calc(300px + env(safe-area-inset-bottom)); }
   .page.iv-shell { max-width: 640px; padding: 14px 12px calc(60px + env(safe-area-inset-bottom)); }
   .content-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .side-rail { display: contents; min-height: 0; }
-  .view-chip { height: 44px; padding: 0 12px; }
+  .view-chip { height: 46px; padding: 0 12px; }
   .viewer-close { width: 44px; height: 44px; }
   .video-download { height: 44px; padding: 0 14px; }
   .export-option { min-height: 44px; }
@@ -617,10 +649,13 @@ blockquote { margin: 0; }
     padding: 0 8px;
   }
   .side-actions .fab { flex: 1 1 0; width: auto; min-width: 0; height: 46px; padding: 0 8px; justify-content: center; }
+  .side-actions > .card-trace { flex: 0 0 100%; order: 99; padding-top: 0; }
+  .side-parse { flex: 0 0 100%; }
+  .side-parse-input { max-height: 92px; }
 }
 
 @media (max-width: 640px) {
-  .page { padding: 10px 10px calc(156px + env(safe-area-inset-bottom)); }
+  .page { padding: 10px 10px calc(300px + env(safe-area-inset-bottom)); }
   .page.iv-shell { padding: 12px 10px calc(60px + env(safe-area-inset-bottom)); }
   .view-bar { gap: 6px; }
   .view-chip { height: 44px; padding: 0 12px; font-size: 12px; gap: 6px; }
@@ -633,7 +668,7 @@ blockquote { margin: 0; }
   .media { gap: 4px; }
   .media--cols-3 { --media-cols: 2; }
   .side-actions { gap: 6px; padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); }
-  .side-rail > .card-trace { display: none; }
+  .side-actions > .card-trace { display: block; }
   .side-actions .fab { height: 46px; padding: 0 6px; font-size: 13px; gap: 6px; }
   .side-actions .action-key { display: none; }
   .side-actions .fab svg { width: 18px; height: 18px; }

@@ -93,11 +93,10 @@ function renderQrCanvas(url) {
   }
   const quiet = 2; // matches the export card QR quiet zone
   const total = matrix.length + quiet * 2;
-  // For normal post URLs, paint whole modules at the displayed size instead
-  // of resampling a larger bitmap into uneven modules at small viewports.
-  const size = Math.max(POST_MARK_SIZE, total);
-  const cell = Math.floor(size / total);
-  const inset = Math.floor((size - matrix.length * cell) / 2);
+  // Keep the CSS box at 64px while drawing at 4x resolution. Fractional
+  // cells preserve the QR symbol's quiet zone and make it fill the preview.
+  const backingSize = POST_MARK_SIZE * 4;
+  const cell = backingSize / total;
   const canvas = h('canvas', {
     class: 'qr-canvas',
     role: 'img',
@@ -105,14 +104,14 @@ function renderQrCanvas(url) {
     'aria-label': `原帖二维码：${url}`,
     'data-qr-url': url,
   });
-  canvas.width = size;
-  canvas.height = size;
+  canvas.width = backingSize;
+  canvas.height = backingSize;
   const ctx = canvas.getContext('2d');
   ctx.fillStyle = '#ffffff';
   for (let row = 0; row < matrix.length; row++) {
     for (let col = 0; col < matrix.length; col++) {
       if (!matrix[row][col]) continue;
-      ctx.fillRect(inset + col * cell, inset + row * cell, cell, cell);
+      ctx.fillRect((quiet + col) * cell, (quiet + row) * cell, cell, cell);
     }
   }
   return canvas;
@@ -2187,6 +2186,48 @@ function viewToolbar() {
   return h('div', { class: 'view-bar', role: 'group', 'aria-label': '视图选项' }, ...chips);
 }
 
+// Keep result-page parsing identical to the homepage's accepted URL forms.
+function parseXLink(value) {
+  const source = String(value ?? '').trim();
+  const status = /(?:x\.com|twitter\.com)\/([A-Za-z0-9_]{1,20})\/status\/(\d+)/.exec(source);
+  if (status) return `/${status[1]}/status/${status[2]}`;
+  const article = /(?:x\.com|twitter\.com)\/i\/article\/(\d+)/.exec(source);
+  if (article) return `/i/article/${article[1]}`;
+  return '';
+}
+
+function sideParsePanel() {
+  const input = h('textarea', {
+    class: 'side-parse-input', rows: '1', inputmode: 'url', dir: 'ltr',
+    autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
+    placeholder: 'https://x.com/...', 'aria-label': '解析新链接',
+  });
+  const error = h('div', { class: 'side-parse-error', role: 'alert', 'aria-live': 'polite' });
+  const fit = () => {
+    input.style.height = 'auto';
+    const cap = 120;
+    const required = Math.max(46, input.scrollHeight);
+    input.style.height = `${Math.min(required, cap)}px`;
+    input.style.overflowY = required > cap ? 'auto' : 'hidden';
+  };
+  input.addEventListener('input', () => { error.textContent = ''; input.removeAttribute('aria-invalid'); fit(); });
+  const form = h('form', {
+    class: 'side-parse', autocomplete: 'off',
+    onSubmit: (event) => {
+      event.preventDefault();
+      const path = parseXLink(input.value);
+      if (!path) {
+        error.textContent = '请输入 x.com 或 twitter.com 的推文/文章链接';
+        input.setAttribute('aria-invalid', 'true');
+        return;
+      }
+      location.href = path;
+    },
+  }, input, h('button', { class: 'btn btn-primary side-parse-submit', type: 'submit' }, '解析'), error);
+  requestAnimationFrame(fit);
+  return form;
+}
+
 async function openExportPreview(current) {
   try {
     const previewBlob = await renderImage(current);
@@ -2334,8 +2375,7 @@ function renderTweet(tweet, onExport) {
         ),
       ),
       h('aside', { class: 'side-rail', 'aria-label': '帖子操作' },
-        h('div', { class: 'side-actions' }, viewToolbar(), exportBtn, originalLink, copyBtn),
-        trace,
+        h('div', { class: 'side-actions' }, viewToolbar(), sideParsePanel(), exportBtn, originalLink, copyBtn, trace),
       ),
     ),
   );
