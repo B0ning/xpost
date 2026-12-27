@@ -495,14 +495,45 @@ export function planProviderMigration({
 
 /** Decide whether an existing app can be updated without replacing its resources. */
 export function planDeployAction({ existing = null, replace = false } = {}) {
-  if (!existing) return { action: 'create', inPlace: false, retainProviderVolume: false };
+  if (!existing) return { action: 'create', inPlace: false, retainProviderVolume: false, triggerDeploy: false };
   const sourceType = String(existing.source?.type ?? '').toLowerCase();
   if (sourceType === 'git' && !replace) {
-    return { action: 'git-redeploy', inPlace: true, retainProviderVolume: true };
+    return { action: 'git-redeploy', inPlace: true, retainProviderVolume: true, triggerDeploy: false };
   }
   if (sourceType === 'upload') {
-    return { action: 'update-in-place', inPlace: true, retainProviderVolume: true };
+    return { action: 'update-in-place', inPlace: true, retainProviderVolume: true, triggerDeploy: true };
   }
-  if (!replace) return { action: 'reject-existing', inPlace: false, retainProviderVolume: true };
-  return { action: 'recreate', inPlace: false, retainProviderVolume: false };
+  if (!replace) return { action: 'reject-existing', inPlace: false, retainProviderVolume: true, triggerDeploy: false };
+  return { action: 'recreate', inPlace: false, retainProviderVolume: false, triggerDeploy: false };
+}
+
+const DEPLOY_SUCCESS_STATUSES = new Set(['live', 'succeeded', 'success', 'completed', 'complete']);
+const DEPLOY_FAILURE_STATUSES = new Set(['failed', 'error', 'canceled', 'cancelled']);
+
+/**
+ * Classify one Cloady deploy frame. An app's running/live status is not enough:
+ * the frame must belong to the requested deploy and have a terminal deploy status.
+ */
+export function classifyDeployFrame(frame, expectedId = '') {
+  const deploy = frame && Object.prototype.hasOwnProperty.call(frame, 'deploy') ? frame.deploy : frame;
+  if (!deploy || typeof deploy !== 'object') {
+    return { terminal: false, ok: false, reason: 'missing', id: '', status: '' };
+  }
+  const id = String(deploy.id ?? '');
+  const status = String(deploy.status ?? '').toLowerCase();
+  if (expectedId && id !== expectedId) {
+    return { terminal: false, ok: false, reason: 'different-deploy', id, status };
+  }
+  if (DEPLOY_SUCCESS_STATUSES.has(status)) {
+    return { terminal: true, ok: true, reason: 'succeeded', id, status };
+  }
+  if (DEPLOY_FAILURE_STATUSES.has(status)) {
+    return { terminal: true, ok: false, reason: 'failed', id, status };
+  }
+  return { terminal: false, ok: false, reason: 'pending', id, status };
+}
+
+/** Render the fields needed to diagnose a failed target-build verification. */
+export function formatVersionFailure({ targetBuild, onlineBuild, deployId, deployStatus } = {}) {
+  return `版本校验失败：目标 build=${targetBuild || 'unknown'}，线上 build=${onlineBuild || 'unavailable'}，deploy id=${deployId || 'unknown'} status=${deployStatus || 'unknown'}`;
 }
