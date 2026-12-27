@@ -322,11 +322,14 @@ const (
 // overrides design v2's original-first order. Both go through the same URL
 // deletion as the export card: the link card and article block below already
 // carry the destination, so the body must not repeat it as a URL. A post
-// without a translation keeps the plain body and no labels.
+// that did not require translation keeps the plain body and no labels.
 func writeText(out *strings.Builder, tweet *model.Tweet, limit int) {
 	original := strings.TrimSpace(stripBodyLinks(tweet.Text, tweet))
 	translated := strings.TrimSpace(stripBodyLinks(tweet.Translation, tweet))
 	if translated == "" || translated == original {
+		if tweet.TranslationFailed && original != "" {
+			out.WriteString(`<p><b>原文 · ` + model.TranslationUnavailable + `</b></p>`)
+		}
 		writeBodyText(out, original, limit)
 		return
 	}

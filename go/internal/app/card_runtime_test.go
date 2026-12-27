@@ -16,7 +16,9 @@ import (
 
 	"xpost/internal/card"
 	"xpost/internal/model"
+	"xpost/internal/rich"
 	"xpost/internal/service"
+	"xpost/internal/trace"
 	"xpost/internal/translate"
 	"xpost/internal/upstream"
 )
@@ -445,10 +447,25 @@ func TestPartialFullCardAndCoverRecoverAfterProvider504(t *testing.T) {
 		PublicBase: "https://xpost.test",
 	})
 	// A previous Full caller can leave a usable thread with only the quote translated.
-	first, err := tweets.Full(t.Context(), id)
+	traces := trace.NewStore(1, 64)
+	traceID := traces.Start()
+	first, err := tweets.Full(traces.ToContext(t.Context(), traceID), id)
 	if err != nil || failures.Load() == 0 || first.Text != "English main post." || first.Translation != "" ||
 		first.Quote == nil || first.Quote.Translation != "引用帖译文" {
 		t.Fatalf("expected main 504 and translated quote: full=%+v err=%v failures=%d", first, err, failures.Load())
+	}
+	events, _ := traces.Lookup(traceID)
+	if !bytes.Contains(events, []byte("main failed")) || !bytes.Contains(events, []byte("quote ok depth=1")) {
+		t.Errorf("trace does not distinguish the failed main post and successful quote: %s", events)
+	}
+	fold := rich.BuildWith(first, rich.Options{})
+	if strings.Count(fold, model.TranslationUnavailable) != 1 || !strings.Contains(fold, "引用帖译文") ||
+		!strings.Contains(fold, model.TranslationUnavailable+"</b></p><p>English main post.</p>") {
+		t.Errorf("missing translation notice on the wrong post: %s", fold)
+	}
+	only := rich.BuildWith(tweets.Present(first, model.View{TranslationOnly: true}), rich.Options{})
+	if strings.Count(only, model.TranslationUnavailable) != 1 || strings.Contains(only, "English main post.") {
+		t.Errorf("translation-only fold repeated the notice or leaked the original: %s", only)
 	}
 	url := ts.URL + "/api/card/" + id + "?telegram=album"
 	key := cardKey(id, model.View{}, telegramFold)
@@ -487,6 +504,9 @@ func TestPartialFullCardAndCoverRecoverAfterProvider504(t *testing.T) {
 	checkCaches(true)
 	if got := tweets.CachedFull(id); got == nil || got.Translation != "主帖恢复后的译文" {
 		t.Errorf("same card URL did not refresh the main translation: %+v", got)
+	} else if fold := rich.BuildWith(got, rich.Options{}); strings.Contains(fold, model.TranslationUnavailable) ||
+		!strings.Contains(fold, "主帖恢复后的译文") || !strings.Contains(fold, "引用帖译文") {
+		t.Errorf("recovered fold = %s", fold)
 	}
 	if bytes.Equal(original, translated) || bytes.Equal(originalCover, translatedCover) {
 		t.Error("card or cover still shows the partial image after recovery")

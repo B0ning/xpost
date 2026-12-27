@@ -700,8 +700,8 @@ type cardNode struct {
 }
 
 // cardTextBlock is one labelled body section. The translation comes first,
-// then the original under its own label; an untranslated node has one unlabeled
-// block.
+// then the original under its own label. Only a failed translation adds a
+// notice to an original-only block.
 type cardTextBlock struct {
 	label      string
 	labelColor color.Color
@@ -710,6 +710,9 @@ type cardTextBlock struct {
 
 func (n *cardNode) textBlocks() []cardTextBlock {
 	if len(n.translation) == 0 {
+		if n.tweet.TranslationFailed && len(n.lines) > 0 {
+			return []cardTextBlock{{label: "原文 · " + model.TranslationUnavailable, labelColor: goldColor, lines: n.lines}}
+		}
 		return []cardTextBlock{{lines: n.lines}}
 	}
 	label, labelColor := "译文", blueColor

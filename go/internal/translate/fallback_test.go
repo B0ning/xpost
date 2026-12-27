@@ -202,6 +202,30 @@ func TestBusinessErrorsDoNotRetryAndSwitchProviders(t *testing.T) {
 	}
 }
 
+func TestGatewayTimeoutFallsBackWithinAttemptLimit(t *testing.T) {
+	var primary, backup atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		model, _ := decodeTranslationRequest(r)
+		if model == "primary" {
+			primary.Add(1)
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		backup.Add(1)
+		writeTranslationJSON(w, "备用服务返回的主帖译文。")
+	}))
+	defer server.Close()
+	store := newProviderStore(t)
+	saveProviderConfig(t, store, []provider.ProviderInput{
+		testProviderInput("p", "Primary", "primary", server.URL, "key-p", 2, 0),
+		testProviderInput("b", "Backup", "backup", server.URL, "key-b", 1, 0),
+	}, []provider.Group{testGroup("g", true, "p", "b")})
+	got, err := fastFallbackTranslator(store).Translate(t.Context(), "English main post.")
+	if err != nil || got != "备用服务返回的主帖译文。" || primary.Load() != 2 || backup.Load() != 1 {
+		t.Fatalf("translation=%q err=%v attempts: primary=%d backup=%d", got, err, primary.Load(), backup.Load())
+	}
+}
+
 func TestTimeoutSkipsNextProviderWithoutRetry(t *testing.T) {
 	var slowCalls, fastCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

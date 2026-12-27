@@ -82,7 +82,7 @@ func TestFullPartialTranslationRetriesAfterPartialTTL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Translation != "" || translationCalls.Load() != 1 {
+	if first.Translation != "" || !first.TranslationFailed || translationCalls.Load() != 1 {
 		t.Fatalf("first full = %q, translation calls = %d; want failed translation", first.Translation, translationCalls.Load())
 	}
 	if entry := fullCacheEntry(t, svc, "1"); !entry.partial {
@@ -97,7 +97,7 @@ func TestFullPartialTranslationRetriesAfterPartialTTL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.Translation != "这是完整的中文译文。" || translationCalls.Load() != 2 {
+	if second.Translation != "这是完整的中文译文。" || second.TranslationFailed || translationCalls.Load() != 2 {
 		t.Fatalf("retry full = %q, translation calls = %d", second.Translation, translationCalls.Load())
 	}
 	if entry := fullCacheEntry(t, svc, "1"); entry.partial {
@@ -219,6 +219,9 @@ func TestFullPartialQuoteFailureRetriesAfterPartialTTL(t *testing.T) {
 	}
 	if first.Quote == nil || first.Quote.ID != "3" {
 		t.Fatalf("base quote missing: %#v", first.Quote)
+	}
+	if first.TranslationFailed || first.Quote.TranslationFailed {
+		t.Fatal("a quote fetch failure should not mark a translation as failed")
 	}
 	if entry := fullCacheEntry(t, svc, "1"); !entry.partial {
 		t.Fatal("failed quote enrichment was cached as complete")

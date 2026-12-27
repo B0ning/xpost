@@ -192,6 +192,7 @@ type Tweet struct {
 	Text               string       `json:"text"`
 	Translation        string       `json:"translation,omitempty"`
 	TranslationPending bool         `json:"translationPending,omitempty"`
+	TranslationFailed  bool         `json:"-"` // This post's own translation attempt failed.
 	ReplyingTo         *ReplyTarget `json:"replyingTo,omitempty"`
 	Parent             *Tweet       `json:"parent,omitempty"`
 	Quote              *Tweet       `json:"quote,omitempty"`
