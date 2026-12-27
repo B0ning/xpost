@@ -97,7 +97,7 @@ export async function checkMobileExportSnapshot(context, base) {
     await page.route('**/api/tweet**', async (route) => {
       const params = new URL(route.request().url()).searchParams;
       if (params.get('url') === '/fixture/status/9403') return reply(route, { ...next, url: '' });
-      if (params.has('quick')) return reply(route, quick);
+      if (params.has('quick')) return reply(route, { ...quick, url: `${root.url}?s=20&t=${'a'.repeat(185)}` });
       const index = requests.push(params.get('url'));
       await gate;
       if (index === 1) return reply(route, { ...full, url: quote.url });

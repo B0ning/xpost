@@ -285,12 +285,14 @@ registerFixture(tweetFixture(9408, {
   lang: 'en',
   quote: { tombstone: true, author: {}, text: '', media: [] },
 }));
-registerFixture(tweetFixture(9410, {
-  url: 'javascript:alert(1)',
-  text: 'Unsafe source URL must fall back to a safe X link.',
-  translation: '',
-  lang: 'en',
-}));
+const invalidPostUrls = new Map([
+  [9410, 'javascript:alert(1)'],
+  [9413, 'https://x.com/'],
+  [9414, 'https://example.org/fixture/status/9414'],
+  [9415, '/fixture/status/9415'],
+  [9416, 'https://x.com/other/status/9416oops'],
+]);
+for (const [id, url] of invalidPostUrls) registerFixture(tweetFixture(id, { url }));
 const mobilePasteId = '9800000000000000012';
 const mobilePasteUrl = `https://x.com/fixture/status/${mobilePasteId}?s=20&t=${'a'.repeat(185)}`;
 const mobilePasteSource = '第一行的原文保留 XPost 和 99%。\n第二行含英文 URL：https://example.com。\n\n第三段保留原有空行。';
@@ -304,6 +306,7 @@ registerFixture(tweetFixture(mobilePasteId, {
 const longName = 'VeryLongAuthorNameWithoutSpaces'.repeat(4);
 const veryLongText = `长文排版检查 ${'连续文字'.repeat(80)} https://example.com/${'path'.repeat(40)}\nSecond line for wrapping.`;
 registerFixture(tweetFixture(9407, {
+  url: 'https://mobile.twitter.com/fixture/status/9407/photo/1?s=20#media',
   author: { ...tweetFixture(9407).author, name: longName, screenName: 'longfixtureauthor' },
   text: veryLongText,
   translation: '译文：' + veryLongText,
@@ -442,6 +445,8 @@ async function assertInlineQr(page, label, expectedUrl) {
     const headerBox = header.getBoundingClientRect();
     return {
       count: document.querySelectorAll('.qr-canvas').length,
+      href: document.querySelector('.side-actions a.fab')?.getAttribute('href'),
+      qrUrl: canvas.dataset.qrUrl,
       atTopRight: Math.abs(box.top - headerBox.top) < 1 && Math.abs(box.right - headerBox.right) < 1,
       authorClear: box.left >= author.getBoundingClientRect().right && author.scrollWidth <= author.clientWidth + 1,
       radius: getComputedStyle(avatar).borderTopLeftRadius,
@@ -456,6 +461,9 @@ async function assertInlineQr(page, label, expectedUrl) {
     throw new Error(`${label}帖内二维码与头像的尺寸或对齐异常：${JSON.stringify(layout)}`);
   }
 
+  if (layout.href !== expectedUrl || layout.qrUrl !== expectedUrl) {
+    throw new Error(`${label}原帖链接不一致：预期 ${expectedUrl}，查看 ${layout.href}，二维码 ${layout.qrUrl}`);
+  }
   // Scroll the header clear of the fixed mobile toolbar before sampling browser pixels.
   const qr = page.locator(selector);
   await qr.evaluate((canvas) => canvas.scrollIntoView({ block: 'center' }));
@@ -772,8 +780,6 @@ try {
     throw new Error(`桌面滚动后操作侧栏未吸顶：${JSON.stringify(stickyBox)}`);
   }
   await desktop.evaluate(() => scrollTo(0, 0));
-  const originalHref = await desktop.locator('.side-actions a.fab').getAttribute('href');
-  if (originalHref !== 'https://x.com/alice/status/300') throw new Error(`查看原帖链接异常：${originalHref}`);
   await desktop.screenshot({ path: path.join(shotDir, 'desktop-300-qr-labels-actions.png'), fullPage: true });
   await desktop.locator('.card-main > .head').screenshot({ path: path.join(shotDir, 'desktop-inline-qr.png') });
   await desktop.locator('.js-copy').click();
@@ -1168,18 +1174,14 @@ try {
     throw new Error(`不可用引用占位异常：${JSON.stringify(tombstone)}`);
   }
 
-  await desktop.goto(`${base}/fixture/status/9410`, { waitUntil: 'domcontentloaded' });
-  await waitFixture(desktop, 9410);
-  const unsafe = await desktop.evaluate(() => ({
-    href: document.querySelector('.side-actions a.fab')?.getAttribute('href'),
-    qrUrl: document.querySelector('.qr-canvas')?.getAttribute('data-qr-url'),
-  }));
-  const unsafeFallback = 'https://x.com/fixture/status/9410';
-  if (unsafe.href !== unsafeFallback || unsafe.qrUrl !== unsafeFallback) {
-    throw new Error(`非法原帖 URL 未回退安全链接：${JSON.stringify(unsafe)}`);
+  for (const id of invalidPostUrls.keys()) {
+    await desktop.goto(`${base}/fixture/status/${id}`, { waitUntil: 'domcontentloaded' });
+    await waitFixture(desktop, id);
+    const expected = `https://x.com/fixture/status/${id}`;
+    await assertInlineQr(desktop, `异常原帖地址 ${id}`, expected);
+    await desktop.locator('.js-copy').click();
+    await desktop.waitForFunction(url => window.__copied === url, expected);
   }
-  await desktop.locator('.js-copy').click();
-  await desktop.waitForFunction((expected) => window.__copied === expected, unsafeFallback);
   console.log('非法 tweet.url 回退安全链接与复制 URL OK');
 
   // 视图工具栏：点击“无上文”应传 noFather 并即时激活。
@@ -1257,6 +1259,8 @@ try {
   await assertNoOverflow(mobile, '手机长文（移除探针后）');
   await mobile.setViewportSize({ width: 320, height: 844 });
   await assertInlineQr(mobile, '320px 手机长用户名', 'https://x.com/fixture/status/9407');
+  await mobile.locator('.js-copy').tap();
+  await mobile.waitForFunction(() => window.__copied === 'https://x.com/fixture/status/9407');
   await assertNoOverflow(mobile, '320px 手机长用户名');
   console.log('手机长文/长用户名/帖内二维码/多图/投票/社区笔记排版 OK');
 

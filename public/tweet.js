@@ -58,11 +58,14 @@ function authorInitial(author) {
 }
 
 function tweetShareUrl(tweet) {
-  // 空串会被 safeHttpUrl 解析成当前网页，错误的 status 链接也不能覆盖根帖。
-  const url = tweet?.url?.trim() && safeHttpUrl(tweet.url);
-  const statusId = url && new URL(url).pathname.match(/\/status\/(\d+)/)?.[1];
-  if (url && (!statusId || statusId === tweet.id)) return url;
-  return `https://x.com/${tweet?.author?.screenName || 'i'}/status/${tweet?.id ?? ''}`;
+  // 只从匹配主帖 ID 的 X 链接取作者路径。媒体后缀和分享参数不进入二维码。
+  const id = String(tweet?.id ?? '');
+  const source = String(tweet?.url ?? '').trim();
+  const status = /^https?:\/\/(?:(?:www|mobile)\.)?(?:x|twitter)\.com\/([a-z0-9_]{1,20}|i\/web)\/status\/(\d+)(?:[/?#]|$)/i.exec(source);
+  if (status && status[2] === id) return `https://x.com/${status[1]}/status/${id}`;
+  const handle = String(tweet?.author?.screenName ?? '').trim();
+  const user = /^[a-z0-9_]{1,20}$/i.test(handle) ? handle : 'i';
+  return `https://x.com/${user}/status/${encodeURIComponent(id)}`;
 }
 
 /** Same QR symbol as the export card: level M, light modules on a dark field. */
