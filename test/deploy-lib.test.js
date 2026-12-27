@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   acquireDeployLock, changelogUnreleased, clipReleaseNotes, collectPackageFiles, createS3VolumeClient,
   DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled, findProviderVolume, goBuildId, hashPackageFiles,
-  normalizeContainerPath, packageInclude, planProviderMigration, providerBackupEntries, providerStoreWithinMount,
+  normalizeContainerPath, packageInclude, planDeployAction, planProviderMigration, providerBackupEntries, providerStoreWithinMount,
   providerVolumeObjectKey, readProviderBackup, requireProviderBackupFiles, resolveEffectiveBotToken, resolveProviderMigrationPaths,
   resolveProviderStorePath, restoreProviderBackup, sha256Hex, signS3Request, verifyProviderBackup,
 } from '../scripts/deploy-lib.mjs';
@@ -109,6 +109,28 @@ test('provider 持久卷路径、挂载映射与卷选择规则', () => {
       { role: 'backup', filename: 'providers.json.bak', objectKey: 'providers.json.bak' },
     ],
   );
+});
+
+
+test('upload 应用始终原地更新并保留 provider 卷', () => {
+  assert.deepEqual(planDeployAction(), { action: 'create', inPlace: false, retainProviderVolume: false });
+  assert.deepEqual(
+    planDeployAction({ existing: { source: { type: 'upload' } }, replace: false }),
+    { action: 'update-in-place', inPlace: true, retainProviderVolume: true },
+  );
+  assert.deepEqual(
+    planDeployAction({ existing: { source: { type: 'upload' } }, replace: true }),
+    { action: 'update-in-place', inPlace: true, retainProviderVolume: true },
+  );
+  assert.equal(planDeployAction({ existing: { source: { type: 'git' } } }).action, 'git-redeploy');
+  assert.equal(planDeployAction({ existing: { source: { type: 'other' } } }).action, 'reject-existing');
+  const retained = planProviderMigration({
+    values: {}, env: {}, existing: true, inPlace: true,
+    volumes: [{ kind: 'volume', name: 'xpost-provider-data', mountPath: '/data' }],
+    composeIncluded: true,
+  });
+  assert.equal(retained.ok, true);
+  assert.equal(retained.backupEntries.length, 0);
 });
 
 test('旧应用默认路径与本地自定义路径分离迁移且 dry-run 计划一致', async () => {
