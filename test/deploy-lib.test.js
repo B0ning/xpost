@@ -6,9 +6,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   acquireDeployLock, changelogUnreleased, classifyDeployFrame, clipReleaseNotes, collectPackageFiles, createS3VolumeClient, identifyPatchedDeploy,
-  DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled, findProviderVolume, formatVersionFailure, goBuildId, hashPackageFiles,
+  DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled, findProviderVolume, formatVersionFailure, goBuildId, hashPackageFiles, needsCurrentSourceDeploy,
   normalizeContainerPath, packageInclude, planDeployAction, planProviderMigration, providerBackupEntries, providerStoreWithinMount,
-  providerVolumeObjectKey, readProviderBackup, requireProviderBackupFiles, resolveEffectiveBotToken, resolveProviderMigrationPaths,
+  providerVolumeObjectKey, readProviderBackup, requireProviderBackupFiles, resolveEffectiveBotToken, resolveProviderMigrationPaths, selectDeployTarget,
   resolveProviderStorePath, restoreProviderBackup, sha256Hex, signS3Request, validateCloadyApi, verifyProviderBackup,
 } from '../scripts/deploy-lib.mjs';
 
@@ -212,6 +212,26 @@ test('upload 应用始终原地更新并保留 provider 卷', () => {
     formatVersionFailure({ targetBuild: 'go-new', onlineBuild: 'go-old', deployId: 'd1', deployStatus: 'failed' }),
     '版本校验失败：目标 build=go-new，线上 build=go-old，deploy id=d1 status=failed',
   );
+});
+
+test('existing upload 变量更新后的 current-source deploy 策略', () => {
+  assert.equal(needsCurrentSourceDeploy({ onlineBuild: 'go-new', targetBuild: 'go-new', currentSourceChanged: true }), false);
+  assert.equal(needsCurrentSourceDeploy({ onlineBuild: 'go-old', targetBuild: 'go-new', currentSourceChanged: true }), true);
+  assert.equal(needsCurrentSourceDeploy({ onlineBuild: '', targetBuild: 'go-new', currentSourceChanged: true }), true);
+  assert.equal(needsCurrentSourceDeploy({ onlineBuild: 'go-new', targetBuild: 'go-new', currentSourceChanged: false }), false);
+
+  assert.deepEqual(selectDeployTarget({ response: { deploy: { id: 'target', status: 'building' } } }), {
+    id: 'target', status: 'building',
+  });
+  assert.deepEqual(selectDeployTarget({ response: { deployId: 'target-2', status: 'building' } }), {
+    id: 'target-2', status: 'building',
+  });
+  assert.equal(selectDeployTarget({
+    before: { deploy: { id: 'old', status: 'live', updatedAt: '2026-12-28T00:00:00Z' } },
+    after: { deploy: { id: 'new', status: 'building' } },
+  }).id, 'new');
+  assert.equal(classifyDeployFrame({ deploy: { id: 'target', status: 'live' } }, 'target').ok, true);
+  assert.equal(classifyDeployFrame({ deploy: { id: 'target', status: 'failed' } }, 'target').ok, false);
 });
 
 test('旧应用默认路径与本地自定义路径分离迁移且 dry-run 计划一致', async () => {

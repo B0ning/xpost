@@ -602,7 +602,14 @@ function deployFromPayload(payload) {
   // PATCH commonly returns the app itself ({ id, status, source }); that id
   // identifies the app, not the deployment that PATCH started.
   if (payload.source) return null;
-  return deployObject(payload);
+  const direct = deployObject(payload);
+  if (direct) return direct;
+  const id = payload.deployId ?? payload.deploy_id;
+  if (!id) return null;
+  return {
+    id: String(id),
+    status: payload.status ?? payload.state ?? '',
+  };
 }
 
 function deploySnapshotKey(deploy) {
@@ -633,6 +640,32 @@ export function identifyPatchedDeploy({ before, after, patchResponse } = {}) {
   if (!previous || String(previous.id ?? '') !== String(current.id ?? '')
     || deploySnapshotKey(previous) !== deploySnapshotKey(current)) return current;
   return null;
+}
+
+/**
+ * Select the deployment a caller must wait for. A returned deploy object is
+ * authoritative; otherwise a changed active frame identifies the PATCH deploy.
+ */
+export function selectDeployTarget({ requested, before, after, response, patchResponse } = {}) {
+  const explicit = deployFromPayload(requested);
+  if (explicit) return explicit;
+  return identifyPatchedDeploy({
+    before,
+    after,
+    patchResponse: response ?? patchResponse,
+  });
+}
+
+/**
+ * Generated variables can race the process started by an upload PATCH. The
+ * current source deploy is needed only when the running build is not known to
+ * be the target build and the source was changed in this deployment.
+ */
+export function needsCurrentSourceDeploy({ onlineBuild, targetBuild, currentSourceChanged = true } = {}) {
+  if (!currentSourceChanged) return false;
+  const online = String(onlineBuild ?? '').trim();
+  const target = String(targetBuild ?? '').trim();
+  return !target || online !== target;
 }
 
 const DEPLOY_SUCCESS_STATUSES = new Set(['live', 'succeeded', 'success', 'completed', 'complete']);

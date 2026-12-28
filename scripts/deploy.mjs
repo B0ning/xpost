@@ -7,9 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { zipSync } from 'fflate';
 import {
   acquireDeployLock, changelogUnreleased, classifyDeployFrame, clipReleaseNotes, collectPackageFiles, DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled,
-  findProviderVolume, formatVersionFailure, goBuildId, identifyPatchedDeploy, MAX_PROVIDER_BACKUP_BYTES, packageInclude, planDeployAction, planProviderMigration,
+  findProviderVolume, formatVersionFailure, goBuildId, identifyPatchedDeploy, MAX_PROVIDER_BACKUP_BYTES, needsCurrentSourceDeploy, packageInclude, planDeployAction, planProviderMigration,
   PROVIDER_VOLUME_MOUNT, providerStoreWithinMount, readProviderBackup, requireProviderBackupFiles,
-  resolveEffectiveBotToken, resolveProviderMigrationPaths, restoreProviderBackup, sha256Hex, validateCloadyApi, verifyProviderBackup,
+  resolveEffectiveBotToken, resolveProviderMigrationPaths, restoreProviderBackup, selectDeployTarget, sha256Hex, validateCloadyApi, verifyProviderBackup,
 } from './deploy-lib.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -396,7 +396,7 @@ async function printDryRunPlan() {
   log('dry-run：仅只读查询，不上传/删除/创建任何资源');
   log(`应用：${appName}（${existing ? `现有 ${existing.source?.type ?? 'unknown'}` : '新建'}，${env}/${region}），build=${BUILD}，打包 ${Object.keys(files).length} 个文件`);
   if (deployAction.action === 'update-in-place') {
-    log('现有 upload 应用将原地更新：PATCH 新 uploadId → 识别 PATCH 触发的 active deploy 并等待终态 → 确认 /api/version.build；保留 provider 持久卷、变量与域名');
+    log('现有 upload 应用将原地更新：PATCH 新 uploadId → 等待 PATCH deploy 终态 → 等待 BUILD 变量传播 → 重启并校验版本；若线上 build 不匹配，再按当前 source deploy 并等待终态；保留 provider 持久卷、变量与域名');
   }
   log(`provider 存储（目标应用）：${storePath}（持久卷 ${PROVIDER_VOLUME_MOUNT} ${persistent ? '内' : '外，部署会中止'}）；docker-compose.yml=${composeIncluded ? '已打包' : '缺失，部署会中止'}`);
   if (deployAction.action === 'update-in-place') {
@@ -447,16 +447,16 @@ async function waitForRunning(slug) {
 }
 
 async function waitForDeploy(slug, requested, beforeSnapshot, afterSnapshot) {
-  let target = requested ?? identifyPatchedDeploy({ before: beforeSnapshot, after: afterSnapshot });
+  let target = selectDeployTarget({ requested, before: beforeSnapshot, after: afterSnapshot });
   const deadline = Date.now() + 8 * 60 * 1000;
   let last = target ?? {};
   let lastError = '';
   while (Date.now() < deadline) {
     try {
       const frame = await api(`/workspaces/${wsSlug}/apps/${slug}/deploys/active${query}`);
-      if (!target) target = identifyPatchedDeploy({ before: beforeSnapshot, after: frame });
+      if (!target) target = selectDeployTarget({ before: beforeSnapshot, after: frame });
       const expectedId = String(target?.id ?? '');
-      const deploy = frame?.deploy ?? null;
+      const deploy = frame?.deploy ?? (frame?.id ? frame : null);
       const state = classifyDeployFrame(frame, expectedId);
       if (deploy) last = deploy;
       if (!target) {
@@ -476,6 +476,27 @@ async function waitForDeploy(slug, requested, beforeSnapshot, afterSnapshot) {
     await sleep(5000);
   }
   throw new Error(`目标 deploy 等待超时：id=${target?.id || last.id || 'unknown'} status=${last.status || 'unknown'}${lastError ? `，${lastError}` : ''}`);
+}
+
+async function waitForGeneratedBuild(slug, targetBuild, { attempts = 12, delayMs = 5000 } = {}) {
+  let onlineBuild = '';
+  let lastError = '';
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const vars = (await api(`/workspaces/${wsSlug}/apps/${slug}/vars${query}`)).vars ?? [];
+      onlineBuild = String(vars.find((variable) => variable.key === 'BUILD')?.value ?? '').trim();
+      if (onlineBuild === String(targetBuild ?? '').trim()) {
+        log(`生成变量已传播：BUILD=${onlineBuild}`);
+        return onlineBuild;
+      }
+      log(`等待生成变量传播（${attempt}/${attempts}）：BUILD=${onlineBuild || 'unknown'}，目标=${targetBuild}`);
+    } catch (e) {
+      lastError = e.message;
+      log(`生成变量查询失败（${attempt}/${attempts}，继续重试）：${e.message}`);
+    }
+    if (attempt < attempts) await sleep(delayMs);
+  }
+  throw new Error(`生成变量 BUILD 未传播到目标：target=${targetBuild} online=${onlineBuild || 'unknown'}${lastError ? `，${lastError}` : ''}`);
 }
 
 async function verifyVersion(url, deploy = {}) {
@@ -757,23 +778,27 @@ if (providerStorePath) await upsertVar('PROVIDER_STORE_PATH', providerStorePath)
 if (localBotToken) await upsertVar('TELEGRAM_BOT_TOKEN', localBotToken, true);
 if (process.env.PROVIDER_CONFIG_KEY) await upsertVar('PROVIDER_CONFIG_KEY', process.env.PROVIDER_CONFIG_KEY, true);
 resolvedBotToken = resolveEffectiveBotToken(localBotToken, resolvedBotToken);
+if (inPlace) await waitForGeneratedBuild(slug, BUILD);
 // Cloady applies variable updates asynchronously; restarting immediately can
 // start the new process with the previous (non-HTTPS) public base.
 await sleep(3000);
 log(`公网基址：${publicBase}`);
 
-let previousStartedAt = '';
-try {
-  const info = await (await fetch(new URL('/api/version', url), { signal: AbortSignal.timeout(15000) })).json();
-  previousStartedAt = String(info?.startedAt ?? '');
-} catch { /* 旧实例可能刚启动 */ }
-try {
-  await api(`/workspaces/${wsSlug}/apps/${slug}/services/app/restart${query}`, { method: 'POST' });
-  log('已重启 app 服务，等待新实例…');
-  await waitForRestart(url, previousStartedAt);
-} catch (e) {
-  log(`自动重启失败（可手动 restart）：${e.message}`);
-}
+const restartApp = async () => {
+  let previousStartedAt = '';
+  try {
+    const info = await (await fetch(new URL('/api/version', url), { signal: AbortSignal.timeout(15000) })).json();
+    previousStartedAt = String(info?.startedAt ?? '');
+  } catch { /* 旧实例可能刚启动 */ }
+  try {
+    await api(`/workspaces/${wsSlug}/apps/${slug}/services/app/restart${query}`, { method: 'POST' });
+    log('已重启 app 服务，等待新实例…');
+    await waitForRestart(url, previousStartedAt);
+  } catch (e) {
+    log(`自动重启失败（可手动 restart）：${e.message}`);
+  }
+};
+await restartApp();
 // Variable updates and the restart are asynchronous on Cloady. If the new
 // process came up before PUBLIC_ASSET_BASE was visible, it cannot set the
 // webhook or send the deploy log. Restart once more after the variables settle.
@@ -794,6 +819,41 @@ for (let attempt = 0; attempt < 2; attempt++) {
   } catch { /* retry */ }
   await api(`/workspaces/${wsSlug}/apps/${slug}/services/app/restart${query}`, { method: 'POST' });
   await waitForRestart(url, startedAt);
+}
+
+let currentSourceDeploy = null;
+if (inPlace) {
+  let onlineBuild = '';
+  try {
+    const response = await fetch(new URL('/api/version', url), { signal: AbortSignal.timeout(15000) });
+    if (response.ok) onlineBuild = String((await response.json())?.build ?? '').trim();
+  } catch { /* 版本接口可能在滚动期间暂时不可用 */ }
+  if (needsCurrentSourceDeploy({ onlineBuild, targetBuild: BUILD, currentSourceChanged: true })) {
+    log(`线上 build=${onlineBuild || 'unknown'} 与目标 ${BUILD} 不匹配，触发 current-source deploy…`);
+    let redeployResponse;
+    try {
+      redeployResponse = await api(`/workspaces/${wsSlug}/apps/${slug}/deploy${query}`, { method: 'POST' });
+    } catch (e) {
+      console.error(`${formatVersionFailure({ targetBuild: BUILD, onlineBuild, deployId: 'unknown', deployStatus: 'request-failed' })}；current-source deploy 失败：${e.message}`);
+      process.exit(2);
+    }
+    currentSourceDeploy = selectDeployTarget({ response: redeployResponse });
+    if (!currentSourceDeploy?.id) {
+      console.error(`${formatVersionFailure({ targetBuild: BUILD, onlineBuild, deployId: 'unknown', deployStatus: 'missing-id' })}；current-source deploy 未返回 deploy id`);
+      process.exit(2);
+    }
+    log(`current-source deploy 已提交：id=${currentSourceDeploy.id} status=${currentSourceDeploy.status || 'unknown'}`);
+    try {
+      currentSourceDeploy = await waitForDeploy(slug, currentSourceDeploy);
+    } catch (e) {
+      console.error(`${formatVersionFailure({ targetBuild: BUILD, onlineBuild, deployId: currentSourceDeploy.id, deployStatus: currentSourceDeploy.status })}；${e.message}`);
+      process.exit(2);
+    }
+    await restartApp();
+    requestedDeploy = currentSourceDeploy;
+  } else {
+    log(`线上 build 已匹配目标 ${BUILD}，跳过 current-source deploy`);
+  }
 }
 
 const botToken = resolveEffectiveBotToken(localBotToken, resolvedBotToken);
