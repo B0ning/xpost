@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { zipSync } from 'fflate';
 import {
   acquireDeployLock, changelogUnreleased, classifyDeployFrame, clipReleaseNotes, collectPackageFiles, DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled,
-  findProviderVolume, formatVersionFailure, goBuildId, MAX_PROVIDER_BACKUP_BYTES, packageInclude, planDeployAction, planProviderMigration,
+  findProviderVolume, formatVersionFailure, goBuildId, identifyPatchedDeploy, MAX_PROVIDER_BACKUP_BYTES, packageInclude, planDeployAction, planProviderMigration,
   PROVIDER_VOLUME_MOUNT, providerStoreWithinMount, readProviderBackup, requireProviderBackupFiles,
   resolveEffectiveBotToken, resolveProviderMigrationPaths, restoreProviderBackup, sha256Hex, verifyProviderBackup,
 } from './deploy-lib.mjs';
@@ -391,7 +391,7 @@ async function printDryRunPlan() {
   log('dry-run：仅只读查询，不上传/删除/创建任何资源');
   log(`应用：${appName}（${existing ? `现有 ${existing.source?.type ?? 'unknown'}` : '新建'}，${env}/${region}），build=${BUILD}，打包 ${Object.keys(files).length} 个文件`);
   if (deployAction.action === 'update-in-place') {
-    log('现有 upload 应用将原地更新：PATCH 新 uploadId → POST trigger deploy → 等待目标 deploy 终态并确认 /api/version.build；保留 provider 持久卷、变量与域名');
+    log('现有 upload 应用将原地更新：PATCH 新 uploadId → 识别 PATCH 触发的 active deploy 并等待终态 → 确认 /api/version.build；保留 provider 持久卷、变量与域名');
   }
   log(`provider 存储（目标应用）：${storePath}（持久卷 ${PROVIDER_VOLUME_MOUNT} ${persistent ? '内' : '外，部署会中止'}）；docker-compose.yml=${composeIncluded ? '已打包' : '缺失，部署会中止'}`);
   if (deployAction.action === 'update-in-place') {
@@ -441,31 +441,28 @@ async function waitForRunning(slug) {
   return url;
 }
 
-async function triggerAppDeploy(slug) {
-  const response = await api(`/workspaces/${wsSlug}/apps/${slug}/deploy${query}`, { method: 'POST', body: {} });
-  const deploy = response?.deploy ?? response;
-  if (!deploy?.id) throw new Error('Cloady deploy trigger response did not include a deploy id');
-  log(`已触发 app deploy：id=${deploy.id} status=${deploy.status ?? 'unknown'}`);
-  return deploy;
-}
-
-async function waitForDeploy(slug, requested) {
-  const expectedId = String(requested?.id ?? '');
+async function waitForDeploy(slug, requested, beforeSnapshot, afterSnapshot) {
+  let target = requested ?? identifyPatchedDeploy({ before: beforeSnapshot, after: afterSnapshot });
   const deadline = Date.now() + 8 * 60 * 1000;
-  let last = requested ?? {};
+  let last = target ?? {};
   let lastError = '';
   while (Date.now() < deadline) {
     try {
       const frame = await api(`/workspaces/${wsSlug}/apps/${slug}/deploys/active${query}`);
+      if (!target) target = identifyPatchedDeploy({ before: beforeSnapshot, after: frame });
+      const expectedId = String(target?.id ?? '');
       const deploy = frame?.deploy ?? null;
       const state = classifyDeployFrame(frame, expectedId);
       if (deploy) last = deploy;
-      if (state.terminal && state.id === expectedId) {
+      if (!target) {
+        log('等待 PATCH 触发新的 active deploy…');
+      } else if (state.terminal && state.id === expectedId) {
         if (!state.ok) throw new Error(`目标 deploy 失败：id=${state.id} status=${state.status}`);
         log(`目标 deploy 已完成：id=${state.id} status=${state.status}`);
         return deploy;
+      } else {
+        log(`目标 deploy 状态：id=${state.id || expectedId || 'unknown'} status=${state.status || 'unknown'}`);
       }
-      log(`目标 deploy 状态：id=${state.id || expectedId || 'unknown'} status=${state.status || 'unknown'}`);
     } catch (e) {
       lastError = e.message;
       if (e.message.startsWith('目标 deploy 失败：')) throw e;
@@ -473,7 +470,7 @@ async function waitForDeploy(slug, requested) {
     }
     await sleep(5000);
   }
-  throw new Error(`目标 deploy 等待超时：id=${expectedId || last.id || 'unknown'} status=${last.status || 'unknown'}${lastError ? `，${lastError}` : ''}`);
+  throw new Error(`目标 deploy 等待超时：id=${target?.id || last.id || 'unknown'} status=${last.status || 'unknown'}${lastError ? `，${lastError}` : ''}`);
 }
 
 async function verifyVersion(url, deploy = {}) {
@@ -600,6 +597,8 @@ let restoreDomains = [];
 let inPlace = deployAction.action === 'update-in-place';
 let existingVars = [];
 let requestedDeploy = null;
+let patchDeployBefore;
+let patchDeployAfter;
 if (existing) {
   const vars = (await api(`/workspaces/${wsSlug}/apps/${appName}/vars${query}`)).vars ?? [];
   existingVars = vars;
@@ -614,7 +613,13 @@ if (existing) {
     await prepareProviderStore({ backupExisting: false, allowExplicitBackup: false });
     const targetSlug = existing.slug ?? appName;
     try {
-      await api(`/workspaces/${wsSlug}/apps/${targetSlug}${query}`, {
+      patchDeployBefore = await api(`/workspaces/${wsSlug}/apps/${targetSlug}/deploys/active${query}`);
+    } catch (e) {
+      log(`PATCH 前 deploy 快照查询失败：${e.message}`);
+    }
+    let patchResponse;
+    try {
+      patchResponse = await api(`/workspaces/${wsSlug}/apps/${targetSlug}${query}`, {
         method: 'PATCH', body: { source: deployBody.source },
       });
     } catch (e) {
@@ -623,10 +628,17 @@ if (existing) {
     }
     log(`现有 upload 应用已原地更新：${targetSlug}（provider 持久卷、变量与域名保留）`);
     try {
-      requestedDeploy = await triggerAppDeploy(targetSlug);
+      patchDeployAfter = await api(`/workspaces/${wsSlug}/apps/${targetSlug}/deploys/active${query}`);
     } catch (e) {
-      console.error(`${formatVersionFailure({ targetBuild: BUILD })}；触发 deploy 失败：${e.message}`);
-      process.exit(2);
+      log(`PATCH 后 deploy 快照查询失败，继续轮询：${e.message}`);
+    }
+    requestedDeploy = identifyPatchedDeploy({
+      before: patchDeployBefore, after: patchDeployAfter, patchResponse,
+    });
+    if (requestedDeploy) {
+      log(`PATCH 触发 app deploy：id=${requestedDeploy.id} status=${requestedDeploy.status ?? 'unknown'}`);
+    } else {
+      log('PATCH 已提交，等待 active deploy 创建或更新时间变化…');
     }
   } else {
   const secretKeys = [];
@@ -698,7 +710,7 @@ if (!inPlace) {
 }
 if (inPlace) {
   try {
-    requestedDeploy = await waitForDeploy(slug, requestedDeploy);
+    requestedDeploy = await waitForDeploy(slug, requestedDeploy, patchDeployBefore, patchDeployAfter);
   } catch (e) {
     console.error(`${formatVersionFailure({
       targetBuild: BUILD, deployId: requestedDeploy?.id, deployStatus: requestedDeploy?.status,

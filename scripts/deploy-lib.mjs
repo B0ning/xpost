@@ -501,10 +501,61 @@ export function planDeployAction({ existing = null, replace = false } = {}) {
     return { action: 'git-redeploy', inPlace: true, retainProviderVolume: true, triggerDeploy: false };
   }
   if (sourceType === 'upload') {
-    return { action: 'update-in-place', inPlace: true, retainProviderVolume: true, triggerDeploy: true };
+    return { action: 'update-in-place', inPlace: true, retainProviderVolume: true, triggerDeploy: false };
   }
   if (!replace) return { action: 'reject-existing', inPlace: false, retainProviderVolume: true, triggerDeploy: false };
   return { action: 'recreate', inPlace: false, retainProviderVolume: false, triggerDeploy: false };
+}
+
+function deployObject(value) {
+  if (!value || typeof value !== 'object' || !value.id) return null;
+  if (value.status !== undefined || value.state !== undefined
+    || value.createdAt !== undefined || value.updatedAt !== undefined
+    || value.startedAt !== undefined || value.finishedAt !== undefined) return value;
+  return null;
+}
+
+function deployFromPayload(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const nested = deployObject(payload.deploy)
+    ?? deployObject(payload.deployment)
+    ?? deployObject(payload.data?.deploy)
+    ?? deployObject(payload.data?.deployment);
+  if (nested) return nested;
+  // PATCH commonly returns the app itself ({ id, status, source }); that id
+  // identifies the app, not the deployment that PATCH started.
+  if (payload.source) return null;
+  return deployObject(payload);
+}
+
+function deploySnapshotKey(deploy) {
+  if (!deploy) return '';
+  return [
+    deploy.id,
+    deploy.createdAt,
+    deploy.updatedAt,
+    deploy.startedAt,
+    deploy.finishedAt,
+    deploy.source?.uploadId,
+    deploy.source?.upload_id,
+  ].map((value) => String(value ?? '')).join('|');
+}
+
+/**
+ * Identify the deployment caused by an upload-app PATCH. PATCH may return a
+ * deployment object, or only update the active deployment asynchronously. A
+ * pre-existing active deployment is never accepted unless its id or update
+ * marker changed after the PATCH snapshot.
+ */
+export function identifyPatchedDeploy({ before, after, patchResponse } = {}) {
+  const fromPatch = deployFromPayload(patchResponse);
+  if (fromPatch) return fromPatch;
+  const current = deployFromPayload(after);
+  if (!current || before === undefined) return null;
+  const previous = deployFromPayload(before);
+  if (!previous || String(previous.id ?? '') !== String(current.id ?? '')
+    || deploySnapshotKey(previous) !== deploySnapshotKey(current)) return current;
+  return null;
 }
 
 const DEPLOY_SUCCESS_STATUSES = new Set(['live', 'succeeded', 'success', 'completed', 'complete']);
