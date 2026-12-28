@@ -174,6 +174,108 @@ func TestBaseWaiterCancelDoesNotCancelLeader(t *testing.T) {
 	}
 }
 
+func TestInvalidateProtectsReplacementBaseFlight(t *testing.T) {
+	svc := New(Config{})
+	id := "invalidate-base"
+	oldDone := make(chan struct{})
+	oldCtx, cancelOld := context.WithCancel(context.Background())
+	oldCanceled := make(chan struct{})
+	old := &baseCall{done: oldDone, cancel: func() {
+		cancelOld()
+		close(oldCanceled)
+	}}
+	svc.baseMu.Lock()
+	svc.baseFlight[id] = old
+	svc.baseMu.Unlock()
+
+	svc.Invalidate(id)
+	select {
+	case <-oldCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("Invalidate did not cancel the base flight")
+	}
+	if oldCtx.Err() == nil {
+		t.Fatal("Invalidate did not cancel the base operation context")
+	}
+
+	new := &baseCall{done: make(chan struct{})}
+	svc.baseMu.Lock()
+	svc.baseFlight[id] = new
+	svc.baseMu.Unlock()
+	oldTweet := &model.Tweet{ID: id, Text: "old"}
+	svc.finishBase(id, old, oldTweet, nil)
+	select {
+	case <-old.done:
+	case <-time.After(time.Second):
+		t.Fatal("removed base flight did not finish")
+	}
+	svc.baseMu.Lock()
+	_, cached := svc.base[id]
+	current := svc.baseFlight[id]
+	svc.baseMu.Unlock()
+	if cached || current != new {
+		t.Fatalf("old base completion changed replacement state: cached=%t current=%p want=%p", cached, current, new)
+	}
+
+	newTweet := &model.Tweet{ID: id, Text: "new"}
+	svc.finishBase(id, new, newTweet, nil)
+	got, err := svc.Base(context.Background(), id)
+	if err != nil || got == nil || got.Text != "new" {
+		t.Fatalf("replacement base result = %#v, err=%v", got, err)
+	}
+}
+
+func TestInvalidateProtectsReplacementFullFlight(t *testing.T) {
+	svc := New(Config{})
+	id := "invalidate-full"
+	oldDone := make(chan struct{})
+	oldCtx, cancelOld := context.WithCancel(context.Background())
+	oldCanceled := make(chan struct{})
+	old := &fullCall{done: oldDone, revision: 0, cancel: func() {
+		cancelOld()
+		close(oldCanceled)
+	}}
+	svc.fullMu.Lock()
+	svc.fullFlight[id] = old
+	svc.fullMu.Unlock()
+
+	svc.Invalidate(id)
+	select {
+	case <-oldCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("Invalidate did not cancel the full flight")
+	}
+	if oldCtx.Err() == nil {
+		t.Fatal("Invalidate did not cancel the full operation context")
+	}
+
+	new := &fullCall{done: make(chan struct{}), revision: 0}
+	svc.fullMu.Lock()
+	svc.fullFlight[id] = new
+	svc.fullMu.Unlock()
+	oldTweet := &model.Tweet{ID: id, Text: "old"}
+	svc.finishFull(id, old, oldTweet, false, nil)
+	select {
+	case <-old.done:
+	case <-time.After(time.Second):
+		t.Fatal("removed full flight did not finish")
+	}
+	svc.fullMu.Lock()
+	_, cached := svc.fullEntries[id]
+	current := svc.fullFlight[id]
+	svc.fullMu.Unlock()
+	if cached || current != new {
+		t.Fatalf("old full completion changed replacement state: cached=%t current=%p want=%p", cached, current, new)
+	}
+
+	newTweet := &model.Tweet{ID: id, Text: "new"}
+	svc.finishFull(id, new, newTweet, false, nil)
+	got := svc.CachedFull(id)
+	if got == nil || got.Text != "new" {
+		t.Fatalf("replacement full cache = %#v", got)
+	}
+}
+
 type blockingFullCase struct {
 	svc                *Service
 	translationStarted chan struct{}

@@ -72,9 +72,10 @@ type cacheEntry struct {
 }
 
 type baseCall struct {
-	done  chan struct{}
-	tweet *model.Tweet
-	err   error
+	done   chan struct{}
+	tweet  *model.Tweet
+	err    error
+	cancel context.CancelFunc
 }
 
 type fullCall struct {
@@ -194,29 +195,20 @@ func (s *Service) Base(ctx context.Context, id string) (*model.Tweet, error) {
 			return nil, ctx.Err()
 		}
 	}
-	call := &baseCall{done: make(chan struct{})}
+	opCtx, cancel := withOperationContext(ctx, s.cfg.FullBudget)
+	call := &baseCall{done: make(chan struct{}), cancel: cancel}
 	s.baseFlight[id] = call
 	s.baseMu.Unlock()
 
 	go func() {
 		started := time.Now()
-		opCtx, cancel := withOperationContext(ctx, s.cfg.FullBudget)
 		defer cancel()
 		raw, err := s.cfg.Upstream.FetchStatus(opCtx, id)
 		var tweet *model.Tweet
 		if err == nil {
 			tweet = model.Normalize(raw)
 		}
-		s.baseMu.Lock()
-		if err == nil {
-			s.storeBaseLocked(id, tweet)
-		}
-		call.tweet, call.err = tweet, err
-		if s.baseFlight[id] == call {
-			delete(s.baseFlight, id)
-			close(call.done)
-		}
-		s.baseMu.Unlock()
+		s.finishBase(id, call, tweet, err)
 		media := 0
 		if tweet != nil {
 			media = len(tweet.Media)
@@ -233,6 +225,20 @@ func (s *Service) Base(ctx context.Context, id string) (*model.Tweet, error) {
 	}
 }
 
+func (s *Service) finishBase(id string, call *baseCall, tweet *model.Tweet, err error) {
+	s.baseMu.Lock()
+	active := s.baseFlight[id] == call
+	if active && err == nil {
+		s.storeBaseLocked(id, tweet)
+	}
+	call.tweet, call.err = tweet, err
+	if active {
+		delete(s.baseFlight, id)
+	}
+	close(call.done)
+	s.baseMu.Unlock()
+}
+
 // Invalidate drops the base, full and article caches for a post. A "-R" parse
 // calls it before resolving so the next request really hits upstream instead of
 // returning the same stale thread.
@@ -243,9 +249,21 @@ func (s *Service) Invalidate(id string) {
 	}
 	s.baseMu.Lock()
 	delete(s.base, id)
+	if call, ok := s.baseFlight[id]; ok {
+		delete(s.baseFlight, id)
+		if call.cancel != nil {
+			call.cancel()
+		}
+	}
 	s.baseMu.Unlock()
 	s.fullMu.Lock()
 	delete(s.fullEntries, id)
+	if call, ok := s.fullFlight[id]; ok {
+		delete(s.fullFlight, id)
+		if call.cancel != nil {
+			call.cancel()
+		}
+	}
 	s.fullMu.Unlock()
 	s.articleMu.Lock()
 	delete(s.article, id)
@@ -525,16 +543,7 @@ func (s *Service) full(ctx context.Context, id string, parentDepth int, seen map
 			started := time.Now()
 			defer cancel()
 			tweet, partial, err := s.buildFull(opCtx, id, parentDepth, seen)
-			s.fullMu.Lock()
-			if err == nil && s.translateRev.Load() == call.revision {
-				s.storeFullLocked(id, tweet, partial)
-			}
-			call.tweet, call.err, call.partial = tweet, err, partial
-			if s.fullFlight[id] == call {
-				delete(s.fullFlight, id)
-			}
-			close(call.done)
-			s.fullMu.Unlock()
+			s.finishFull(id, call, tweet, partial, err)
 			quote, parent, translated := false, false, false
 			if tweet != nil {
 				quote, parent, translated = tweet.Quote != nil, tweet.Parent != nil, tweet.Translation != ""
@@ -567,6 +576,20 @@ func (s *Service) full(ctx context.Context, id string, parentDepth int, seen map
 			return nil, false, ctx.Err()
 		}
 	}
+}
+
+func (s *Service) finishFull(id string, call *fullCall, tweet *model.Tweet, partial bool, err error) {
+	s.fullMu.Lock()
+	active := s.fullFlight[id] == call
+	if active && err == nil && s.translateRev.Load() == call.revision {
+		s.storeFullLocked(id, tweet, partial)
+	}
+	call.tweet, call.err, call.partial = tweet, err, partial
+	if active {
+		delete(s.fullFlight, id)
+	}
+	close(call.done)
+	s.fullMu.Unlock()
 }
 
 func (s *Service) buildFull(parent context.Context, id string, parentDepth int, seen map[string]bool) (*model.Tweet, bool, error) {
