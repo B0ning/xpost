@@ -19,7 +19,7 @@ node test/admin-providers.e2e.mjs # AI Provider 管理页 E2E：Go 服务 + 临�
 - **Go vet**：`cd go && go vet ./...`；检测到 `govulncheck` 时额外运行 `govulncheck ./...`（未安装则打印跳过提示）。
 - **Go race**（仅完整模式）：`go test -race -count=1 ./internal/app ./internal/admin ./internal/card ./internal/provider ./internal/telegram ./internal/service ./internal/upstream ./internal/trace ./internal/translate`。
 - **Linux 构建**（仅完整模式）：`GOOS=linux CGO_ENABLED=0 go build ./...`。
-- **部署脚本单测**：`node --test test/deploy-lib.test.js`（打包清单、Provider 持久卷迁移、S3 SigV4 签名/备份恢复、build 标识与 webhook 开关）。
+- **部署脚本单测**：`node --test test/deploy-lib.test.js`（打包清单、Provider 持久卷迁移、S3 SigV4 签名/备份恢复、build 标识与 webhook 开关、符号链接/仓库外路径拒绝、Cloady HTTPS origin 与 S3 HTTPS 边界）。
 - **浏览器 E2E**（仅完整模式且未设置 `SKIP_E2E=1`）：依次 `test/export.e2e.mjs`、`test/web-review.e2e.mjs`（存在时）、`test/admin-providers.e2e.mjs`（存在时）。
 
 `--quick` 跳过 race、Linux 构建与浏览器 E2E。设置 `SKIP_E2E=1` 时完整模式会跳过 export、web-review 与 admin-providers 三个浏览器 E2E 并打印说明。
@@ -35,7 +35,7 @@ node test/admin-providers.e2e.mjs # AI Provider 管理页 E2E：Go 服务 + 临�
 
 | 包 | 覆盖范围 |
 | --- | --- |
-| `internal/app` | 路由、Admin 管理页静态壳/API 挂载（含 Provider 模型拉取路由挂载与无落盘）、自动注入 ProviderStore/Translator/ChainTester、部署日志含管理页完整地址、卡片缓存/单飞/超时/封面/链接面板、关闭 POST 上传（404）、有界准入（解析/单飞/图片/视频）、像素炸弹拦截、媒体代理（含 page 切片）、OG/静态页、webhook 与五队列（含 guest 独立 2/32、`fyTranslate` 隔离/满 503）、Guest Mode 启动启用/能力核对（先独立 `getMe` 预检 true 跳过 `setMySettings`，否则 `setMySettings` 成功·400 失败·跳过并在成功后复核、`getMe` 失败仍启用、`allowed_updates`、`TELEGRAM_GUEST_QUERIES` opt-out、health `telegramGuest`/`guestQueue` 与降级原因、失败告警脱敏 `status`/`description` 不含 token/URL）、`fy`/`TELEGRAM_BOT_USERNAME` 配置环境变量、限流、health/metrics、trace 注入、翻译回退指标 |
+| `internal/app` | 路由、Admin 管理页静态壳/API 挂载（含 Provider 模型拉取路由挂载与无落盘）、自动注入 ProviderStore/Translator/ChainTester、部署日志含管理页完整地址、卡片缓存/单飞/超时/封面/链接面板、关闭 POST 上传（404）、有界准入（解析/单飞/图片/视频）、像素炸弹拦截、媒体代理（含 page 切片）、OG/静态页、webhook 与五队列（含 guest 独立 2/32、`fyTranslate` 隔离/满 503）、Guest Mode 启动启用/能力核对（先独立 `getMe` 预检 true 跳过 `setMySettings`，否则 `setMySettings` 成功·400 失败·跳过并在成功后复核、`getMe` 失败仍启用、`allowed_updates`、`TELEGRAM_GUEST_QUERIES` opt-out、health `telegramGuest`/`guestQueue` 与降级原因、失败告警脱敏 `status`/`description` 不含 token/URL）、`fy`/`TELEGRAM_BOT_USERNAME` 配置环境变量、限流、health/metrics、trace 注入、翻译回退指标、legacy 非 HTTPS 不发请求 |
 | `internal/admin` | 管理员开关（API 404）、会话/登录/登出、Cookie 属性与轮换、CSRF/Origin/Referer、登录/测试/模型拉取限流、Provider CRUD/ETag/revision/API key 只写与脱敏、Provider 单测分类、Provider 模型拉取（成功过滤/去重/空列表、认证/CSRF/Origin/JSON/405/404、上游/网络/超时/取消/重定向/畸形/超 1 MiB 分类、无 key/原文泄漏、revision 与文件无变化、存储错误、与测试共享限流）、ChainTester 注入/不可用/chain 结果 errorClass 脱敏、持久化错误分类、安全响应头 |
 | `internal/provider` | 加密文件存储、原子写与 `.bak`、revision 并发/冲突、key 保留/清除/替换、旧 `TRANSLATE_*` 引导、校验与 SSRF/重定向策略、ModelsURL、HTTP 客户端 |
 | `internal/service` | Base/Full 缓存与单飞、调用方取消分离、partial 缓存、引用链/父帖链、文章反查与翻译预算/并发、Provider revision 变化时旧翻译/Full flight 取消、文章翻译缓存失效、旧文章翻译结果丢弃与缓存隔离 |
@@ -43,7 +43,7 @@ node test/admin-providers.e2e.mjs # AI Provider 管理页 E2E：Go 服务 + 临�
 | `internal/telegram` | inline/chosen/callback/私聊、混合文本翻译（inline 零关键字优先 X 解析/`fy` 兼容/占位/异步翻译/hash 校验/256 提示、私聊文本/转发/媒体 caption 自动翻译与 rich 占位→编辑/plain 降级/限流/失败脱敏/去重、群组回复 `/fy` 与 `/fy@bot` text/caption 翻译/空回复提示/非回复忽略）、回复 @BOT 触发矩阵（getMe 缓存/mention/text_mention/bot_command/UTF-16 实体/受支持链接/媒体·caption·相册·转发·频道·服务·机器人富文本拒绝/无业务 trace 与无 Service·Upstream·Translator 调用/媒体组去重）、Guest Mode（`guest_message` 触发/拒绝矩阵、`answerGuestQuery` 单次占位/固定错误/失败不重试、no-chat-send、共享去重、`EnableGuestQueries` 幂等与日志脱敏、独立 `getMe.supports_guest_queries` 核对与 `GuestErrorSummary` 脱敏摘要、`TELEGRAM_GUEST_QUERIES` opt-out 忽略更新与 Go 启动 `SetWebhook` 的 `allowed_updates` 省略 `guest_message`）、进度与交付时序、降级变体、去重、bot audit 摘要 |
 | `internal/rich` | Rich HTML 语法、引用层级、文章 teaser/预算、媒体与链接卡、转义、文本翻译折叠与截断/纯文本降级 |
 | `internal/card` | Canvas 导出卡、字体/emoji/回退链、嵌套引用、媒体规则、封面裁剪、6000px/PNG 上限缩放、媒体失败冷却 |
-| `internal/translate` | 翻译请求、超时/校验失败重试、缓存/单飞、回显/非中文检测、取消语义、Provider 分组回退/冷却/重试/errorClass/revision 隔离、ChainTest 与 legacy `TRANSLATE_*` 兼容 |
+| `internal/translate` | 翻译请求、超时/校验失败重试、缓存/单飞、回显/非中文检测、提示词注入边界、领域术语原文校验、取消语义、Provider 分组回退/冷却/重试/errorClass/revision 隔离、ChainTest 与 legacy `TRANSLATE_*` 兼容 |
 | `internal/textutil` | CJK/Latin 空格、UAX #14 断行、链接 URL 处理 |
 | `internal/trace` | 环形容量、事件顺序、Bot 调用摘要、私有事件公开脱敏 |
 | `internal/logging` | 日志级别/格式、`trace_id` 注入、token/Bearer/已注册 secret 脱敏 |

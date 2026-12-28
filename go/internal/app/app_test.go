@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -28,6 +29,11 @@ import (
 	"xpost/internal/translate"
 	"xpost/internal/upstream"
 )
+
+func TestMain(m *testing.M) {
+	_ = os.Setenv("ALLOW_PRIVATE_AI_BASE", "1")
+	os.Exit(m.Run())
+}
 
 func TestHealth(t *testing.T) {
 	srv := httptest.NewServer(New(ConfigFromEnv()))

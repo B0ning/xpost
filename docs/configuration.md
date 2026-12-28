@@ -67,7 +67,7 @@ Go 服务不读取 `HOST`/`NODE_ENV`，端口由 `PORT` 控制。
 - **Provider 冷却**：失败后该 Provider 冷却 60s，429 按 `Retry-After` 限制在 30–300s（无效/缺失则 60s）；成功清除冷却。输出校验失败（`invalid_output`）属于内容问题，不触发冷却。链排序把健康 Provider 放在冷却中的 Provider 前面；若全部冷却仍按原顺序尝试一次，避免恢复中的 Provider 被饿死。配置快照 revision 变化时清空冷却状态。
 - **错误与脱敏**：全链失败返回 `all_providers_failed` 及按组/Provider 汇总的尝试摘要（仅 error_class/次数，无 URL/key/原文）；调用方按普通翻译失败降级，不会得到上游原始响应。Provider 名、Trace/失败摘要与整链测试 `output` 均按快照密钥脱敏。
 - **revision 热更新一致性**：Provider revision 变化时，`Translator` 清空翻译缓存与挂起翻译并取消旧 flight，旧 revision 结果不会缓存/返回；`Service` 清空 Full 缓存与文章翻译结果、取消旧 revision 的 Full flight，调用方自动回到新 revision 重取。旧 revision 的挂起结果不会串到新配置。
-- **旧兼容路径**：未配置管理员口令或 Provider 存储打开失败时，`app` 不创建 `ProviderStore`，`translate.Translator` 使用 `TRANSLATE_BASE/KEY/MODEL/TIMEOUT` 组成单个兼容 Provider（`legacy-translate`，保留校验失败重试一次的旧行为）。管理员已启用但加密文件不存在时，`provider.OpenFromEnv` 会用 `TRANSLATE_*` 引导初始 Provider/Group，随后以存储内容为准。
+- **旧兼容路径**：未配置管理员口令或 Provider 存储打开失败时，`app` 不创建 `ProviderStore`，`translate.Translator` 使用 `TRANSLATE_BASE/KEY/MODEL/TIMEOUT` 组成单个兼容 Provider（`legacy-translate`，保留校验失败重试一次的旧行为）。legacy endpoint 在发请求前复用 Provider 的 HTTPS、凭据、query/fragment、私网开关和 resolved-IP 校验；不安全配置直接失败，不发送 API key。管理员已启用但加密文件不存在时，`provider.OpenFromEnv` 会用 `TRANSLATE_*` 引导初始 Provider/Group，随后以存储内容为准。
 - **Inline `fy` 文本翻译**：`@bot fy <text>` 不调用 `ShouldTranslate`，chosen 后走独立 `fyTranslate` 队列并复用同一个 `Translator`（Provider 回退/冷却/缓存/revision 隔离/脱敏保持不变）；按 `from.id` 限流（inline 预览只检查、chosen 消费，避免输入过程反复预览耗尽额度），成功无导出卡/via/#trace，失败固定提示 + #trace；不把原文或译文写入日志/trace/result id。
 
 当前验证口径：`/metrics` 会暴露 Provider 尝试/成功/失败/fallback/冷却跳过与按 `error_class` 的失败指标；`/admin/api/chain/test` 会以当前 Provider 快照执行真实链路测试。
@@ -111,7 +111,8 @@ Go 服务不读取 `HOST`/`NODE_ENV`，端口由 `PORT` 控制。
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `CLOADY_TOKEN` | 无（必填） | Cloady personal API token，建议 `deploy` scope；也可放 `.cloady-token`（已忽略） |
-| `CLOADY_API` | `https://cloady.com/api` | Cloady API 基址 |
+| `CLOADY_API` | `https://cloady.com/api` | Cloady API 基址；必须是 HTTPS，且 origin 默认只能是 `https://cloady.com` |
+| `CLOADY_API_ALLOWLIST` | 空 | 可选的逗号分隔 HTTPS origin allowlist，用于明确授权的自托管 Cloady API；不接受 HTTP、userinfo、query 或 fragment |
 | `CLOADY_APP` | `xpost` | 应用名 |
 | `CLOADY_ENV` | `production` | 环境 |
 | `CLOADY_REGION` | `jpn1` | 区域；生产示例使用 `usw1` |
@@ -128,6 +129,8 @@ Go 服务不读取 `HOST`/`NODE_ENV`，端口由 `PORT` 控制。
 | `CLOADY_TG_LOG_CHAT` | `946019147` | 部署脚本发送负责人部署日志的 chat ID |
 | `CLOADY_CHANGELOG` | 空 | `CHANGELOG.md` 顶部 `## Unreleased` 段为空时的内联更新说明后备 |
 | `BUILD_ID` | 空 | 覆盖 Go 打包内容哈希构建号 |
+
+部署打包只读取仓库内普通文件；符号链接、junction/reparse point、非普通文件和仓库外 realpath 会直接中止。ProviderStore 备份使用 HTTPS S3 endpoint，Cloady API 请求禁止跨 origin 重定向。
 
 ## Token 与密钥
 

@@ -33,6 +33,7 @@ type textTranslateProvider struct {
 
 func newTextTranslateProvider(t *testing.T, timeout time.Duration) (*translate.Translator, *textTranslateProvider) {
 	t.Helper()
+	t.Setenv("ALLOW_PRIVATE_AI_BASE", "1")
 	provider := &textTranslateProvider{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		provider.calls.Add(1)
@@ -50,10 +51,13 @@ func newTextTranslateProvider(t *testing.T, timeout time.Duration) (*translate.T
 				source = message.Content
 			}
 		}
-		if strings.HasPrefix(source, "把下面这段内容翻译成中文") {
-			if index := strings.Index(source, "\n\n"); index >= 0 {
-				source = source[index+2:]
+		if start := strings.Index(source, "<<<XPOST_SOURCE_DATA>>>"); start >= 0 {
+			source = source[start+len("<<<XPOST_SOURCE_DATA>>>"):]
+			if end := strings.Index(source, "<<<END_XPOST_SOURCE_DATA>>>"); end >= 0 {
+				source = source[:end]
 			}
+			source = strings.TrimPrefix(source, "\n")
+			source = strings.TrimSuffix(source, "\n")
 		}
 		provider.mu.Lock()
 		provider.sources = append(provider.sources, source)

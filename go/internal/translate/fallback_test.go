@@ -373,9 +373,10 @@ func TestTransientErrorsRetryOnSameProvider(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if len(users) != 2 || users[0] != "Validation retry source. This sentence is long enough that an English echo must be rejected." ||
-			!strings.Contains(users[1], "把下面这段内容翻译成中文") ||
-			!strings.Contains(users[1], "Validation retry source.") {
+		if len(users) != 2 || !strings.Contains(users[0], sourceDataStart) || !strings.Contains(users[0], sourceDataEnd) ||
+			!strings.Contains(users[0], "Validation retry source. This sentence is long enough that an English echo must be rejected.") ||
+			!strings.Contains(users[1], "把下面这段内容翻译成中文") || !strings.Contains(users[1], sourceDataStart) ||
+			!strings.Contains(users[1], sourceDataEnd) || !strings.Contains(users[1], "Validation retry source.") {
 			t.Fatalf("validation retry prompts = %#v", users)
 		}
 	})
@@ -388,6 +389,11 @@ func TestInvalidOutputFailureDoesNotCooldownProvider(t *testing.T) {
 		// Echo the English source: a validation failure (not_chinese), which is
 		// a content problem and must not put the provider into cooldown.
 		_, user := decodeTranslationRequest(r)
+		start := strings.Index(user, sourceDataStart+"\n")
+		end := strings.Index(user, "\n"+sourceDataEnd)
+		if start >= 0 && end >= start {
+			user = user[start+len(sourceDataStart)+1 : end]
+		}
 		writeTranslationJSON(w, user)
 	}))
 	defer server.Close()

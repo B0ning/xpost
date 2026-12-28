@@ -121,6 +121,15 @@ func TestTranslateChunksLongMultiParagraphNote(t *testing.T) {
 	}
 }
 
+func translationData(user string) string {
+	start := strings.Index(user, sourceDataStart+"\n")
+	end := strings.Index(user, "\n"+sourceDataEnd)
+	if start < 0 || end < start {
+		return ""
+	}
+	return user[start+len(sourceDataStart)+1 : end]
+}
+
 func TestTranslateShortTextUsesSingleRequest(t *testing.T) {
 	const source = "GPT-6.3 Astra is finally here."
 	const expected = "GPT-6.3 Astra 终于上线了！"
@@ -128,8 +137,8 @@ func TestTranslateShortTextUsesSingleRequest(t *testing.T) {
 	translator, _ := chunkTestTranslator(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		_, user := decodeTranslationRequest(r)
-		if user != source {
-			t.Errorf("request content = %q, want %q", user, source)
+		if translationData(user) != source {
+			t.Errorf("request source = %q, want %q", translationData(user), source)
 		}
 		writeTranslationJSON(w, expected)
 	})
@@ -173,6 +182,9 @@ func TestTranslateSplitsOverlongSingleParagraph(t *testing.T) {
 		mu.Unlock()
 		if len(sent) <= 1 {
 			t.Fatalf("overlong paragraph requests = %d, want > 1", len(sent))
+		}
+		for i := range sent {
+			sent[i] = translationData(sent[i])
 		}
 		for i, request := range sent {
 			if runes := utf8.RuneCountInString(request); runes > maxTranslationChunkRunes {
@@ -219,9 +231,13 @@ func TestTranslateSplitsOverlongSingleParagraph(t *testing.T) {
 			t.Fatalf("overlong sentence requests = %d, want > 1", len(sent))
 		}
 		for i, request := range sent {
+			request = translationData(request)
 			if runes := utf8.RuneCountInString(request); runes > maxTranslationChunkRunes {
 				t.Fatalf("request %d runes = %d, want <= %d", i, runes, maxTranslationChunkRunes)
 			}
+		}
+		for i := range sent {
+			sent[i] = translationData(sent[i])
 		}
 		sort.Slice(sent, func(i, j int) bool { return strings.Index(source, sent[i]) < strings.Index(source, sent[j]) })
 		if reconstructed := strings.Join(sent, " "); reconstructed != source {
@@ -332,6 +348,9 @@ func TestTranslateRebalancesShortTailParagraph(t *testing.T) {
 	mu.Unlock()
 	if len(sent) != 2 {
 		t.Fatalf("requests = %d, want 2 balanced chunks", len(sent))
+	}
+	for i := range sent {
+		sent[i] = translationData(sent[i])
 	}
 	sort.Slice(sent, func(i, j int) bool { return strings.Index(source, sent[i]) < strings.Index(source, sent[j]) })
 	for i, request := range sent {

@@ -9,7 +9,7 @@ import {
   DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled, findProviderVolume, formatVersionFailure, goBuildId, hashPackageFiles,
   normalizeContainerPath, packageInclude, planDeployAction, planProviderMigration, providerBackupEntries, providerStoreWithinMount,
   providerVolumeObjectKey, readProviderBackup, requireProviderBackupFiles, resolveEffectiveBotToken, resolveProviderMigrationPaths,
-  resolveProviderStorePath, restoreProviderBackup, sha256Hex, signS3Request, verifyProviderBackup,
+  resolveProviderStorePath, restoreProviderBackup, sha256Hex, signS3Request, validateCloadyApi, verifyProviderBackup,
 } from '../scripts/deploy-lib.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -72,6 +72,49 @@ test('部署 include 打包断言包含运行时、字体与 compose 持久卷�
   assert.ok(!('server.js' in files), '部署包不应包含 server.js');
   assert.ok(!Object.keys(files).some((name) => name.startsWith('lib/')), '部署包不应包含 lib/');
   assert.ok(!('CHANGELOG.md' in files), 'CHANGELOG.md 不应进入部署包（build 号不受文档影响）');
+});
+
+test('部署包拒绝符号链接和仓库外路径', () => {
+  const tempRoot = fs.mkdtempSync(path.join(ROOT, '.local', 'xpost-package-'));
+  const outsideRoot = fs.mkdtempSync(path.join(ROOT, '.local', 'xpost-outside-'));
+  const outsideFile = path.join(outsideRoot, 'secret.txt');
+  const link = path.join(tempRoot, 'linked.txt');
+  fs.writeFileSync(outsideFile, 'must not be read');
+  try {
+    fs.symlinkSync(outsideFile, link, 'file');
+    assert.throws(
+      () => collectPackageFiles(tempRoot, ['linked.txt']),
+      /symbolic link|outside repository root/,
+    );
+    assert.throws(
+      () => collectPackageFiles(tempRoot, [outsideFile]),
+      /outside repository root/,
+    );
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+    fs.rmSync(outsideRoot, { recursive: true, force: true });
+  }
+});
+
+test('CLOADY_API 只接受安全 HTTPS origin 和显式 allowlist', () => {
+  assert.equal(validateCloadyApi('https://cloady.com/api'), 'https://cloady.com/api');
+  assert.equal(
+    validateCloadyApi('https://deploy.example.test/api', { allowlist: ['https://deploy.example.test'] }),
+    'https://deploy.example.test/api',
+  );
+  for (const value of [
+    'http://cloady.com/api',
+    'https://user:pass@cloady.com/api',
+    'https://cloady.com/api?token=secret',
+    'https://cloady.com/api#token',
+    'https://evil.example/api',
+  ]) {
+    assert.throws(() => validateCloadyApi(value), /HTTPS|allowlist|userinfo|query|fragment/);
+  }
+  assert.throws(
+    () => validateCloadyApi('https://evil.example/api', { allowlist: ['http://evil.example'] }),
+    /HTTPS/,
+  );
 });
 
 test('provider 持久卷路径、挂载映射与卷选择规则', () => {
@@ -292,6 +335,10 @@ test('Cloady 卷 S3 SigV4 签名与读写客户端', async () => {
     /^AWS4-HMAC-SHA256 Credential=AKIATEST\/20261220\/auto\/s3\/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/,
   );
   assert.ok(!JSON.stringify(signed).includes('SECRETKEY'));
+  assert.throws(
+    () => signS3Request({ s3: { ...s3, endpoint: 'http://s3.cloady.io' } }),
+    /HTTPS/,
+  );
   const put = signS3Request({ s3, method: 'PUT', key: 'providers.json', body: Buffer.from('payload'), now });
   assert.equal(put.headers['x-amz-content-sha256'], sha256Hex(Buffer.from('payload')));
 
