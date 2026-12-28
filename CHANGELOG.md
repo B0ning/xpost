@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 加强翻译提示词安全：把帖子正文作为不可信数据处理，领域术语可在中文译法后附原文（`中文术语（Original）`）；原文不存在或属于 URL、mention、hashtag、cashtag、代码、路径、Markdown/HTML 结构的括号术语会触发重试；legacy 翻译端点复用 HTTPS/URL 校验并脱敏 API key。（#139、#142）
+- 加固部署工具链：拒绝符号链接、junction/reparse point 和仓库外路径进入部署包；Cloady API 使用 HTTPS origin allowlist，S3 ProviderStore 备份只允许 HTTPS，禁止跨 origin 重定向。（#140、#141）
 - 修复网页端二维码预览绘制过小、侧栏操作样式不一致、日志编号位置错误及首页长链接输入框裁切；解析结果页新增可复用首页规则的“解析新链接”输入区，支持 x.com/twitter.com 推文和文章链接，并对非法输入给出提示。（#129、#130、#131）
 - 修复 Provider 回退链与管理页测试的认证请求头不一致问题，移除硬编码第三方 Origin；健康接口增加不含密钥的 ProviderStore 来源、revision、数量和密钥配置数诊断，并保留加密配置重启后的顺序与密钥。（#121）
 - 统一 inline 与网页解析控件：`-R`/`-r` 均可重新解析，网页侧栏统一提供无上文、无引用、仅译文、图片存档和重新解析；PC 日志编号固定在侧栏底部，移动端控件适配窄屏。（#122）

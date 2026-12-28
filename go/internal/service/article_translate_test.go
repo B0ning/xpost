@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -9,6 +10,11 @@ import (
 	"xpost/internal/model"
 	"xpost/internal/translate"
 )
+
+func TestMain(m *testing.M) {
+	_ = os.Setenv("ALLOW_PRIVATE_AI_BASE", "1")
+	os.Exit(m.Run())
+}
 
 func newTestService(t *testing.T) *Service {
 	t.Helper()

@@ -77,27 +77,102 @@ export function packageInclude() {
     'assets/fonts/NotoSansKannada-Regular.ttf', 'assets/fonts/NotoEmoji-Regular.ttf'];
 }
 
-/** Collect exactly the files a deploy archive will contain. */
+/**
+ * Collect exactly the files a deploy archive will contain. Every entry is
+ * checked with lstat before it can be read, so links and reparse points never
+ * cause the archive to follow a path outside the repository.
+ */
 export function collectPackageFiles(repo, include) {
   const files = {};
-  for (const item of include) {
-    const full = path.join(repo, item);
-    if (!fs.existsSync(full)) continue;
-    const stat = fs.statSync(full);
-    if (stat.isFile()) {
-      files[item] = new Uint8Array(fs.readFileSync(full));
-      continue;
+  const repoPath = path.resolve(repo);
+  const realRepo = fs.realpathSync.native(repoPath);
+  const samePath = (left, right) => {
+    const a = path.resolve(left);
+    const b = path.resolve(right);
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  };
+  const inside = (root, candidate) => {
+    const relative = path.relative(root, candidate);
+    return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+  };
+  const reject = (candidate, reason) => {
+    throw new Error(`拒绝部署包路径（${reason}）：${candidate}`);
+  };
+  const checkedEntry = (candidate) => {
+    let stat;
+    try {
+      stat = fs.lstatSync(candidate);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
     }
-    const walk = (dir, prefix = '') => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const child = path.join(dir, entry.name);
-        if (entry.isDirectory()) walk(child, `${prefix}${entry.name}/`);
-        else files[`${prefix}${entry.name}`] = new Uint8Array(fs.readFileSync(child));
+    if (stat.isSymbolicLink()) reject(candidate, 'symbolic link');
+    const real = fs.realpathSync.native(candidate);
+    if (!inside(realRepo, real)) reject(candidate, 'outside repository root');
+    // A junction/reparse point may report as a directory on Windows. A
+    // realpath different from the corresponding repository path identifies it.
+    const relative = path.relative(repoPath, candidate);
+    const expected = path.resolve(realRepo, relative);
+    if (!samePath(real, expected)) reject(candidate, 'junction or reparse point');
+    if (!stat.isFile() && !stat.isDirectory()) reject(candidate, 'non-regular file');
+    return stat;
+  };
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir)) {
+      const child = path.join(dir, entry);
+      const stat = checkedEntry(child);
+      if (stat.isDirectory()) {
+        walk(child);
+      } else {
+        const name = path.relative(repoPath, child).split(path.sep).join('/');
+        files[name] = new Uint8Array(fs.readFileSync(child));
       }
-    };
-    walk(full, item.endsWith('/') ? item : `${item}/`);
+    }
+  };
+  for (const item of Array.isArray(include) ? include : []) {
+    const relativeItem = String(item);
+    const full = path.resolve(repoPath, relativeItem);
+    if (!inside(repoPath, full)) reject(full, 'outside repository root');
+    const stat = checkedEntry(full);
+    if (!stat) continue;
+    if (stat.isDirectory()) walk(full);
+    else files[path.relative(repoPath, full).split(path.sep).join('/')] = new Uint8Array(fs.readFileSync(full));
   }
   return files;
+}
+
+/** Validate the API endpoint before a bearer token is sent. */
+export function validateCloadyApi(value, { allowlist = [] } = {}) {
+  const raw = String(value ?? '').trim();
+  let endpoint;
+  try {
+    endpoint = new URL(raw);
+  } catch {
+    throw new Error('CLOADY_API must be a valid HTTPS URL');
+  }
+  if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+    throw new Error('CLOADY_API must use HTTPS and contain no userinfo, query, or fragment');
+  }
+  const entries = Array.isArray(allowlist)
+    ? allowlist
+    : String(allowlist ?? '').split(',').map((entry) => entry.trim()).filter(Boolean);
+  const allowedOrigins = new Set(['https://cloady.com']);
+  for (const entry of entries) {
+    let allowed;
+    try {
+      allowed = new URL(String(entry).trim());
+    } catch {
+      throw new Error('CLOADY_API_ALLOWLIST entries must be valid HTTPS origins');
+    }
+    if (allowed.protocol !== 'https:' || allowed.username || allowed.password || allowed.pathname !== '/' || allowed.search || allowed.hash) {
+      throw new Error('CLOADY_API_ALLOWLIST entries must be HTTPS origins without userinfo, query, or fragment');
+    }
+    allowedOrigins.add(allowed.origin);
+  }
+  if (!allowedOrigins.has(endpoint.origin)) {
+    throw new Error('CLOADY_API origin is not in the secure allowlist');
+  }
+  return endpoint.toString().replace(/\/$/, '');
 }
 
 /**
@@ -292,7 +367,9 @@ export function signS3Request({ s3, method = 'GET', key = '', query = {}, body =
   }
   if (s3.forcePathStyle === false) throw new Error('only path-style S3 endpoints are supported');
   const endpoint = new URL(s3.endpoint);
-  if (!/^https?:$/.test(endpoint.protocol)) throw new Error('invalid S3 endpoint');
+  if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+    throw new Error('invalid S3 endpoint: HTTPS without userinfo, query, or fragment is required');
+  }
   const basePath = endpoint.pathname.replace(/\/+$/, '');
   const bucket = rfc3986Encode(s3.bucket);
   const objectKey = String(key ?? '').split('/').filter(Boolean).map(rfc3986Encode).join('/');

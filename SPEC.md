@@ -22,7 +22,7 @@
 - `go/internal/upstream`：FxTwitter → vxTwitter → 备用域；文章镜像反查；hedge/fallback/重试与 attempts 计数。
 - `go/internal/model`：推文、文章、媒体、作者、引用/父帖、视图参数规范化。
 - `go/internal/service`：Base/Full 缓存、单飞（调用方取消分离）、引用/父帖链、文章反查与翻译预算；Provider revision 变化时清空 Full 与文章翻译缓存、取消旧 revision 的 Full flight，旧文章翻译结果按 revision 丢弃且不写缓存。
-- `go/internal/translate`：翻译客户端、Provider 分组回退链（冷却/重试/errorClass/revision 隔离）、ChainTest 临时引擎、缓存/单飞、校验重试与回显/非中文检测。
+- `go/internal/translate`：翻译客户端、Provider 分组回退链（冷却/重试/errorClass/revision 隔离）、ChainTest 临时引擎、缓存/单飞、提示词注入边界、领域术语原文标注、校验重试与回显/非中文检测。
 - `go/internal/card`：Go Canvas 导出卡（`fogleman/gg`、`skip2/go-qrcode`、`golang.org/x/image`）。
 - `go/internal/rich`：Telegram Rich Message HTML、长文章 teaser、媒体/转义。
 - `go/internal/telegram`：inline/chosen/callback/私聊、inline/私聊/群组混合文本翻译（零关键字 + `fy` 兼容）、回复 @BOT 触发与严格消息分类、Guest Mode（`guest_message`/`answerGuestQuery`/共享去重/能力开启）、进度条、交付降级链、去重。

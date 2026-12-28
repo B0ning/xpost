@@ -9,11 +9,14 @@ import {
   acquireDeployLock, changelogUnreleased, classifyDeployFrame, clipReleaseNotes, collectPackageFiles, DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled,
   findProviderVolume, formatVersionFailure, goBuildId, identifyPatchedDeploy, MAX_PROVIDER_BACKUP_BYTES, packageInclude, planDeployAction, planProviderMigration,
   PROVIDER_VOLUME_MOUNT, providerStoreWithinMount, readProviderBackup, requireProviderBackupFiles,
-  resolveEffectiveBotToken, resolveProviderMigrationPaths, restoreProviderBackup, sha256Hex, verifyProviderBackup,
+  resolveEffectiveBotToken, resolveProviderMigrationPaths, restoreProviderBackup, sha256Hex, validateCloadyApi, verifyProviderBackup,
 } from './deploy-lib.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const API = process.env.CLOADY_API ?? 'https://cloady.com/api';
+const API = validateCloadyApi(
+  process.env.CLOADY_API ?? 'https://cloady.com/api',
+  { allowlist: process.env.CLOADY_API_ALLOWLIST },
+);
 const token = process.env.CLOADY_TOKEN;
 const APP_DEFAULT = 'xpost';
 const appName = process.env.CLOADY_APP ?? APP_DEFAULT;
@@ -118,6 +121,7 @@ async function api(pathname, { method = 'GET', body, raw = false, tries = 5 } = 
     try {
       const response = await fetch(API + pathname, {
         method,
+        redirect: 'error',
         headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
         body: body ? JSON.stringify(body) : undefined,
         signal: AbortSignal.timeout(60000),
@@ -126,6 +130,7 @@ async function api(pathname, { method = 'GET', body, raw = false, tries = 5 } = 
       if (!response.ok) {
         let message = buffer.toString('utf8').slice(0, 300);
         try { message = JSON.parse(buffer.toString('utf8'))?.error?.message ?? message; } catch { /* text */ }
+        if (token) message = message.replaceAll(token, '[redacted]');
         // 4xx 为请求本身的问题，重试无意义。
         if (response.status >= 400 && response.status < 500) throw Object.assign(new Error(`${method} ${pathname} -> ${response.status}: ${message}`), { fatal: true });
         throw new Error(`${method} ${pathname} -> ${response.status}: ${message}`);

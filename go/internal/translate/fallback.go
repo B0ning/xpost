@@ -75,14 +75,15 @@ func (e *AllProvidersFailedError) Error() string {
 func (e *AllProvidersFailedError) Unwrap() error { return ErrAllProvidersFailed }
 
 const (
-	validationCodeEmptyTranslation = "empty_translation"
-	validationCodePromptEcho       = "prompt_echo"
-	validationCodeTooLong          = "translation_too_long"
-	validationCodeNotChinese       = "not_chinese"
-	validationCodeMissingURL       = "missing_url_placeholder"
-	validationCodeDuplicateURL     = "duplicate_url_placeholder"
-	validationCodeUnexpectedURL    = "unexpected_url_placeholder"
-	validationCodeOutputTruncated  = "output_truncated"
+	validationCodeEmptyTranslation      = "empty_translation"
+	validationCodePromptEcho            = "prompt_echo"
+	validationCodeTooLong               = "translation_too_long"
+	validationCodeNotChinese            = "not_chinese"
+	validationCodeMissingURL            = "missing_url_placeholder"
+	validationCodeDuplicateURL          = "duplicate_url_placeholder"
+	validationCodeUnexpectedURL         = "unexpected_url_placeholder"
+	validationCodeOutputTruncated       = "output_truncated"
+	validationCodeInvalidTermAnnotation = "invalid_term_annotation"
 )
 
 type outputValidationError struct {
@@ -117,6 +118,8 @@ func (e *outputValidationError) safeCode() string {
 		return validationCodeUnexpectedURL
 	case "translation truncated":
 		return validationCodeOutputTruncated
+	case "invalid term annotation":
+		return validationCodeInvalidTermAnnotation
 	default:
 		return "validation"
 	}
