@@ -168,7 +168,7 @@ func (s *Service) buildThread(ctx context.Context, key fullKey, translateNodes b
 	root := *source
 	var partial atomic.Bool
 	var wg sync.WaitGroup
-	enrich := func(node, base *model.Tweet, path []string) {
+	enrich := func(node, base *model.Tweet, path []string, unit translate.Unit, unitIndex int) {
 		if node.Article != nil && node.Article.ContentLimited {
 			partial.Store(true)
 		}
@@ -195,7 +195,8 @@ func (s *Service) buildThread(ctx context.Context, key fullKey, translateNodes b
 		}
 		if translateNodes && s.cfg.Translator != nil && !node.Tombstone && translate.ShouldTranslate(node.Text, node.Lang) {
 			wg.Go(func() {
-				text, err := s.cfg.Translator.Translate(ctx, node.Text)
+				textCtx := translate.WithUnit(ctx, unit, unitIndex)
+				text, err := s.cfg.Translator.Translate(textCtx, node.Text)
 				if err != nil {
 					node.TranslationFailed = true
 					partial.Store(true)
@@ -222,7 +223,7 @@ func (s *Service) buildThread(ctx context.Context, key fullKey, translateNodes b
 	// Append-only: quote workers retain the immutable prefix of their path,
 	// even as the parent traversal appends more nodes after that prefix.
 	path := []string{root.ID}
-	enrich(&root, source, path)
+	enrich(&root, source, path, translate.UnitMain, 0)
 	depth := 0
 	outcome, reason := "ok", "complete"
 	if key.noFather {
@@ -252,7 +253,7 @@ func (s *Service) buildThread(ctx context.Context, key fullKey, translateNodes b
 				break
 			}
 			path = append(path, node.ID)
-			enrich(&node, base, path)
+			enrich(&node, base, path, translate.UnitParent, depth)
 			cursor, target = &node, node.ReplyingTo
 		}
 	} else {
@@ -352,7 +353,8 @@ func (s *Service) translateQuoteTree(ctx context.Context, tweet *model.Tweet) bo
 		if s.cfg.Translator == nil || cursor.Tombstone || !translate.ShouldTranslate(cursor.Text, cursor.Lang) {
 			continue
 		}
-		text, err := s.cfg.Translator.Translate(ctx, cursor.Text)
+		textCtx := translate.WithUnit(ctx, translate.UnitQuote, depth)
+		text, err := s.cfg.Translator.Translate(textCtx, cursor.Text)
 		if err != nil {
 			cursor.TranslationFailed = true
 			complete = false

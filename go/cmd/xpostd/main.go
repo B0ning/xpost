@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -35,15 +36,15 @@ func run() int {
 	identity := strings.Fields(artifact)
 	if len(identity) == 3 && identity[0] != "dev" {
 		cfg.Build, cfg.ArtifactDigest = identity[0], identity[2]
-		if identity[1] != "git" {
-			cfg.SourceCommit = identity[1]
-		}
+		cfg.SourceCommit = identity[1]
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	logger = logger.With("build", cfg.Build, "source_commit", cfg.SourceCommit, "run_id", cfg.DeployRunID,
 		"instance_id", os.Getpid(), "runtime", runtime.Version())
+	logging.SetDefault(logger)
+	slog.SetDefault(logger)
 	address := ":" + cfg.Port
 	if bind := strings.TrimSpace(os.Getenv("LISTEN_HOST")); bind != "" {
 		address = net.JoinHostPort(bind, cfg.Port)

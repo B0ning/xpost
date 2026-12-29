@@ -53,8 +53,8 @@ type articleJob struct {
 }
 
 const (
-	articleTitleJob   = -1
-	articlePreviewJob = -2
+	articleTitleJob   = -2
+	articlePreviewJob = -1
 )
 
 // TranslateArticle translates the title, available body, or summary when the
@@ -165,7 +165,8 @@ func (s *Service) runArticleTranslation(ctx context.Context, key articleTranslat
 					return
 				}
 				job := jobs[i]
-				output, err := s.cfg.Translator.Translate(ctx, job.text)
+				textCtx := translate.WithUnit(ctx, translate.UnitArticle, job.index)
+				output, err := s.cfg.Translator.Translate(textCtx, job.text)
 				if ctx.Err() != nil {
 					return
 				}

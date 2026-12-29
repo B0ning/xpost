@@ -19,6 +19,7 @@ import (
 	"xpost/internal/service"
 	"xpost/internal/trace"
 	"xpost/internal/upstream"
+	"xpost/internal/workctx"
 )
 
 const (
@@ -281,7 +282,7 @@ func (s *server) queueBackgroundFull(parent context.Context, id string, view mod
 	}
 	accepted := s.RunBackground(parent, func(work context.Context) {
 		defer s.warming.release(id)
-		ctx, cancel := context.WithTimeout(work, backgroundFullTimeout)
+		ctx, cancel := workctx.WithTimeout(work, backgroundFullTimeout)
 		defer cancel()
 		ctx = logging.WithOperationID(dependency.Background(ctx), op)
 		started := time.Now()

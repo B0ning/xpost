@@ -76,7 +76,9 @@ func (s *server) sampleWebhook(ctx context.Context, tg *telegram.Handler) {
 	if err == nil {
 		want := strings.TrimRight(s.cfg.PublicBase, "/") + "/tg/webhook"
 		if actual, _ := info["url"].(string); actual == want {
-			if msg, _ := info["last_error_message"].(string); msg != "" {
+			msg, _ := info["last_error_message"].(string)
+			msg = strings.TrimSpace(msg)
+			if msg != "" && msg != "none" && msg != "<nil>" {
 				status, outcome, code = "configured last_error=reported", "degraded", "TG_WEBHOOK_DELIVERY"
 			} else {
 				status, outcome, code, level = "configured last_error=none", "ready", "", slog.LevelInfo

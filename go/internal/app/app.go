@@ -36,6 +36,7 @@ import (
 	"xpost/internal/trace"
 	"xpost/internal/translate"
 	"xpost/internal/upstream"
+	"xpost/internal/workctx"
 	"xpost/internal/xlink"
 )
 
@@ -993,7 +994,7 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 	}
 	// The shared flight survives the caller, but refresh, shutdown and the
 	// overall deadline can still stop stale work.
-	opCtx, opCancel := context.WithTimeout(work, s.cardTimeout())
+	opCtx, opCancel := workctx.WithTimeout(work, s.cardTimeout())
 	opCtx = logging.WithOperationID(opCtx, newHTTPID())
 	call := &cardCall{done: make(chan struct{}), cancel: opCancel}
 	s.flights[key] = call

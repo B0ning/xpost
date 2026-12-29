@@ -77,9 +77,11 @@ func (s *server) StopAdmission() {
 			q.stop()
 		}
 	}
+	// Cancel active handlers immediately; waiting for them before cancellation
+	// would deadlock the drain when an accepted operation is blocked on I/O.
+	life.cancel()
 	go func() {
 		life.work.Wait()
-		life.cancel()
 		close(life.done)
 	}()
 }

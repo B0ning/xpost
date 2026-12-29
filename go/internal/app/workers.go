@@ -77,9 +77,13 @@ func (q *updateQueue) work() {
 	if q.life != nil {
 		defer q.life.work.Done()
 	}
+	workerCtx := context.Background()
+	if q.life != nil {
+		workerCtx = q.life.ctx
+	}
 	for update := range q.ch {
 		q.metrics.updatesInFlight.Add(1)
-		handleUpdate(context.Background(), update, q.handler, updateDeadline, q.metrics)
+		handleUpdate(workerCtx, update, q.handler, updateDeadline, q.metrics)
 		q.metrics.updatesInFlight.Add(-1)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"xpost/internal/trace"
 	"xpost/internal/translate"
 	"xpost/internal/upstream"
+	"xpost/internal/workctx"
 	"xpost/internal/xlink"
 )
 
@@ -71,7 +72,7 @@ type operation struct {
 var taskSequence atomic.Uint64
 
 func newOperation(ctx context.Context, budget time.Duration) (context.Context, operation) {
-	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+	opCtx, cancel := workctx.WithTimeout(ctx, budget)
 	return opCtx, operation{done: make(chan struct{}), cancel: cancel, task: taskSequence.Add(1)}
 }
 

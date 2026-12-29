@@ -11,7 +11,12 @@ type lifetimeKey struct{}
 
 // WithLifetime tags a context with the lifetime shared by all its callers.
 func WithLifetime(ctx, lifetime context.Context) context.Context {
-	return context.WithValue(ctx, lifetimeKey{}, lifetime)
+	if lifetime == nil || lifetime.Done() == nil {
+		return context.WithValue(ctx, lifetimeKey{}, lifetime)
+	}
+	derived, cancel := context.WithCancel(ctx)
+	context.AfterFunc(lifetime, cancel)
+	return context.WithValue(derived, lifetimeKey{}, lifetime)
 }
 
 // WithTimeout preserves the caller's values and detaches its cancellation and
