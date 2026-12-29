@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -50,17 +49,22 @@ func TestUpdateDiagnosticsExcludePrivateDetails(t *testing.T) {
 	}
 }
 
-func TestWebParseTraceExcludesInput(t *testing.T) {
+func TestWebParseTraceIsNotPublic(t *testing.T) {
 	store := trace.NewStore(1, 10)
-	h := New(Config{StartedAt: time.Now(), Tweets: fastTweets(t), Traces: store})
+	h := New(Config{Tweets: fastTweets(t), Traces: store})
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/tweet?quick=1&url="+url.QueryEscape("https://x.com/alice/status/123456?comment=secret-text"), nil))
-	id := w.Header().Get("x-trace-id")
-	w = httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/trace/"+id, nil))
-	body := w.Body.String()
-	if w.Code != http.StatusOK || !strings.Contains(body, "web-parse") || !strings.Contains(body, "quick=true") || strings.Contains(body, "secret-text") || strings.Contains(body, "/alice/") {
-		t.Fatalf("unexpected public trace: %d %s", w.Code, body)
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/tweet?quick=1&url=/private-author/status/123456%3Fcomment%3Dprivate-input", nil))
+	id := w.Header().Get(traceIDHeader)
+	local, ok := store.Lookup(id)
+	if id == "" || !ok || !bytes.Contains(local, []byte("quick=true")) || bytes.Contains(local, []byte("private-")) {
+		t.Fatalf("missing or unsafe internal trace: %q %s", id, local)
+	}
+	for _, probe := range []struct{ method, id string }{{http.MethodGet, id}, {http.MethodHead, id}, {http.MethodGet, "UNKNOWN"}} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(probe.method, "/api/trace/"+probe.id, nil))
+		if w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), "quick=true") || strings.Contains(w.Body.String(), id) || w.Header().Get(traceIDHeader) != "" {
+			t.Fatalf("anonymous %s got trace data: %d %v %s", probe.method, w.Code, w.Header(), w.Body)
+		}
 	}
 }
 
@@ -124,6 +128,8 @@ func TestMetricsExposesQueueAndWorkerCounters(t *testing.T) {
 	s.metricsHandler(rec, nil)
 	body := rec.body.String()
 	for _, want := range []string{
+		"xpost_log_write_failures_total",
+		"xpost_http_rejection_logs_suppressed_total",
 		"xpost_updates_queued_total 2",
 		"xpost_webhook_queue_depth 1",
 		"xpost_chosen_queue_depth 1",

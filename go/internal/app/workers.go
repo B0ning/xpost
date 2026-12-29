@@ -138,6 +138,8 @@ func (s *server) metricsHandler(w http.ResponseWriter, _ *http.Request) {
 	write := func(name, help, kind string, value int64) {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", name, help, name, kind, name, value)
 	}
+	write("xpost_log_write_failures_total", "Structured log records not fully written to their sink.", "counter", logging.WriteFailures())
+	write("xpost_http_rejection_logs_suppressed_total", "HTTP rejection summaries suppressed by the fixed log budget.", "counter", s.rejectionLogs.suppressed.Load())
 	write("xpost_updates_queued_total", "Telegram updates accepted into the worker queue.", "counter", m.updatesQueued.Load())
 	write("xpost_updates_dropped_total", "Telegram updates rejected because the queue was full.", "counter", m.updatesDropped.Load())
 	write("xpost_updates_done_total", "Telegram updates handled successfully.", "counter", m.updatesDone.Load())

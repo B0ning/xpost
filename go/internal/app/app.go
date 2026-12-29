@@ -287,18 +287,17 @@ func New(cfg Config) http.Handler {
 	mux.HandleFunc("GET /api/health", s.health)
 	mux.HandleFunc("GET /metrics", s.metricsHandler)
 	mux.HandleFunc("GET /api/version", s.version)
-	mux.HandleFunc("GET /api/trace/{id}", s.traceGet)
-	mux.HandleFunc("GET /api/tweet", s.admitParse(s.limitRead(s.tweet)))
-	mux.HandleFunc("GET /api/card/{id}", s.cardGet)
-	mux.HandleFunc("GET /api/img", s.image)
-	mux.HandleFunc("GET /api/img/{name}", s.image)
-	mux.HandleFunc("GET /api/video", s.video)
-	mux.HandleFunc("GET /api/video/{name}", s.video)
-	mux.HandleFunc("GET /api/hls", s.hls)
-	mux.HandleFunc("POST /tg/webhook", s.webhook)
-	mux.HandleFunc("GET /status/{id}", s.admitParse(s.tweetPage))
-	mux.HandleFunc("GET /{user}/status/{id}", s.admitParse(s.tweetPage))
-	mux.HandleFunc("GET /i/article/{id}", s.admitParse(s.articlePage))
+	mux.HandleFunc("GET /api/tweet", s.observeHTTP("tweet", "/api/tweet", s.admitParse(s.limitRead(s.tweet))))
+	mux.HandleFunc("GET /api/card/{id}", s.observeHTTP("card", "/api/card/{id}", s.cardGet))
+	mux.HandleFunc("GET /api/img", s.observeHTTP("image", "/api/img", s.image))
+	mux.HandleFunc("GET /api/img/{name}", s.observeHTTP("image", "/api/img/{name}", s.image))
+	mux.HandleFunc("GET /api/video", s.observeHTTP("video", "/api/video", s.video))
+	mux.HandleFunc("GET /api/video/{name}", s.observeHTTP("video", "/api/video/{name}", s.video))
+	mux.HandleFunc("GET /api/hls", s.observeHTTP("hls", "/api/hls", s.hls))
+	mux.HandleFunc("POST /tg/webhook", s.observeHTTP("webhook", "/tg/webhook", s.webhook))
+	mux.HandleFunc("GET /status/{id}", s.observeHTTP("status_page", "/status/{id}", s.admitParse(s.tweetPage)))
+	mux.HandleFunc("GET /{user}/status/{id}", s.observeHTTP("status_page", "/{user}/status/{id}", s.admitParse(s.tweetPage)))
+	mux.HandleFunc("GET /i/article/{id}", s.observeHTTP("article_page", "/i/article/{id}", s.admitParse(s.articlePage)))
 	mux.HandleFunc("GET /favicon.ico", s.favicon)
 	chainTester := cfg.ChainTester
 	if chainTester == nil {
@@ -313,6 +312,7 @@ func New(cfg Config) http.Handler {
 		Now:            cfg.AdminNow,
 		TrustedProxies: cfg.TrustedProxies,
 	})
+	observedAdmin := s.observeHTTP("admin", "/admin/api/*", adminHandler.ServeHTTP)
 	mux.HandleFunc("/", s.static)
 	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -324,13 +324,17 @@ func New(cfg Config) http.Handler {
 			s.static(w, r)
 			return
 		}
+		if strings.HasPrefix(r.URL.Path, "/admin/api/") && cfg.AdminPassword != "" {
+			observedAdmin(w, r)
+			return
+		}
 		if r.URL.Path == "/admin" || strings.HasPrefix(r.URL.Path, "/admin/") {
 			adminHandler.ServeHTTP(w, r)
 			return
 		}
 		mux.ServeHTTP(w, r)
 	})
-	return s.log(root)
+	return root
 }
 
 func translateChainTester(store provider.ProviderStore) admin.ChainTester {
@@ -377,6 +381,8 @@ type server struct {
 	cardAdmission  chan struct{}
 	imageSlots     chan struct{}
 	videoSlots     chan struct{}
+	rejectionLogs  rejectionSampler
+
 	// cardFullTimeoutOverride shortens the Full parse budget in tests.
 	cardFullTimeoutOverride time.Duration
 
@@ -761,26 +767,6 @@ func (s *server) health(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-// traceGet returns the events of one parse. It is unauthenticated by design: the
-// id is a 40-bit random token shown only to the person who ran the parse, and the
-// events carry counts and error strings, never post text.
-func (s *server) traceGet(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" || s.cfg.Traces == nil {
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "not found")
-		return
-	}
-	payload, ok := s.cfg.Traces.Lookup(id)
-	if !ok {
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "trace expired or unknown")
-		return
-	}
-	w.Header().Set("content-type", "application/json; charset=utf-8")
-	w.Header().Set("cache-control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(payload)
-}
-
 func (s *server) version(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
@@ -799,32 +785,36 @@ func (s *server) tweet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_URL", "无法识别推文链接")
 		return
 	}
-	// Every web parse gets its own trace id. The page reads the header and
-	// prints it under the card; /api/trace/<id> then shows the same stages as
-	// the Telegram path.
-	if s.cfg.Traces != nil {
-		traceID := s.cfg.Traces.Start()
-		r = r.WithContext(s.cfg.Traces.ToContext(r.Context(), traceID))
-		w.Header().Set("x-trace-id", traceID)
-	}
 	quick, refresh := query.Get("quick") == "1", truthy(query.Get("refresh"))
-	trace.Log(r.Context(), "web-parse", "quick=%t refresh=%t", quick, refresh)
-	id, err := s.cfg.Tweets.Resolve(r.Context(), raw)
-	if err != nil {
-		writeTweetError(w, r.Context(), err)
-		return
+	ctx := r.Context()
+	id, continued := ctx.Value(continuedTweetKey{}).(string)
+	if !continued {
+		var err error
+		id, err = s.cfg.Tweets.Resolve(ctx, raw)
+		if err != nil {
+			writeTweetError(w, ctx, err)
+			return
+		}
+		ctx = s.cfg.Traces.Track(ctx)
+		r = r.WithContext(ctx)
 	}
+	trace.Log(ctx, "web-parse", "quick=%t refresh=%t", quick, refresh)
 	if refresh {
 		s.cfg.Tweets.Invalidate(id)
 		s.invalidateCards(id)
-		trace.Log(r.Context(), "parse-cache", "cache=base/full outcome=refresh")
+		trace.Log(ctx, "parse-cache", "cache=base/full outcome=refresh")
 	}
-	view := cardView(r)
+	view := viewFromQuery(query)
 	if quick {
-		tweet, err := s.cfg.Tweets.Base(r.Context(), id)
+		tweet, err := s.cfg.Tweets.Base(ctx, id)
 		if err != nil {
 			writeTweetError(w, r.Context(), err)
 			return
+		}
+		if r.Method == http.MethodGet && trace.Retention(ctx) != "not_tracked" {
+			if continuation := httpContinuations.issue(trace.ID(ctx), id, raw, time.Now()); continuation != "" {
+				w.Header().Set(traceContinuationHeader, continuation)
+			}
 		}
 		payload := s.cfg.Tweets.Present(tweet, view)
 		// An article is translated on the full path only; the quick payload is
@@ -833,53 +823,22 @@ func (s *server) tweet(w http.ResponseWriter, r *http.Request) {
 			copyTweet := *payload
 			copyTweet.TranslationPending = true
 			payload = &copyTweet
-			traceID := trace.ID(r.Context())
-			if !s.tryAdmission(s.parseAdmission) {
-				logging.Warn(r.Context(), "background full skipped", "id", id, "reason", "parse queue full")
-				writeJSONEtag(w, r, payload)
-				return
-			}
-			go func() {
-				defer s.releaseAdmission(s.parseAdmission)
-				// The request is done but its trace should still show the
-				// completion phase. Reuse the same bounded trace entry instead
-				// of allocating a new one; detached work gets its own deadline.
-				bgCtx, cancel := context.WithTimeout(context.Background(), backgroundFullTimeout)
-				defer cancel()
-				if s.cfg.Traces != nil && traceID != "" {
-					bgCtx = s.cfg.Traces.ToContext(bgCtx, traceID)
-				}
-				started := time.Now()
-				_, _, err := s.cfg.Tweets.FullWithView(bgCtx, id, view)
-				outcome := "ok"
-				switch {
-				case errors.Is(err, context.DeadlineExceeded):
-					outcome = "timeout"
-				case errors.Is(err, context.Canceled):
-					outcome = "canceled"
-				case errors.Is(err, service.ErrNotFound), errors.Is(err, upstream.ErrNotFound):
-					outcome = "not_found"
-				case err != nil:
-					outcome = "error"
-				}
-				elapsed := time.Since(started).Milliseconds()
-				trace.Log(bgCtx, "background-full", "outcome=%s duration_ms=%d", outcome, elapsed)
-				if err != nil {
-					logging.Warn(bgCtx, "background full failed", "id", id, "outcome", outcome,
-						"duration_ms", elapsed)
-				}
-			}()
+			markHTTPOutcome(w, "initial")
+			s.queueBackgroundFull(ctx, id)
 		}
 		writeJSONEtag(w, r, payload)
 		return
 	}
-	tweet, _, err := s.cfg.Tweets.FullWithView(r.Context(), id, view)
+	tweet, partial, err := s.cfg.Tweets.FullWithView(ctx, id, view)
 	if err != nil {
 		writeTweetError(w, r.Context(), err)
 		return
 	}
+	if partial {
+		markHTTPOutcome(w, "partial")
+	}
 	if view.TranslationOnly && tweet.Article != nil {
-		s.cfg.Tweets.TranslateArticleWithin(r.Context(), tweet.Article, articleAPIBudget)
+		s.cfg.Tweets.TranslateArticleWithin(ctx, tweet.Article, articleAPIBudget)
 	}
 	writeJSONEtag(w, r, s.cfg.Tweets.Present(tweet, view))
 }
@@ -899,7 +858,7 @@ func tweetError(err error) (status int, code, message, outcome string) {
 	case errors.Is(err, context.DeadlineExceeded):
 		return http.StatusGatewayTimeout, "TWEET_TIMEOUT", "解析超时", "timeout"
 	case errors.Is(err, context.Canceled):
-		return 499, "TWEET_CANCELED", "解析已取消", "canceled"
+		return http.StatusBadRequest, "TWEET_CANCELED", "解析已取消", "canceled"
 	default:
 		return http.StatusBadGateway, "TWEET_FAILED", "解析失败", "error"
 	}
@@ -928,13 +887,15 @@ func writeJSONEtag(w http.ResponseWriter, r *http.Request, value any) {
 	}
 	sum := sha256.Sum256(body)
 	etag := `"` + hex.EncodeToString(sum[:]) + `"`
+	// The body can be revalidated by this browser; intermediaries must not
+	// reuse a different request's correlation or continuation headers.
+	w.Header().Set("cache-control", "private, no-cache")
+	w.Header().Set("etag", etag)
 	if r.Header.Get("if-none-match") == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	w.Header().Set("content-type", "application/json; charset=utf-8")
-	w.Header().Set("cache-control", "no-cache")
-	w.Header().Set("etag", etag)
 	w.Header().Set("x-content-type-options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
@@ -1250,7 +1211,10 @@ func writeCardImage(w http.ResponseWriter, r *http.Request, imageBytes []byte, m
 // cardView reads the thread-view switches from the query string. Both flags are
 // opt-out so the default card keeps the full thread.
 func cardView(r *http.Request) model.View {
-	query := r.URL.Query()
+	return viewFromQuery(r.URL.Query())
+}
+
+func viewFromQuery(query url.Values) model.View {
 	flags := strings.ToLower(query.Get("flags"))
 	return model.View{
 		NoFather:        truthy(query.Get("noFather")) || truthy(query.Get("f")) || strings.Contains(flags, "f"),
@@ -1738,18 +1702,15 @@ func (s *server) cover(id string, entry *cardEntry) ([]byte, string) {
 
 func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.TelegramToken == "" || s.telegram == nil {
-		logging.Warn(r.Context(), "webhook rejected", "reason", "telegram disabled")
 		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid webhook secret")
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(r.Header.Get("x-telegram-bot-api-secret-token")), []byte(s.telegram.Secret())) != 1 {
-		logging.Warn(r.Context(), "webhook rejected", "reason", "bad secret")
 		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid webhook secret")
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
-		logging.Warn(r.Context(), "webhook rejected", "reason", "body read failed", "err", err)
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid body")
 		return
 	}
@@ -1757,18 +1718,16 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
 	if err := decoder.Decode(&update); err != nil {
-		logging.Warn(r.Context(), "webhook rejected", "reason", "invalid json", "err", err)
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid json")
 		return
 	}
-	logging.Info(r.Context(), "webhook update", "kind", updateKind(update), "bytes", len(body))
 	queue := s.queueFor(update)
 	if !queue.submit(update) {
-		logging.Warn(r.Context(), "webhook rejected", "reason", "update queue full")
 		w.Header().Set("retry-after", "1")
 		writeError(w, http.StatusServiceUnavailable, "BUSY", "update queue full")
 		return
 	}
+	markHTTPOutcome(w, "accepted")
 	w.Header().Set("content-type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
@@ -2229,35 +2188,6 @@ func rewriteHLS(playlist string, base *url.URL) string {
 	return strings.Join(lines, "\n")
 }
 
-func (s *server) log(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(rec, r)
-		if !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/tg/webhook" {
-			return
-		}
-		// The path only: media and tweet URLs live in the query string, and the
-		// query can carry a post link or a comment.
-		logging.Info(r.Context(), "http request", "method", r.Method, "path", r.URL.Path,
-			"status", rec.status, "duration_ms", time.Since(start).Milliseconds())
-	})
-}
-
-type statusRecorder struct {
-	http.ResponseWriter
-	status int
-}
-
-func (r *statusRecorder) Unwrap() http.ResponseWriter {
-	return r.ResponseWriter
-}
-
-func (r *statusRecorder) WriteHeader(code int) {
-	r.status = code
-	r.ResponseWriter.WriteHeader(code)
-}
-
 // writeCardError distinguishes "post does not exist" from "render failed".
 var errCardBusy = errors.New("card render queue full")
 
@@ -2285,6 +2215,9 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
+	if rec, ok := w.(*statusRecorder); ok {
+		rec.errorCode = code
+	}
 	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": message}})
 }
 

@@ -3,10 +3,10 @@ package trace
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 func TestStartAddSnapshot(t *testing.T) {
@@ -38,11 +38,13 @@ func TestEventCapKeepsNewest(t *testing.T) {
 		store.Add(id, "stage", string(rune('a'+i)))
 	}
 	events, _ := store.Snapshot(id)
+	for i, event := range events {
+		if event.Seq != uint64(i+8) || event.Detail != string(rune('h'+i)) {
+			t.Fatalf("wrong retained window: %#v", events)
+		}
+	}
 	if len(events) != 3 {
 		t.Fatalf("len = %d", len(events))
-	}
-	if events[len(events)-1].Detail != "j" {
-		t.Fatalf("oldest kept instead of newest: %#v", events)
 	}
 }
 
@@ -94,15 +96,15 @@ func TestConcurrentUse(t *testing.T) {
 	wg.Wait()
 }
 
-func TestLookupHidesPrivateDetails(t *testing.T) {
+func TestLookupOmitsPrivateAndTransportDetails(t *testing.T) {
 	store := NewStore(1, 3)
 	id := store.Start()
 	ctx := store.ToContext(context.Background(), id)
 	LogPrivate(ctx, "translate", "private output %s", "SECRET")
-	Log(ctx, "resolve", "ok")
+	Log(ctx, "resolve", "error: %v", errors.New("PRIVATE TRANSPORT RESPONSE"))
 	raw, ok := store.Lookup(id)
-	if !ok || strings.Contains(string(raw), "SECRET") || !strings.Contains(string(raw), "translate") || !strings.Contains(string(raw), "resolve") {
-		t.Fatalf("unexpected public trace: %s", raw)
+	if !ok || strings.Contains(string(raw), "SECRET") || strings.Contains(string(raw), "PRIVATE TRANSPORT RESPONSE") || !strings.Contains(string(raw), "translate") || !strings.Contains(string(raw), "error: failed") {
+		t.Fatalf("unexpected internal diagnostic: %s", raw)
 	}
 }
 
@@ -137,21 +139,23 @@ func TestConcurrentBotSummarySurvivesRollover(t *testing.T) {
 		last   uint64
 		counts botCounts
 	}{
-		{inflight, workers, botCounts{Attempts: workers}},
+		{inflight, workers, botCounts{Attempts: workers, Unconfirmed: workers}},
 		{finished, workers * 2, botCounts{Attempts: workers, Success: 8, Failed: 16, NotModified: 8}},
 	} {
 		var view struct {
 			Events  []Event
 			Summary botSummary
+			Window  Window
 		}
 		if err := json.Unmarshal(test.data, &view); err != nil {
 			t.Fatal(err)
 		}
-		if len(view.Events) != limit || view.Summary.Edit != test.counts {
+		if len(view.Events) != limit || view.Summary.Edit != test.counts ||
+			view.Window != (Window{Truncated: true, FirstSeq: test.last - limit + 1, LastSeq: test.last, Overwritten: test.last - limit}) {
 			t.Fatalf("wrong window or cumulative counts: %s", test.data)
 		}
 		for i, event := range view.Events {
-			if event.Seq != test.last-limit+1+uint64(i) || event.Bot == nil || event.Bot.Call == 0 || event.Bot.Call > workers {
+			if event.Seq != test.last-limit+1+uint64(i) || event.Bot == nil || event.Bot.Call == 0 || event.Bot.Call > workers || event.Bot.CallID != event.Bot.Call {
 				t.Fatalf("out-of-order or mispaired event: %s", test.data)
 			}
 		}
@@ -159,6 +163,30 @@ func TestConcurrentBotSummarySurvivesRollover(t *testing.T) {
 	store.Start()
 	if _, ok := store.Lookup(id); ok {
 		t.Fatal("evicted trace still available")
+	}
+}
+
+func TestLateBotFinishDoesNotReopenEvictedWindow(t *testing.T) {
+	store := NewStore(1, 1)
+	id := store.Start()
+	ctx := store.ToContext(t.Context(), id)
+	call := BotEvent{Action: "send", Method: "sendMessage"}
+	call.Call = RecordBot(ctx, call)
+	store.Add(id, "stage", "start overwritten")
+	newer := store.Start()
+	if Retention(ctx) != "evicted" {
+		t.Fatal("in-flight context did not observe eviction")
+	}
+	call.Outcome = "timeout"
+	finish := RecordBot(ctx, call)
+	if finish != call.Call+2 {
+		t.Fatalf("late finish seq = %d, want %d", finish, call.Call+2)
+	}
+	if _, ok := store.Lookup(id); ok {
+		t.Fatal("late event reopened evicted window")
+	}
+	if events, ok := store.Snapshot(newer); !ok || len(events) != 0 {
+		t.Fatalf("late event leaked into the next trace: %v %#v", ok, events)
 	}
 }
 
@@ -170,5 +198,4 @@ func TestDetailTruncated(t *testing.T) {
 	if len([]rune(events[0].Detail)) > store.maxDetail+1 {
 		t.Fatalf("detail not truncated: %d", len(events[0].Detail))
 	}
-	_ = time.Now()
 }

@@ -1,11 +1,8 @@
 // Package logging is the process-wide structured log.
 //
 // One log/slog stream (JSON by default) carries every record, and every record
-// emitted with a context that holds a parse id gets trace_id, so a log line can
-// be matched to the `#<id>` printed under the Telegram message's `via:` line.
-// A thin handler also scrubs credentials: transport errors from the Telegram API
-// embed the bot token in the request URL, which is exactly what would otherwise
-// reach stdout.
+// emitted with a business context gets trace_id; inbound and detached work can
+// add request_id and operation_id. Correlation is not a log-access credential.
 package logging
 
 import (
@@ -13,9 +10,9 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"xpost/internal/trace"
 )
@@ -27,20 +24,10 @@ const (
 	FormatEnv = "LOG_FORMAT"
 )
 
-const redacted = "[REDACTED]"
-
 var (
-	// botTokenPattern matches a Telegram bot token embedded in an API URL:
-	// https://api.telegram.org/bot<id>:<secret>/sendMessage. The trailing slash
-	// is left in place so the path still reads normally after redaction.
-	botTokenPattern = regexp.MustCompile(`/bot[^/\s"']+`)
-	// bearerPattern matches an Authorization header value.
-	bearerPattern = regexp.MustCompile(`(?i)\bbearer\s+[^\s"',]+`)
-
-	setMu  sync.RWMutex
-	logger = slog.New(newHandler(slog.NewJSONHandler(os.Stdout, nil)))
-
-	secrets secretSet
+	setMu         sync.RWMutex
+	logger        = slog.New(handler{base: slog.NewJSONHandler(countedSink{os.Stdout}, nil)})
+	writeFailures atomic.Int64
 )
 
 // New builds a logger writing to w, honouring LOG_LEVEL and LOG_FORMAT.
@@ -49,11 +36,12 @@ func New(w io.Writer) *slog.Logger {
 		w = os.Stdout
 	}
 	options := &slog.HandlerOptions{Level: levelFromEnv()}
-	var base slog.Handler = slog.NewJSONHandler(w, options)
+	sink := countedSink{w}
+	var base slog.Handler = slog.NewJSONHandler(sink, options)
 	if strings.EqualFold(strings.TrimSpace(os.Getenv(FormatEnv)), "text") {
-		base = slog.NewTextHandler(w, options)
+		base = slog.NewTextHandler(sink, options)
 	}
-	return slog.New(newHandler(base))
+	return slog.New(handler{base: base})
 }
 
 // Init builds the process logger on w, installs it as the slog default, and
@@ -110,49 +98,6 @@ func Error(ctx context.Context, msg string, args ...any) {
 	Default().Log(ctx, slog.LevelError, msg, args...)
 }
 
-// mirror writes one recorded trace event to the process log. Events recorded
-// with trace.LogPrivate keep their detail in the in-memory store only: that
-// detail may be post text, which must not reach stdout.
-func mirror(ctx context.Context, stage, detail string, private bool) {
-	if private {
-		Info(ctx, "trace event", "stage", stage, "detail_omitted", true)
-		return
-	}
-	Info(ctx, "trace event", "stage", stage, "detail", detail)
-}
-
-// AddSecret registers a credential that must never appear in log output. Values
-// shorter than six bytes are ignored: scrubbing them everywhere would mangle
-// ordinary messages without protecting anything.
-func AddSecret(value string) {
-	value = strings.TrimSpace(value)
-	if len(value) < 6 {
-		return
-	}
-	secrets.add(value)
-}
-
-// scrub removes registered secrets and credential-shaped fragments. The common
-// case is cheap: one Contains per registered secret, then two byte tests before
-// any regexp runs.
-func scrub(value string) string {
-	if value == "" {
-		return value
-	}
-	for _, secret := range secrets.list() {
-		if strings.Contains(value, secret) {
-			value = strings.ReplaceAll(value, secret, redacted)
-		}
-	}
-	if strings.Contains(value, "/bot") {
-		value = botTokenPattern.ReplaceAllString(value, "/bot"+redacted)
-	}
-	if strings.Contains(value, "earer") {
-		value = bearerPattern.ReplaceAllString(value, "Bearer "+redacted)
-	}
-	return value
-}
-
 func levelFromEnv() slog.Leveler {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(LevelEnv))) {
 	case "debug":
@@ -172,49 +117,50 @@ type handler struct {
 	base slog.Handler
 }
 
-func newHandler(base slog.Handler) handler { return handler{base: base} }
-
 func (h handler) Enabled(ctx context.Context, level slog.Level) bool {
 	return h.base.Enabled(ctx, level)
 }
 
 func (h handler) Handle(ctx context.Context, record slog.Record) error {
-	message := scrub(record.Message)
-	tainted := message != record.Message
-	if !tainted {
-		record.Attrs(func(attr slog.Attr) bool {
-			if scrubAttr(attr).Equal(attr) && !isNil(attr) {
-				return true
-			}
-			tainted = true
-			return false
-		})
-	}
-	if tainted {
-		// Rebuild instead of mutating shared attrs: the record may still be
-		// referenced by another handler.
-		cleaned := slog.NewRecord(record.Time, record.Level, message, record.PC)
-		record.Attrs(func(attr slog.Attr) bool {
-			if !isNil(attr) {
-				cleaned.AddAttrs(scrubAttr(attr))
-			}
-			return true
-		})
-		record = cleaned
-	}
-	if id := trace.ID(ctx); id != "" {
-		record.AddAttrs(slog.String("trace_id", id))
-	}
-	return h.base.Handle(ctx, record)
+	return h.handle(ctx, record, nil)
 }
 
-// WithAttrs keeps the base handler's attributes, scrubbed, and drops the ones
-// whose value is nil.
+func (h handler) handle(ctx context.Context, record slog.Record, event *Event) error {
+	traceID, requestID := trace.ID(ctx), RequestID(ctx)
+	clean := redactor{keys: secrets.list(), correlated: traceID != "" || requestID != ""}
+	message := record.Message
+	if event == nil {
+		message = scrub(message, clean.keys, false)
+	}
+	out := slog.NewRecord(record.Time, record.Level, message, record.PC)
+	if event != nil {
+		event.addTo(&out)
+	}
+	record.Attrs(func(attr slog.Attr) bool {
+		out.AddAttrs(clean.attr(attr))
+		return true
+	})
+	if traceID != "" {
+		out.AddAttrs(slog.String("trace_id", traceID))
+	}
+	if requestID != "" {
+		out.AddAttrs(slog.String("request_id", requestID))
+	}
+	if id, _ := ctx.Value(operationIDKey{}).(string); id != "" {
+		out.AddAttrs(slog.String("operation_id", id))
+	}
+	if event == nil {
+		addBotFields(ctx, &out)
+	}
+	return h.base.Handle(ctx, out)
+}
+
 func (h handler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	clean := redactor{keys: secrets.list(), correlated: true}
 	cleaned := make([]slog.Attr, 0, len(attrs))
 	for _, attr := range attrs {
-		if !isNil(attr) {
-			cleaned = append(cleaned, scrubAttr(attr))
+		if safe := clean.attr(attr); !safe.Equal(slog.Attr{}) {
+			cleaned = append(cleaned, safe)
 		}
 	}
 	return handler{base: h.base.WithAttrs(cleaned)}
@@ -224,80 +170,19 @@ func (h handler) WithGroup(name string) slog.Handler {
 	return handler{base: h.base.WithGroup(name)}
 }
 
-// isNil reports a nil attribute value. Optional fields such as `err` are passed
-// as nil on the success path; printing `"err":null` on every success is noise.
-func isNil(attr slog.Attr) bool {
-	return attr.Value.Kind() == slog.KindAny && attr.Value.Any() == nil
-}
+// WriteFailures counts records the process could not fully write. It cannot
+// see a platform discarding a record after a successful Write.
+func WriteFailures() int64 { return writeFailures.Load() }
 
-// scrubAttr drops nothing itself: callers decide about nil values.
-func scrubAttr(attr slog.Attr) slog.Attr {
-	value := scrubValue(attr.Value)
-	if value.Equal(attr.Value) {
-		return attr
+type countedSink struct{ io.Writer }
+
+func (w countedSink) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if n != len(p) && err == nil {
+		err = io.ErrShortWrite
 	}
-	return slog.Attr{Key: attr.Key, Value: value}
-}
-
-func scrubValue(value slog.Value) slog.Value {
-	switch value.Kind() {
-	case slog.KindString:
-		text := value.String()
-		if cleaned := scrub(text); cleaned != text {
-			return slog.StringValue(cleaned)
-		}
-		return value
-	case slog.KindGroup:
-		attrs := value.Group()
-		cleaned := make([]slog.Attr, len(attrs))
-		tainted := false
-		for i, attr := range attrs {
-			cleaned[i] = scrubAttr(attr)
-			if !cleaned[i].Equal(attr) {
-				tainted = true
-			}
-		}
-		if !tainted {
-			return value
-		}
-		return slog.GroupValue(cleaned...)
-	case slog.KindLogValuer:
-		return scrubValue(value.Resolve())
-	case slog.KindAny:
-		// An error marshals to {} in JSON, and its text is what an operator
-		// needs — it is also where a credential-bearing URL shows up.
-		if err, ok := value.Any().(error); ok {
-			return slog.StringValue(scrub(err.Error()))
-		}
-		return value
-	default:
-		return value
+	if err != nil {
+		writeFailures.Add(1)
 	}
-}
-
-// secretSet holds registered credentials. Values are published as a fresh slice
-// on every add, so readers may keep the slice after releasing the lock.
-type secretSet struct {
-	mu     sync.RWMutex
-	values []string
-}
-
-func (s *secretSet) add(value string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, existing := range s.values {
-		if existing == value {
-			return
-		}
-	}
-	next := make([]string, len(s.values)+1)
-	copy(next, s.values)
-	next[len(s.values)] = value
-	s.values = next
-}
-
-func (s *secretSet) list() []string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.values
+	return n, err
 }
