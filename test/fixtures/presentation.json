@@ -1,0 +1,24 @@
+{
+  "post": {
+    "id": "197001",
+    "url": "https://x.com/fixture_archive/status/197001",
+    "standalone": true,
+    "createdAt": "2026-01-02T03:04:05Z",
+    "lang": "en",
+    "author": { "name": "织云 · Zoë & 雪", "screenName": "fixture_moon" },
+    "text": "The paper moon drifts.",
+    "translation": "纸月缓缓飘过。",
+    "media": [
+      { "type": "photo", "url": "https://pbs.twimg.com/media/xpost-fixture-197-a.png", "width": 80, "height": 48 },
+      { "type": "photo", "url": "https://pbs.twimg.com/media/xpost-fixture-197-b.png", "width": 48, "height": 80 },
+      { "type": "photo", "url": "https://pbs.twimg.com/media/xpost-fixture-197-c.png", "width": 64, "height": 64 },
+      { "type": "photo", "url": "https://pbs.twimg.com/media/xpost-fixture-197-d.png", "width": 80, "height": 60 }
+    ]
+  },
+  "readingOrder": ["译文", "原文"],
+  "allowedDifferences": {
+    "goCard": "1080px server PNG with variable height; the four-photo standalone post has a source-link notice instead of an inline photo row.",
+    "browser": "Responsive page keeps all four photos. The exported image uses a 540px logical canvas at a selectable scale and shows the omission notice instead of the photo row.",
+    "telegram": "Client-sized rich message with the original-post link above the fold; the four photos stay in order in the folded slideshow. Its server card may link to the fold instead of the original post for omitted photos."
+  }
+}
