@@ -16,6 +16,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -42,6 +43,7 @@ import (
 	"xpost/internal/trace"
 	"xpost/internal/translate"
 	"xpost/internal/upstream"
+	"xpost/internal/xlink"
 )
 
 const (
@@ -384,17 +386,23 @@ type server struct {
 	tgStatus string
 	tgAt     time.Time
 
-	webhookMu     sync.Mutex
-	webhookStatus string
+	webhookMu      sync.Mutex
+	webhookStatus  string
+	webhookAt      time.Time
 
 	guestMu     sync.Mutex
 	guestStatus string
 	guestReason string
+	guestAt     time.Time
 
-	readLimit *readLimiter
-
-	failMu sync.Mutex
-	fails  map[string]failureEntry
+	readLimit     *readLimiter
+	fails         map[string]failureEntry // protected by cardMu with all derived caches
+	cardRevision  uint64
+	cardRefresh   uint64
+	cardFloor     uint64
+	cardVersions  map[string]uint64
+	warming       backgroundParses
+	mediaLinks    mediaTraceLinks
 
 	shellOnce sync.Once
 	shell     []byte
@@ -417,9 +425,10 @@ type failureEntry struct {
 }
 
 type cardCall struct {
-	done  chan struct{}
-	entry *cardEntry
-	err   error
+	done   chan struct{}
+	cancel context.CancelFunc
+	entry  *cardEntry
+	err    error
 }
 
 type coverEntry struct {
@@ -527,17 +536,22 @@ func putCoverCacheEntry(entries map[string]coverEntry, key string, entry coverEn
 
 func (s *server) setWebhookStatus(status string) {
 	s.webhookMu.Lock()
-	s.webhookStatus = status
+	s.webhookStatus, s.webhookAt = status, time.Now()
 	s.webhookMu.Unlock()
 }
 
 func (s *server) getWebhookStatus() string {
+	status, _ := s.getWebhookState()
+	return status
+}
+
+func (s *server) getWebhookState() (string, time.Time) {
 	s.webhookMu.Lock()
 	defer s.webhookMu.Unlock()
 	if s.webhookStatus == "" {
-		return "unknown"
+		return "unknown", s.webhookAt
 	}
-	return s.webhookStatus
+	return s.webhookStatus, s.webhookAt
 }
 
 func (s *server) setGuestStatus(status string) {
@@ -546,8 +560,7 @@ func (s *server) setGuestStatus(status string) {
 
 func (s *server) setGuestState(status, reason string) {
 	s.guestMu.Lock()
-	s.guestStatus = status
-	s.guestReason = reason
+	s.guestStatus, s.guestReason, s.guestAt = status, reason, time.Now()
 	s.guestMu.Unlock()
 }
 
@@ -576,23 +589,12 @@ func (s *server) configureTelegram(tg *telegram.Handler) {
 			return
 		}
 	}
-	info, err := tg.WebhookInfo(ctx)
-	if err != nil {
-		s.setWebhookStatus("set ok; info failed: " + tg.ErrorSummary(err))
-		logging.Warn(ctx, "telegram webhook info failed", "err", err)
+	s.sampleWebhook(ctx, tg)
+	if s.cfg.WebhookManaged {
+		s.sampleGuest(ctx, tg)
 	} else {
-		last := ""
-		if raw, ok := info["last_error_message"].(string); ok {
-			last = tg.RedactText(raw)
-		}
-		if last == "" {
-			last = "none"
-		}
-		s.setWebhookStatus(fmt.Sprintf("url=%v pending=%v last_error=%s", info["url"], info["pending_update_count"], last))
-		logging.Info(ctx, "telegram webhook ready", "url", info["url"],
-			"pending", info["pending_update_count"], "last_error", last)
+		s.configureGuestQueries(tg, ctx)
 	}
-	s.configureGuestQueries(tg, ctx)
 }
 
 func (s *server) configureGuestQueries(tg *telegram.Handler, ctx context.Context) {
@@ -627,7 +629,7 @@ func (s *server) configureGuestQueries(tg *telegram.Handler, ctx context.Context
 // healthStatus keeps liveness and readiness separate. ok stays true whenever
 // the HTTP handler answers, so existing monitors are unaffected. ready tracks
 // the card renderer (the core export/OG surface); degraded lists non-fatal
-// subsystem problems, including a failed Telegram webhook setup or deploy log.
+// subsystem problems, including Provider storage and Telegram availability.
 func (s *server) healthStatus() (cardReady, ready, degraded bool, reasons []string) {
 	reasons = []string{}
 	cardReady = s.cfg.Cards != nil && s.cfg.Cards.Ready() == nil
@@ -636,7 +638,7 @@ func (s *server) healthStatus() (cardReady, ready, degraded bool, reasons []stri
 	}
 	webhook := s.getWebhookStatus()
 	switch {
-	case strings.HasPrefix(webhook, "set failed"),
+	case webhook == "unavailable", webhook == "not_configured", strings.HasPrefix(webhook, "set failed"),
 		strings.HasPrefix(webhook, "set ok; info failed"):
 		reasons = append(reasons, "telegram_webhook_failed")
 	default:
@@ -650,6 +652,9 @@ func (s *server) healthStatus() (cardReady, ready, degraded bool, reasons []stri
 		reasons = append(reasons, reason)
 	} else if status == "failed" {
 		reasons = append(reasons, "telegram_guest_failed")
+	}
+	if s.cfg.ProviderStoreErr != nil {
+		reasons = append(reasons, "provider_store_unavailable")
 	}
 	ready = cardReady
 	degraded = len(reasons) > 0
@@ -666,7 +671,7 @@ func guestQueueDepth(queue *updateQueue) int {
 func (s *server) health(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("cache-control", "no-store")
 	cardReady, ready, degraded, reasons := s.healthStatus()
-	providerStoreStatus := map[string]any{"ready": false}
+	providerStoreStatus := map[string]any{"ready": false, "status": "disabled"}
 	if s.cfg.ProviderStoreErr != nil {
 		providerStoreStatus["status"] = "error"
 	} else if s.cfg.ProviderStore != nil {
@@ -679,7 +684,7 @@ func (s *server) health(w http.ResponseWriter, _ *http.Request) {
 				}
 			}
 			providerStoreStatus = map[string]any{
-				"ready": true, "source": view.Source, "revision": view.Revision,
+				"ready": true, "status": "ready", "source": view.Source, "revision": view.Revision,
 				"providerCount": len(view.Providers), "configuredKeyCount": keyCount,
 			}
 		}
@@ -700,9 +705,10 @@ func (s *server) health(w http.ResponseWriter, _ *http.Request) {
 		"deployLog":        "managed by deployer",
 		"telegramWebhook":  s.getWebhookStatus(),
 		"telegramGuest":    s.getGuestStatus(),
-		"updateQueue":      s.updates.depth(),
-		"inlineQueue":      s.fastUpdates.depth(),
-		"chosenQueue":      s.chosen.depth(),
+		"telegramHealth":   s.telegramHealth(),
+		"updateQueue":      guestQueueDepth(s.updates),
+		"inlineQueue":      guestQueueDepth(s.fastUpdates),
+		"chosenQueue":      guestQueueDepth(s.chosen),
 		"guestQueue":       guestQueueDepth(s.guestUpdates),
 		"fyTranslateQueue": fyQueue,
 		"providerStore":    providerStoreStatus,
@@ -719,6 +725,7 @@ func (s *server) version(w http.ResponseWriter, _ *http.Request) {
 		"sourceCommit":   s.cfg.SourceCommit,
 		"artifactDigest": s.cfg.ArtifactDigest,
 		"deploymentId":   s.cfg.DeployRunID,
+		"webhookManaged": s.cfg.WebhookManaged,
 		"startedAt":      s.cfg.StartedAt.UTC().Format(time.RFC3339Nano),
 		"runtime":        runtime.Version(),
 	})
@@ -735,19 +742,26 @@ func (s *server) tweet(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id, continued := ctx.Value(continuedTweetKey{}).(string)
 	if !continued {
+		target, ok := xlink.Parse(raw)
+		if !ok {
+			writeTweetError(w, ctx, service.ErrInvalidURL)
+			return
+		}
+		ctx = s.cfg.Traces.Track(ctx)
+		if refresh && target.Kind == xlink.Article {
+			s.cfg.Tweets.Invalidate(target.ID)
+		}
 		var err error
-		id, err = s.cfg.Tweets.Resolve(ctx, raw)
+		id, err = s.cfg.Tweets.ResolveTarget(ctx, target)
 		if err != nil {
 			writeTweetError(w, ctx, err)
 			return
 		}
-		ctx = s.cfg.Traces.Track(ctx)
 	}
 	trace.Log(ctx, "web-parse", "quick=%t refresh=%t", quick, refresh)
 	if refresh {
-		s.cfg.Tweets.Invalidate(id)
-		s.invalidateCards(id)
-		trace.Log(ctx, "parse-cache", "cache=base/full outcome=refresh")
+		s.invalidateTweet(id)
+		trace.Log(ctx, "parse-cache", "cache=base/full/card outcome=refresh")
 	}
 	view := viewFromQuery(query)
 	if quick {
@@ -769,8 +783,9 @@ func (s *server) tweet(w http.ResponseWriter, r *http.Request) {
 			copyTweet.TranslationPending = true
 			payload = &copyTweet
 			markHTTPOutcome(w, "initial")
-			s.queueBackgroundFull(ctx, id)
+			s.queueBackgroundFull(ctx, id, view)
 		}
+		s.setMediaTraceLink(w, r, ctx)
 		writeJSONEtag(w, r, payload)
 		return
 	}
@@ -779,12 +794,14 @@ func (s *server) tweet(w http.ResponseWriter, r *http.Request) {
 		writeTweetError(w, ctx, err)
 		return
 	}
+	if view.TranslationOnly && tweet.Article != nil {
+		s.cfg.Tweets.TranslateArticleWithin(ctx, tweet.Article, articleAPIBudget)
+		partial = partial || !service.ArticleTranslationComplete(tweet.Article)
+	}
 	if partial {
 		markHTTPOutcome(w, "partial")
 	}
-	if view.TranslationOnly && tweet.Article != nil {
-		s.cfg.Tweets.TranslateArticleWithin(ctx, tweet.Article, articleAPIBudget)
-	}
+	s.setMediaTraceLink(w, r, ctx)
 	writeJSONEtag(w, r, s.cfg.Tweets.Present(tweet, view))
 }
 
@@ -828,14 +845,17 @@ func writeJSONEtag(w http.ResponseWriter, r *http.Request, value any) {
 	// reuse a different request's correlation or continuation headers.
 	w.Header().Set("cache-control", "private, no-cache")
 	w.Header().Set("etag", etag)
-	if r.Header.Get("if-none-match") == etag {
+	if notModified(r, etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	w.Header().Set("content-type", "application/json; charset=utf-8")
 	w.Header().Set("x-content-type-options", "nosniff")
+	w.Header().Set("content-length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
 }
 
 func (s *server) image(w http.ResponseWriter, r *http.Request) {
@@ -1109,16 +1129,17 @@ func (s *server) cardGet(w http.ResponseWriter, r *http.Request) {
 		view = cardView(r)
 		policy = requestCardPolicy(r)
 	}
-	entry, err := s.ensureCard(r.Context(), id, view, policy, root)
+	ctx := s.cfg.Traces.Track(r.Context())
+	entry, err := s.ensureCard(ctx, id, view, policy, root)
 	if err != nil {
 		writeCardError(w, err)
 		return
 	}
-	imageBytes, mediaType := entry.image, entry.mediaType
+	imageBytes, mediaType, noStore := entry.image, entry.mediaType, entry.noStore
 	if policy != linkPanel && query.Get("cover") == "1" {
-		imageBytes, mediaType = s.cover(cardKey(id, view, policy), entry)
+		imageBytes, mediaType, noStore = s.cover(ctx, cardKey(id, view, policy), entry)
 	}
-	writeCardImage(w, r, imageBytes, mediaType, entry.noStore)
+	writeCardImage(w, r, imageBytes, mediaType, noStore)
 }
 
 func writeCardImage(w http.ResponseWriter, r *http.Request, imageBytes []byte, mediaType string, noStore bool) {
@@ -1131,7 +1152,7 @@ func writeCardImage(w http.ResponseWriter, r *http.Request, imageBytes []byte, m
 		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
 		w.Header().Set("cache-control", "public, max-age=300")
 		w.Header().Set("etag", etag)
-		if r.Header.Get("if-none-match") == etag {
+		if notModified(r, etag) {
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
@@ -1175,18 +1196,23 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 	if policy == linkPanel {
 		cache = s.linkPanels
 		maxEntries, maxBytes = maxLinkPanels, int64(maxLinkPanelCacheBytes)
-	} else if err := s.cachedFailure(key); err != nil {
-		return nil, err
 	}
 
 	s.cardMu.Lock()
+	s.syncCardRevisionLocked()
 	if hit := getCardCacheEntry(cache, key, time.Now()); hit != nil {
 		s.cardMu.Unlock()
-		logging.Debug(parent, "card cache hit", "id", id, "view", viewLabel(view))
+		cardEvent(parent, "cache", "hit", "", 0)
 		return hit, nil
+	}
+	if err := s.cachedFailure(key); err != nil {
+		s.cardMu.Unlock()
+		cardEvent(parent, "cache", "failure_hit", "CARD_COOLDOWN", 0)
+		return nil, err
 	}
 	if call, ok := s.flights[key]; ok {
 		s.cardMu.Unlock()
+		cardEvent(parent, "cache", "join", "", 0)
 		waitCtx, cancel := context.WithTimeout(parent, s.cardTimeout())
 		defer cancel()
 		select {
@@ -1200,7 +1226,11 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 		s.cardMu.Unlock()
 		return nil, errCardBusy
 	}
-	call := &cardCall{done: make(chan struct{})}
+	// The shared flight survives the caller, but refresh, shutdown and the
+	// overall deadline can still stop stale work.
+	opCtx, opCancel := context.WithTimeout(work, s.cardTimeout())
+	opCtx = logging.WithOperationID(opCtx, newHTTPID())
+	call := &cardCall{done: make(chan struct{}), cancel: opCancel}
 	s.flights[key] = call
 	s.cardMu.Unlock()
 
@@ -1213,18 +1243,15 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 	go func() {
 		defer opCancel()
 		defer s.releaseAdmission(s.cardAdmission)
+		start := time.Now()
 		if err := s.acquireCardSlot(opCtx); err != nil {
 			s.metrics.cardsFailed.Add(1)
-			s.cardMu.Lock()
-			call.entry, call.err = nil, err
-			if s.flights[key] == call {
-				delete(s.flights, key)
-				close(call.done)
-			}
-			s.cardMu.Unlock()
+			cardEvent(opCtx, "wait", cardOutcome(err), "CARD_SLOT", time.Since(start))
+			s.finishCard(key, call, cache, maxEntries, maxBytes, nil, err, false)
 			return
 		}
 		defer s.releaseCardSlot()
+		cardEvent(opCtx, "wait", "ready", "", time.Since(start))
 		var entry *cardEntry
 		var err error
 		if policy == linkPanel {
@@ -1234,40 +1261,16 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 		}
 		if err != nil {
 			s.metrics.cardsFailed.Add(1)
-			// A later request may have a cached thread with richer metadata for
-			// this owner. An earlier miss must not prevent it from rendering.
-			if policy != linkPanel {
-				s.rememberFailure(key, err)
-			}
 		} else {
 			s.metrics.cardsDone.Add(1)
 		}
-
-		s.cardMu.Lock()
-		if err == nil && !entry.noStore {
-			if existing, ok := cache[key]; ok && existing.at.After(entry.at) {
-				entry = existing
-			} else {
-				putCardCacheEntry(cache, key, entry, maxEntries, maxBytes, time.Now())
-			}
-		}
-		call.entry, call.err = entry, err
-		if s.flights[key] == call {
-			delete(s.flights, key)
-			close(call.done)
-		}
-		s.cardMu.Unlock()
+		s.finishCard(key, call, cache, maxEntries, maxBytes, entry, err, policy != linkPanel)
 	}()
 
 	select {
 	case <-call.done:
 		return call.entry, call.err
 	case <-callerCtx.Done():
-		if errors.Is(callerCtx.Err(), context.DeadlineExceeded) && parent.Err() == nil {
-			// The shared flight uses the same card budget; wait for its cleanup
-			// so the slot and flight are released before returning the timeout.
-			<-call.done
-		}
 		return nil, callerCtx.Err()
 	}
 }
@@ -1336,26 +1339,6 @@ func (s *server) cardFullTimeout() time.Duration {
 	return defaultCardFullTimeout
 }
 
-func (s *server) invalidateCards(id string) {
-	s.cardMu.Lock()
-	defer s.cardMu.Unlock()
-	for key := range s.linkPanels {
-		if key == id+string(linkPanel) || strings.HasPrefix(key, id+"#") {
-			delete(s.linkPanels, key)
-		}
-	}
-	for key := range s.cards {
-		if key == id || strings.HasPrefix(key, id+"#") {
-			delete(s.cards, key)
-		}
-	}
-	for key := range s.covers {
-		if key == id || strings.HasPrefix(key, id+"#") {
-			delete(s.covers, key)
-		}
-	}
-}
-
 type cardPolicy string
 
 const (
@@ -1372,6 +1355,16 @@ const (
 // for the Full parse and translation.
 func (p cardPolicy) isThumb() bool {
 	return p == thumbCard || p == telegramThumb || p == telegramNoFoldThumb
+}
+
+func (p cardPolicy) label() string {
+	if p.isThumb() {
+		return "thumbnail"
+	}
+	if p.telegramAlbum() {
+		return "telegram"
+	}
+	return "web"
 }
 
 // telegramAlbum reports whether the card renders with Telegram's media fold rules.
@@ -1423,9 +1416,8 @@ func requestCardPolicy(r *http.Request) cardPolicy {
 	return telegramFold
 }
 
+// Call with cardMu held, so refresh cannot race a failure read or write.
 func (s *server) cachedFailure(id string) error {
-	s.failMu.Lock()
-	defer s.failMu.Unlock()
 	entry, ok := s.fails[id]
 	if !ok {
 		return nil
@@ -1441,21 +1433,13 @@ func (s *server) rememberFailure(id string, err error) {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return
 	}
-	s.failMu.Lock()
-	defer s.failMu.Unlock()
-	if len(s.fails) >= 500 {
+	if len(s.fails) >= maxCardFailureEntries {
 		for key := range s.fails {
 			delete(s.fails, key)
 			break
 		}
 	}
 	s.fails[id] = failureEntry{err: err, at: time.Now()}
-}
-
-func (s *server) clearFailure(id string) {
-	s.failMu.Lock()
-	delete(s.fails, id)
-	s.failMu.Unlock()
 }
 
 // viewLabel names the thread view in one log field.
@@ -1487,11 +1471,10 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 		fullCancel()
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				logging.Warn(ctx, "card full parse timed out", "id", id, "err", ctxErr,
-					"duration_ms", time.Since(started).Milliseconds())
+				cardEvent(ctx, "parse", cardOutcome(ctxErr), "CARD_PARSE", time.Since(started))
 				return nil, ctxErr
 			}
-			logging.Warn(ctx, "card full parse failed, falling back", "id", id, "err", err)
+			cardEvent(ctx, "parse", "fallback", "CARD_QUICK_FALLBACK", time.Since(started))
 			fallback = true
 			fallbackCtx, fallbackCancel := context.WithTimeout(ctx, 5*time.Second)
 			tweet, err = s.cfg.Tweets.CardWithView(fallbackCtx, id, view)
@@ -1502,24 +1485,25 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			err = ctxErr
 		}
-		logging.Warn(ctx, "card parse failed", "id", id, "view", viewLabel(view), "err", err,
-			"duration_ms", time.Since(started).Milliseconds())
+		cardEvent(ctx, "parse", cardOutcome(err), "CARD_PARSE", time.Since(started))
 		return nil, err
 	}
+	cardEvent(ctx, "parse", "ready", "", time.Since(started), slog.Bool("quick", quickOnly), slog.Bool("partial", partial), slog.String("view", viewLabel(view)))
 	if err := ctx.Err(); err != nil {
-		logging.Warn(ctx, "card render timed out before translate", "id", id, "err", err,
-			"duration_ms", time.Since(started).Milliseconds())
 		return nil, err
 	}
 	if view.TranslationOnly && tweet.Article != nil && !quickOnly {
+		translationStarted := time.Now()
 		s.cfg.Tweets.TranslateArticleWithin(ctx, tweet.Article, cardArticleBudget)
-		if !service.ArticleTranslationComplete(tweet.Article) {
-			partial = true
-		}
 		if err := ctx.Err(); err != nil {
-			logging.Warn(ctx, "card render timed out during article translation", "id", id, "err", err,
-				"duration_ms", time.Since(started).Milliseconds())
+			cardEvent(ctx, "article_translation", cardOutcome(err), "CARD_TRANSLATION", time.Since(translationStarted))
 			return nil, err
+		}
+		if service.ArticleTranslationComplete(tweet.Article) {
+			cardEvent(ctx, "article_translation", "ready", "", time.Since(translationStarted))
+		} else {
+			partial = true
+			cardEvent(ctx, "article_translation", "partial", "CARD_TRANSLATION_PARTIAL", time.Since(translationStarted))
 		}
 	}
 	tweet = s.cfg.Tweets.Present(tweet, view)
@@ -1527,6 +1511,7 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 	if qrURL == "" {
 		qrURL = strings.TrimRight(s.cfg.PublicBase, "/") + "/status/" + id
 	}
+	drawStarted := time.Now()
 	imageBytes, err := s.cfg.Cards.RenderWithOptions(ctx, tweet, qrURL, card.RenderOptions{
 		Standalone:    tweet.Standalone,
 		TelegramAlbum: policy.telegramAlbum(),
@@ -1536,23 +1521,24 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
 			err = ctxErr
 		}
-		logging.Warn(ctx, "card render failed", "id", id, "view", viewLabel(view), "err", err,
-			"duration_ms", time.Since(started).Milliseconds())
+		cardEvent(ctx, "draw", cardOutcome(err), "CARD_RENDER", time.Since(drawStarted))
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		logging.Warn(ctx, "card render timed out before encode result", "id", id, "err", err,
-			"duration_ms", time.Since(started).Milliseconds())
+		cardEvent(ctx, "draw", cardOutcome(err), "CARD_RENDER", time.Since(drawStarted))
 		return nil, err
 	}
 	config, _, err := image.DecodeConfig(bytes.NewReader(imageBytes))
 	if err != nil {
-		logging.Warn(ctx, "card decode failed", "id", id, "bytes", len(imageBytes), "err", err)
+		cardEvent(ctx, "encode", "failed", "CARD_PNG", time.Since(drawStarted))
 		return nil, err
 	}
-	logging.Info(ctx, "card rendered", "id", id, "view", viewLabel(view),
-		"width", config.Width, "height", config.Height, "bytes", len(imageBytes),
-		"duration_ms", time.Since(started).Milliseconds())
+	outcome, code := "ready", ""
+	if partial || fallback {
+		outcome, code = "degraded", "CARD_PARTIAL"
+	}
+	cardEvent(ctx, "finish", outcome, code, time.Since(started), slog.String("kind", policy.label()),
+		slog.Int("width", config.Width), slog.Int("height", config.Height), slog.Int("bytes", len(imageBytes)))
 	return &cardEntry{
 		image: imageBytes, mediaType: "image/png", width: config.Width, height: config.Height, at: time.Now(),
 		noStore: partial || fallback,
@@ -1608,33 +1594,32 @@ func (s *server) renderLinkPanel(ctx context.Context, id, root string) (*cardEnt
 	}, nil
 }
 
-func (s *server) cover(id string, entry *cardEntry) ([]byte, string) {
-	if entry.noStore {
-		// Degraded covers are as short-lived as the card itself.
-		cover, err := card.CoverPNG(entry.image)
-		if err != nil {
-			return entry.image, entry.mediaType
-		}
-		return cover, "image/png"
-	}
-	now := time.Now()
+func (s *server) cover(ctx context.Context, key string, entry *cardEntry) ([]byte, string, bool) {
+	started := time.Now()
 	s.cardMu.Lock()
-	if hit, ok := getCoverCacheEntry(s.covers, id, now); ok {
-		if hit.at.Equal(entry.at) {
+	s.syncCardRevisionLocked()
+	if !entry.noStore && s.cards[key] == entry {
+		if hit, ok := getCoverCacheEntry(s.covers, key, started); ok && hit.at.Equal(entry.at) {
 			s.cardMu.Unlock()
-			return hit.image, "image/png"
+			cardEvent(ctx, "cover", "hit", "", time.Since(started))
+			return hit.image, "image/png", false
 		}
-		delete(s.covers, id)
 	}
 	s.cardMu.Unlock()
 	cover, err := card.CoverPNG(entry.image)
 	if err != nil {
-		return entry.image, entry.mediaType
+		cardEvent(ctx, "cover", "fallback", "COVER_ENCODE", time.Since(started))
+		return entry.image, entry.mediaType, true
 	}
 	s.cardMu.Lock()
-	putCoverCacheEntry(s.covers, id, coverEntry{image: cover, at: entry.at}, maxCovers, maxCoverCacheBytes, time.Now())
+	s.syncCardRevisionLocked()
+	cacheable := !entry.noStore && s.cards[key] == entry
+	if cacheable {
+		putCoverCacheEntry(s.covers, key, coverEntry{image: cover, at: entry.at}, maxCovers, maxCoverCacheBytes, time.Now())
+	}
 	s.cardMu.Unlock()
-	return cover, "image/png"
+	cardEvent(ctx, "cover", "ready", "", time.Since(started))
+	return cover, "image/png", !cacheable
 }
 
 func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
@@ -1719,7 +1704,7 @@ func (s *server) tweetPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	canonical := "https://x.com/" + url.PathEscape(firstNonEmpty(user, tweet.Author.ScreenName, "i")) + "/status/" + id
-	s.serveShell(w, r, ogMeta(tweet, canonical, s.cfg.PublicBase))
+	s.serveShell(w, r, ogMeta(tweet, canonical, s.absoluteCard(id)))
 }
 
 func (s *server) articlePage(w http.ResponseWriter, r *http.Request) {
@@ -1744,9 +1729,10 @@ func (s *server) articlePage(w http.ResponseWriter, r *http.Request) {
 		writeOGParseError(w, ctx, err)
 		return
 	}
-	meta := ogMeta(tweet, "https://x.com/i/article/"+articleID, s.cfg.PublicBase)
+	canonical, imageURL := "https://x.com/i/article/"+articleID, s.absoluteCard(id)
+	meta := ogMeta(tweet, canonical, imageURL)
 	if tweet.Article != nil && tweet.Article.Title != "" {
-		meta = ogArticleMeta(tweet, "https://x.com/i/article/"+articleID, s.cfg.PublicBase)
+		meta = ogArticleMeta(tweet, canonical, imageURL)
 	}
 	s.serveShell(w, r, meta)
 }
@@ -1784,7 +1770,7 @@ func (s *server) loadShell() ([]byte, error) {
 	return s.shell, s.shellErr
 }
 
-func ogMeta(tweet *model.Tweet, canonical, publicBase string) string {
+func ogMeta(tweet *model.Tweet, canonical, imageURL string) string {
 	name := strings.TrimSpace(tweet.Author.Name)
 	if name == "" {
 		name = tweet.Author.ScreenName
@@ -1795,17 +1781,17 @@ func ogMeta(tweet *model.Tweet, canonical, publicBase string) string {
 	}
 	description = truncateText(strings.Join(strings.Fields(description), " "), 180)
 	title := name + " on X"
-	return buildOG(title, description, canonical, absoluteCard(publicBase, tweet.ID), "summary_large_image")
+	return buildOG(title, description, canonical, imageURL, "summary_large_image")
 }
 
-func ogArticleMeta(tweet *model.Tweet, canonical, publicBase string) string {
+func ogArticleMeta(tweet *model.Tweet, canonical, imageURL string) string {
 	title := tweet.Article.Title
 	description := tweet.Article.PreviewText
 	if description == "" {
 		description = tweet.Text
 	}
 	description = truncateText(strings.Join(strings.Fields(description), " "), 180)
-	return buildOG(title, description, canonical, absoluteCard(publicBase, tweet.ID), "summary_large_image")
+	return buildOG(title, description, canonical, imageURL, "summary_large_image")
 }
 
 func buildOG(title, description, canonical, imageURL, cardType string) string {
@@ -1842,12 +1828,12 @@ func metaTitle(meta string) string {
 	return html.UnescapeString(meta[start : start+end])
 }
 
-func absoluteCard(publicBase, id string) string {
-	base := strings.TrimRight(strings.TrimSpace(publicBase), "/")
-	if base == "" {
-		return "/api/card/" + id
+func (s *server) absoluteCard(id string) string {
+	cardURL := strings.TrimRight(strings.TrimSpace(s.cfg.PublicBase), "/") + "/api/card/" + id
+	if version := s.cardVersion(id); version != "" {
+		cardURL += "?v=" + version
 	}
-	return base + "/api/card/" + id
+	return cardURL
 }
 
 func truncateText(value string, limit int) string {

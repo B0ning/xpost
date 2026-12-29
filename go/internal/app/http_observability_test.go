@@ -319,6 +319,8 @@ func TestHTTPRejectionSamplingLeavesDependencyFailures(t *testing.T) {
 		for range 2 {
 			run(http.StatusBadGateway, "UPSTREAM_ERROR")
 		}
+		run(http.StatusNotFound, "TWEET_NOT_FOUND")
+		run(http.StatusNotFound, "CARD_NOT_FOUND")
 		run(http.StatusTooManyRequests, "RATE_LIMITED")
 		run(http.StatusServiceUnavailable, "BUSY")
 		time.Sleep(time.Second)
@@ -331,7 +333,8 @@ func TestHTTPRejectionSamplingLeavesDependencyFailures(t *testing.T) {
 	for _, event := range readHTTPEvents(t, logs) {
 		got[event["error_code"].(string)]++
 	}
-	if got["BAD_REQUEST"] != rejectionsPerSecond+1 || got["UPSTREAM_ERROR"] != 2 || got["RATE_LIMITED"] != 1 || got["BUSY"] != 1 {
+	if got["BAD_REQUEST"] != rejectionsPerSecond+1 || got["UPSTREAM_ERROR"] != 2 || got["RATE_LIMITED"] != 1 || got["BUSY"] != 1 ||
+		got["TWEET_NOT_FOUND"] != 1 || got["CARD_NOT_FOUND"] != 1 {
 		t.Fatalf("sampling took the wrong summaries: %v", got)
 	}
 }

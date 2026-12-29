@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"xpost/internal/model"
+	"xpost/internal/service"
 )
 
 func TestCardCacheEvictsOldestByEntryLimit(t *testing.T) {
@@ -116,6 +117,8 @@ func TestCoverCacheBoundsAndExpiry(t *testing.T) {
 func TestInvalidateCardsClearsCoverAndPanelCaches(t *testing.T) {
 	now := time.Now()
 	s := &server{
+		cfg: Config{Tweets: service.New(service.Config{})},
+		fails: map[string]failureEntry{"123#tg": {at: now, err: errCardBusy}, "1234": {at: now, err: errCardBusy}},
 		cards: map[string]*cardEntry{
 			"123":     {at: now},
 			"123#tg":  {at: now},
@@ -134,7 +137,10 @@ func TestInvalidateCardsClearsCoverAndPanelCaches(t *testing.T) {
 			"1234#tg": {image: []byte{4}, at: now},
 		},
 	}
-	s.invalidateCards("123")
+	s.invalidateTweet("123")
+	if s.cardVersion("123") == "" || s.cardVersion("1234") != "" || s.fails["123#tg"].err != nil || s.fails["1234"].err == nil {
+		t.Fatal("refresh did not isolate the generation and failure cooldown")
+	}
 	for _, key := range []string{"123", "123#tg", "123#f"} {
 		if _, ok := s.cards[key]; ok {
 			t.Fatalf("card %q survived invalidation", key)

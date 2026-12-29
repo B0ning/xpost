@@ -12,6 +12,7 @@ import (
 	_ "image/jpeg"
 	"image/png"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -33,6 +34,7 @@ import (
 	"xpost/internal/logging"
 	"xpost/internal/model"
 	"xpost/internal/textutil"
+	"xpost/internal/trace"
 )
 
 const (
@@ -276,6 +278,7 @@ func (r *Renderer) RenderWithOptions(ctx context.Context, tweet *model.Tweet, qr
 	nodes[len(nodes)-1].standalone = options.Standalone
 	// Fetch selected images concurrently: serial downloads with a 5s dial timeout
 	// made cold long cards take 30s+.
+	prepared := time.Now()
 	if err := r.prepareNodes(ctx, nodes); err != nil {
 		return nil, err
 	}
@@ -299,6 +302,8 @@ func (r *Renderer) RenderWithOptions(ctx context.Context, tweet *model.Tweet, qr
 		clipped = true
 		contentLimit = float64(height - footerHeight - clipNoticeHeight - clipContentGap)
 	}
+	logRenderDecision(ctx, nodes, clipped, time.Since(prepared))
+	drawStarted := time.Now()
 	fits := func(bottom float64) bool {
 		return !clipped || bottom <= contentLimit
 	}
@@ -486,7 +491,38 @@ func (r *Renderer) RenderWithOptions(ctx context.Context, tweet *model.Tweet, qr
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	trace.Log(ctx, "card-render", "stage=draw outcome=ready duration_ms=%d", time.Since(drawStarted).Milliseconds())
 	return encodeCardPNG(ctx, dc.Image(), heightLimit)
+}
+
+func logRenderDecision(ctx context.Context, nodes []*cardNode, clipped bool, elapsed time.Duration) {
+	var chosen, omitted mediaCounts
+	var missingAvatars, nameFallbacks, drawn int
+	for _, node := range nodes {
+		for _, item := range node.tweet.Media {
+			chosen.add(item)
+		}
+		omitted.photos += node.omittedMedia.photos
+		omitted.videos += node.omittedMedia.videos
+		omitted.gifs += node.omittedMedia.gifs
+		if node.avatar == nil && !node.unavailable {
+			missingAvatars++
+		}
+		if !node.unavailable && node.tweet.Author.Name != "" && node.name != node.tweet.Author.Name {
+			nameFallbacks++
+		}
+		drawn += len(node.media)
+	}
+	outcome, code, level := "ready", "", slog.LevelDebug
+	if clipped || missingAvatars > 0 || nameFallbacks > 0 || chosen.photos+chosen.videos+chosen.gifs-omitted.photos-omitted.videos-omitted.gifs > drawn {
+		outcome, code, level = "degraded", "CARD_RENDER_DECISION", slog.LevelInfo
+	}
+	trace.Log(ctx, "card-render", "stage=prepare outcome=%s drawn=%d omitted=%d avatars_fallback=%d names_fallback=%d clipped=%t duration_ms=%d",
+		outcome, drawn, omitted.photos+omitted.videos+omitted.gifs, missingAvatars, nameFallbacks, clipped, elapsed.Milliseconds())
+	logging.Emit(ctx, level, "card layout", logging.Event{Name: "card_render", Stage: "prepare", Outcome: outcome, ErrorCode: code, Duration: elapsed},
+		slog.Int("photos", chosen.photos), slog.Int("videos", chosen.videos), slog.Int("gifs", chosen.gifs), slog.Int("drawn", drawn),
+		slog.Int("omitted_photos", omitted.photos), slog.Int("omitted_videos", omitted.videos), slog.Int("omitted_gifs", omitted.gifs),
+		slog.Int("avatar_fallbacks", missingAvatars), slog.Int("name_fallbacks", nameFallbacks), slog.Bool("clipped", clipped))
 }
 
 func standaloneZeroTextPhoto(nodes []*cardNode) bool {
@@ -501,7 +537,20 @@ func standaloneZeroTextPhoto(nodes []*cardNode) bool {
 // encodeCardPNG enforces the card PNG byte and height budgets. If the first
 // encode is over, the whole canvas is scaled proportionally so media rows keep
 // their original layout, aspect ratio, and lack of padding or cropping.
-func encodeCardPNG(ctx context.Context, img image.Image, maxHeight int) ([]byte, error) {
+func encodeCardPNG(ctx context.Context, img image.Image, maxHeight int) (output []byte, result error) {
+	started := time.Now()
+	scaled := false
+	defer func() {
+		outcome, code, level := "ready", "", slog.LevelDebug
+		if result != nil {
+			outcome, code, level = "failed", "CARD_PNG", slog.LevelWarn
+		} else if scaled {
+			outcome, level = "scaled", slog.LevelInfo
+		}
+		elapsed := time.Since(started)
+		trace.Log(ctx, "card-render", "stage=encode outcome=%s duration_ms=%d bytes=%d", outcome, elapsed.Milliseconds(), len(output))
+		logging.Emit(ctx, level, "card PNG encoding", logging.Event{Name: "card_render", Stage: "encode", Outcome: outcome, ErrorCode: code, Duration: elapsed}, slog.Int("bytes", len(output)))
+	}()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -524,6 +573,7 @@ func encodeCardPNG(ctx context.Context, img image.Image, maxHeight int) ([]byte,
 	if len(data) <= maxCardPNGBytes && height <= maxHeight {
 		return data, nil
 	}
+	scaled = true
 	scale := 1.0
 	if height > maxHeight {
 		scale = float64(maxHeight) / float64(height)

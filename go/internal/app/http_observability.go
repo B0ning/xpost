@@ -13,7 +13,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"xpost/internal/dependency"
 	"xpost/internal/logging"
+	"xpost/internal/model"
 	"xpost/internal/service"
 	"xpost/internal/trace"
 	"xpost/internal/upstream"
@@ -60,7 +62,8 @@ func (s *server) observeHTTP(stage, route string, next http.HandlerFunc) http.Ha
 			w.Header().Set(requestIDHeader, logging.RequestID(ctx))
 			w.Header().Set(traceIDHeader, traceID)
 		}
-		rec := &statusRecorder{ResponseWriter: w, public: public}
+		parentTraceID, mediaLink := s.mediaParent(r, stage, started)
+		rec := &statusRecorder{ResponseWriter: w, public: public, parentTraceID: parentTraceID, mediaLink: mediaLink}
 		r = r.WithContext(ctx)
 		returned := false
 		defer func() {
@@ -95,7 +98,7 @@ func (s *server) logHTTP(r *http.Request, rec *statusRecorder, stage, route stri
 		outcome, level = "timeout", slog.LevelWarn
 	case code == "BUSY" || status >= 400 && status < 500:
 		outcome, level = "rejected", slog.LevelWarn
-		if !s.rejectionLogs.allow(time.Now(), status, code) {
+		if code != "TWEET_NOT_FOUND" && code != "CARD_NOT_FOUND" && !s.rejectionLogs.allow(time.Now(), status, code) {
 			return
 		}
 	case status >= 500:
@@ -114,9 +117,16 @@ func (s *server) logHTTP(r *http.Request, rec *statusRecorder, stage, route stri
 	default:
 		method = "OTHER"
 	}
+	attrs := []slog.Attr{slog.String("path", route), slog.String("method", method), slog.Int("status", status), slog.String("build", s.cfg.Build)}
+	if rec.mediaLink != "" {
+		attrs = append(attrs, slog.String("media_link", rec.mediaLink))
+		if rec.parentTraceID != "" {
+			attrs = append(attrs, slog.String("parent_trace_id", rec.parentTraceID))
+		}
+	}
 	logging.Emit(r.Context(), level, "http request", logging.Event{
 		Name: "http_request", Stage: stage, Outcome: outcome, ErrorCode: code, Duration: time.Since(started),
-	}, slog.String("path", route), slog.String("method", method), slog.Int("status", status), slog.String("build", s.cfg.Build))
+	}, attrs...)
 }
 
 // Take at most eight rejections per second in each fixed class. A flood of
@@ -159,7 +169,9 @@ type statusRecorder struct {
 	public      bool
 	errorCode   string
 	outcome     string
-	writeFailed bool
+	writeFailed   bool
+	parentTraceID string
+	mediaLink     string
 }
 
 func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
@@ -177,6 +189,7 @@ func (r *statusRecorder) WriteHeader(status int) {
 			if r.public {
 				r.Header().Set(errorCodeHeader, r.errorCode)
 				r.Header().Del(traceContinuationHeader)
+				r.Header().Del(mediaTraceHeader)
 			}
 		}
 	}
@@ -239,22 +252,24 @@ func markHTTPOutcome(w http.ResponseWriter, outcome string) {
 	}
 }
 
-func (s *server) queueBackgroundFull(parent context.Context, id string) {
-	if !s.tryAdmission(s.parseAdmission) {
-		logging.Emit(parent, slog.LevelWarn, "background full skipped", logging.Event{
-			Name: "parse_enrichment", Stage: "background_full", Outcome: "skipped", ErrorCode: "BUSY",
-		})
+func (s *server) queueBackgroundFull(parent context.Context, id string, view model.View) {
+	op, outcome, code := s.warming.reserve(id)
+	if outcome != "" {
+		if op != "" {
+			parent = logging.WithOperationID(parent, op)
+		}
+		s.skipBackgroundFull(parent, outcome, code)
 		return
 	}
 	go func() {
-		defer s.releaseAdmission(s.parseAdmission)
+		defer s.warming.release(id)
 		// Preserve the initiating request and trace after the response, but
 		// give the detached work its own operation identity and deadline.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), backgroundFullTimeout)
 		defer cancel()
-		ctx = logging.WithOperationID(ctx, newHTTPID())
+		ctx = logging.WithOperationID(dependency.Background(ctx), op)
 		started := time.Now()
-		_, partial, err := s.cfg.Tweets.FullWithPartial(ctx, id)
+		_, partial, err := s.cfg.Tweets.FullWithView(ctx, id, view)
 		outcome, code, level := "ok", "", slog.LevelDebug
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):

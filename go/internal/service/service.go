@@ -168,6 +168,12 @@ func (s *Service) Resolve(ctx context.Context, raw string) (string, error) {
 	if match := statusPattern.FindStringSubmatch(raw); len(match) == 2 {
 		return strings.Clone(match[1]), nil
 	}
+	return s.ResolveTarget(ctx, target)
+}
+
+// ResolveTarget resolves a previously validated target. This lets callers
+// attach diagnostic context before the first outbound article lookup.
+func (s *Service) ResolveTarget(ctx context.Context, target xlink.Target) (string, error) {
 	if digitsPattern.MatchString(raw) {
 		return raw, nil
 	}

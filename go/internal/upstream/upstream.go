@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"xpost/internal/dependency"
 	"xpost/internal/metrics"
 	"xpost/internal/model"
 	"xpost/internal/trace"
@@ -397,6 +398,12 @@ func (c *Client) fetchArticleMirror(ctx context.Context, articleID string) (stri
 		}
 		return nil
 	}
+	release, err := dependency.Mirror.Acquire(requestCtx)
+	if err != nil {
+		outcome = attemptOutcome(requestCtx, err)
+		return "", err
+	}
+	defer func() { release(status) }()
 	attempts = 1
 	attempt := beginAttempt(requestCtx, "article", "article-search", "mirror", 1)
 	resp, err := client.Do(req)
@@ -707,9 +714,14 @@ func (c *Client) doWithRetry(ctx context.Context, req *http.Request, mirror, end
 		if err := ctx.Err(); err != nil {
 			return nil, index, err
 		}
+		release, err := dependency.Mirror.Acquire(ctx)
+		if err != nil {
+			return nil, index, err
+		}
 		attempt := beginAttempt(ctx, mirror, endpoint, route, index+1)
 		resp, err := client.Do(req)
 		if err != nil {
+			release(0)
 			err = requestError(ctx, err)
 			lastErr = mergeFailure(lastErr, err)
 			attempt.finish(ctx, 0, attemptOutcome(ctx, err))
@@ -720,15 +732,29 @@ func (c *Client) doWithRetry(ctx context.Context, req *http.Request, mirror, end
 		}
 		attempt.finish(ctx, resp.StatusCode, httpOutcome(resp.StatusCode))
 		if resp.StatusCode < 500 || index == 1 {
+			status := resp.StatusCode
+			resp.Body = &mirrorBody{ReadCloser: resp.Body, release: func() { release(status) }}
 			return resp, index + 1, nil
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
+		release(resp.StatusCode)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, 2, err
 	}
 	return nil, 2, lastErr
+}
+
+type mirrorBody struct {
+	io.ReadCloser
+	release func()
+}
+
+func (b *mirrorBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.release()
+	return err
 }
 
 // mirrorRedirectPolicy allows bounded redirects within the same origin as the

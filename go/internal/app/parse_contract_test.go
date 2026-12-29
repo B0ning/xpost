@@ -49,7 +49,7 @@ func TestHTTPParseAndOGDistinguishUpstreamOutcomes(t *testing.T) {
 			h := New(Config{Tweets: svc, Traces: store})
 			beforeStatus := metrics.UpstreamFailureCount(metrics.UpstreamStatus, tc.reason)
 			beforeArticle := metrics.UpstreamFailureCount(metrics.UpstreamArticle, tc.reason)
-			for _, target := range []string{"/api/tweet?url=12345", "/alice/status/12345", "/i/article/12346", "/i/article/12346"} {
+			for _, target := range []string{"/api/tweet?url=12345", "/alice/status/12345", "/api/tweet?url=/i/article/12346", "/i/article/12346"} {
 				r := httptest.NewRequest(http.MethodGet, target, nil)
 				r.Header.Set("User-Agent", "TelegramBot (like TwitterBot)")
 				if tc.name == "canceled" {
@@ -86,6 +86,9 @@ func TestHTTPParseAndOGDistinguishUpstreamOutcomes(t *testing.T) {
 				want := fmt.Sprintf("outcome=%s error_code=%s status=%d", tc.outcome, tc.code, tc.want)
 				if !strings.Contains(string(record), want) {
 					t.Fatalf("trace disagrees with HTTP: %s", record)
+				}
+				if target == "/api/tweet?url=/i/article/12346" && tc.name != "canceled" && !strings.Contains(string(record), `"stage":"upstream-article"`) {
+					t.Fatalf("article lookup did not retain the caller's trace: %s", record)
 				}
 			}
 			wantStatus, wantArticle := int64(2), int64(2)
@@ -136,10 +139,8 @@ func TestTweetAPIThreadFlagsAvoidHiddenRequestsAndShareBase(t *testing.T) {
 				}
 				return w.Body.String()
 			}
-			if tc.flags == "fs" {
-				if quick := get("&flags=fs&quick=1"); strings.Contains(quick, "translationPending") {
-					t.Fatalf("hidden thread triggered background work: %s", quick)
-				}
+			if quick := get("&flags=" + tc.flags + "&quick=1"); strings.Contains(quick, "translationPending") != (tc.flags != "fs") {
+				t.Fatalf("quick enrichment did not follow flags: %s", quick)
 			}
 			view := get("&flags=" + tc.flags)
 			if strings.Contains(view, `"standalone":true`) || strings.Contains(view, `"parent":`) != (tc.parents > 0) ||
