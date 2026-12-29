@@ -83,6 +83,10 @@ func (q *updateQueue) work() {
 		workerCtx = workctx.WithLifetime(workerCtx, q.life.ctx)
 	}
 	for update := range q.ch {
+		if workerCtx.Err() != nil {
+			q.metrics.updatesDropped.Add(1)
+			continue
+		}
 		q.metrics.updatesInFlight.Add(1)
 		handleUpdate(workerCtx, update, q.handler, updateDeadline, q.metrics)
 		q.metrics.updatesInFlight.Add(-1)

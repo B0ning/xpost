@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -243,4 +244,47 @@ func TestQueueForSeparatesInlineQueries(t *testing.T) {
 	if got := s.queueFor(map[string]any{"message": map[string]any{}}); got != slow {
 		t.Fatal("message must use the slow queue")
 	}
+}
+
+func TestLifecycleQueueDiscardsBufferedUpdatesAfterStop(t *testing.T) {
+	life := newLifecycle()
+	metrics := &serverMetrics{}
+	handler := &shutdownQueueHandler{started: make(chan struct{}, 1)}
+	queue := newLifecycleQueue(life, handler, metrics, 1, 2)
+	s := &server{life: life, updates: queue, metrics: metrics}
+	if !queue.submit(map[string]any{"id": 1}) || !queue.submit(map[string]any{"id": 2}) {
+		t.Fatal("failed to enqueue test updates")
+	}
+	select {
+	case <-handler.started:
+	case <-time.After(time.Second):
+		t.Fatal("first update did not start")
+	}
+	s.StopAdmission()
+	select {
+	case <-life.done:
+	case <-time.After(time.Second):
+		t.Fatal("lifecycle did not drain")
+	}
+	if got := handler.calls.Load(); got != 1 {
+		t.Fatalf("handled updates = %d, want 1", got)
+	}
+	if got := metrics.updatesDropped.Load(); got != 1 {
+		t.Fatalf("dropped updates = %d, want 1", got)
+	}
+}
+
+type shutdownQueueHandler struct {
+	started chan struct{}
+	calls   atomic.Int32
+}
+
+func (h *shutdownQueueHandler) Handle(ctx context.Context, _ map[string]any) error {
+	h.calls.Add(1)
+	select {
+	case h.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return ctx.Err()
 }
