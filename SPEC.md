@@ -16,7 +16,7 @@
 ## 2. 技术栈与目录
 
 - `go/cmd/xpostd/main.go`：HTTP 服务（`:PORT`）、`ReadHeaderTimeout=5s`/`ReadTimeout=30s`/`WriteTimeout=5m`/`IdleTimeout=90s`、优雅退出。
-- `go/internal/app`：路由、内存缓存、卡片单飞/并发、媒体代理、OG、webhook 队列、health/metrics、trace 注入、Admin 管理页静态壳与部署日志；创建并注入 Translator/ProviderStore/ChainTester。
+- `go/internal/app`：路由、内存缓存、卡片单飞/并发、媒体代理、OG、webhook 队列、health/metrics、trace 注入与 Admin 管理页静态壳；创建并注入 Translator/ProviderStore/ChainTester。
 - `go/internal/admin`：`/admin/api/*` 认证、会话/CSRF/Origin、限流、Provider CRUD/测试接口。管理员环境变量未设置时 `/admin/providers` 仅返回无数据登录壳，`/admin/api/*` 与其他 `/admin/*` 返回 404。
 - `go/internal/provider`：加密 Provider 文件存储（AES-256-GCM + 原子写 + `.bak`）、校验与快照。
 - `go/internal/upstream`：FxTwitter → vxTwitter → 备用域；文章镜像反查；hedge/fallback/重试与 attempts 计数。
@@ -37,16 +37,15 @@
 
 | 方法 | 路径 | 行为 |
 |---|---|---|
-| GET | `/api/health` | `ok,name,uptime,build,cardReady,ready,degraded,degradedReasons,deployLog,telegramWebhook,telegramGuest,updateQueue,inlineQueue,chosenQueue,guestQueue,fyTranslateQueue` |
+| GET | `/api/health` | 只读就绪、Telegram 管理模式/状态、ProviderStore 安全摘要、队列深度 |
 | GET | `/metrics` | Prometheus 文本：队列/卡片/上游/翻译固定 label 指标 |
-| GET | `/api/version` | `ok,name,version,build,startedAt,runtime` |
-| GET | `/api/trace/{id}` | 8 位追踪码；内存 400 条 × 128 事件，公开响应清空私有 detail |
-| GET | `/api/tweet?url=…&quick=1` | quick 基础数据 + `translationPending`；full 补翻译/引用/父帖；支持 `refresh`、线程视图、ETag/304 |
+| GET | `/api/version` | 构建号、源码提交、产物摘要、部署 ID 与启动信息 |
+| GET/HEAD | `/api/tweet?url=…&quick=1` | quick 基础数据 + `translationPending`；full 补翻译/引用/父帖；支持 `refresh`、线程视图与弱 ETag 条件请求 |
 | GET/HEAD | `/api/card/{id}` | 导出卡 PNG；`?cover=1` 顶部封面；`?telegram=album`、`?noFold=1`、`?panel=link&root=`；未命中单飞渲染 |
 | POST | `/api/card/{id}` | 已关闭（`404`）；禁止未鉴权写入共享 Web/OG 卡片缓存 |
 | GET/HEAD | `/api/img?u=` | HTTPS 白名单图片代理；无缓存、无占位图；失败 502/504 且 `no-store` |
 | GET/HEAD | `/api/video?u=` | 视频代理，透传 Range/206；独立流式 client 无总超时 |
-| GET/HEAD | `/api/hls?u=` | HLS playlist 拉取与地址重写（处理器上下文 30s，默认上游 client 总超时 15s；响应最多 2 MiB） |
+| GET/HEAD | `/api/hls?u=`、`/api/hls/resource?u=` | 分别拉取并重写 HLS 清单、流式代理允许的 HLS 资源；详见 [HTTP API](docs/http-api.md#apihls) |
 | GET | `/`, `/status/{id}`, `/{user}/status/{id}`, `/i/article/{id}` | 浏览器返回页面壳；机器人返回 OG/Twitter Card 页面 |
 | POST | `/tg/webhook` | 校验 `sha256(TELEGRAM_BOT_TOKEN)` secret；先入有界队列再回 200，满则 503 |
 | GET/HEAD | `/admin/providers`（及尾斜杠） | AI Provider 独立管理页外壳（公开可加载无数据登录壳、`noindex,nofollow`；未配置管理员口令时提示未启用）；`/admin/providers.js`/`.css` 为静态资源 |
@@ -58,7 +57,6 @@ Admin 管理页：
 - 功能：登录/退出（会话 12h、登录限流 5/IP 与 20 全局每 5 分钟）、Provider 新增/编辑/复制/删除/启停、分组 CRUD、组内与分组上下排序、当前生效顺序草稿预览、只写 API Key（留空保留、新值替换、明确按钮清除，不写入 DOM/页面/URL/日志）、单 Provider 测试（可直接使用表单当前 Base URL/未保存 API Key/Model/Timeout，未保存也可测试；连接区行内反馈，连接字段变更清旧结果）、整链测试、模型拉取 UI（模型字段旁“拉取模型”，直接使用当前表单草稿值而不要求先保存，状态 idle/loading/error+重试/empty/success 可搜索列表选择与手动输入，切换 Provider/重载/保存/退出丢弃旧响应，本地 429 按 `Retry-After` 提示，不展示密钥或上游正文）、ETag/`If-Match`/`expectedRevision` 保存与 412 冲突重载；401 自动回登录；退出清空页面草稿与模型列表。
 - 整链测试：`POST /admin/api/chain/test` 由自动注入的 `translate.TestChain` 使用当前 Provider 快照执行真实回退链（隔离临时引擎，不写生产翻译缓存/冷却），返回 `ok/groupId/providerId/output/latencyMs/category/errorClass/code/attempts[]`；逐 attempt 含 `groupId/providerId/ok/latencyMs/category/errorClass`。全链失败在 200 结果中返回 `ok:false`、`code:CHAIN_TEST_FAILED`、`errorClass:all_providers_failed`；仅存储不可用/未注入 ChainTester 时返回 503（对应持久化错误或 `CHAIN_TESTER_UNAVAILABLE`）。
 - 模型列表：`POST /admin/api/providers/{id}/models` 接受可选草稿 `base_url`/`api_key`/`timeout_ms`（缺省回退已保存 Provider 快照；新增 Provider 未保存时可用草稿值）并服务端请求 `<base_url>/models`，草稿 BaseURL 走同一 SSRF 校验，超时 `min(草稿或 provider.timeout_ms, 8s)`、响应上限 1 MiB、无重试；成功返回 `providerId/models/count/latencyMs`（模型 ID TrimSpace、控制字符/超 200 rune 过滤、去重保序，空列表 200）；草稿 key 不回显/不入日志/不入库，上游回显的草稿 key 也会被脱敏。失败返回 `MODELS_FETCH_FAILED` 或 `INVALID_CONFIG`（草稿校验）+ 脱敏 category/状态（timeout 504，其余上游/解析错误 502），不返回上游正文/URL/key；不修改 ProviderStore schema/revision、不落库/不写翻译缓存；与 Admin 测试共享 10/IP/分钟、30 全局/分钟限流（本地超限 `429 RATE_LIMITED`/`rate_limit` + `Retry-After`）。单 Provider 测试 `POST /admin/api/providers/{id}/test` 同样支持草稿 `base_url`/`api_key`/`model`/`timeout_ms`。保存校验失败记录脱敏结构化日志（code/category/problems/数量/耗时）。
-- 部署日志：应用部署完成消息包含公网地址、完整的 `<PUBLIC_BASE>/admin/providers` 管理页地址与 build；未配置管理员环境变量时在该行注明返回 404。`/api/health.deployLog` 只返回发送状态。
 
 公网页面（首页、解析页、OG 直出页、播放器页）：
 
@@ -70,7 +68,7 @@ Tweet 数据要求：
 
 - 支持 `/user/status/{id}`、纯数字 ID、`/i/article/{id}`；引用最多 3 层、父帖最多 6 层，循环断开。
 - 字段保持前端兼容：`author{name,screenName,avatar}`、`media[]`（最多 20 项）、`quote`、`parent`、`translation`、`createdAt`、`likes/retweets/replies/views`、`standalone`。
-- 无效 URL 400 `INVALID_URL`；不存在 404 `TWEET_NOT_FOUND`；超时 504 `TWEET_TIMEOUT`；上游故障 502 `TWEET_FAILED`。
+- 无效 URL 400 `INVALID_URL`；不存在 404 `TWEET_NOT_FOUND`；取消 499 `TWEET_CANCELED`；超时 504 `TWEET_TIMEOUT`；上游故障 502 `TWEET_FAILED`。
 - 卡片缓存全在内存（30 分钟 TTL，按条数/字节上限淘汰），不落磁盘；`refresh=1` 清对应推文与卡片缓存。
 
 ## 4. 翻译规格
@@ -117,35 +115,30 @@ Tweet 数据要求：
 - 视频使用 `/api/video?u=...` 代理 `<video>`；卡片使用 `<figure><img src="<public>/api/card/..."/></figure>`；富文本 >32KB 时按代码降级变体（去媒体/卡片、卡片兜底、纯文本/错误提示）逐级重试。
 - 长文章：短文章可组成正文；长文章折叠显示标题、via、按原始块顺序约 400 字 teaser 与完整 `x.com/i/article/...` 链接；不发布 Telegraph 页面。
 - 媒体降级：独立多图按规则保留折叠区原图/相册（受整条消息 50 媒体预算约束）；无法保留时使用 `?telegram=album&noFold=1` 提示查看原帖；优先保留折叠区照片再考虑卡片。
-- 所有 X 解析消息 footer 含原帖 `via` 链接与 `#<8位追踪码>`，与日志 `trace_id`、`/api/trace/{id}` 对应；文本翻译（inline/私聊/群组 `/fy`）成功消息无 via/#trace，失败消息仅保留可诊断 `#trace`。
+- 所有 X 解析消息 footer 含原帖 `via` 链接与 `#<8位追踪码>`，与授权日志的 `trace_id` 对应；文本翻译（inline/私聊/群组 `/fy`）成功消息无 via/#trace，失败消息仅保留可诊断 `#trace`。
 
 ### Webhook
 
 - 必须配置 `TELEGRAM_BOT_TOKEN`；secret 为 `sha256(token)` 十六进制；请求体最多读取 1 MiB；先校验、入队，再异步处理。
-- 应用启动时用 `TELEGRAM_PUBLIC_BASE` 自动 `setWebhook`（`allowed_updates` 含 `message, inline_query, callback_query, chosen_inline_result, guest_message`；Go 应用启动的 `SetWebhook` 在 `TELEGRAM_GUEST_QUERIES` 关闭时省略 `guest_message`，部署脚本当前始终包含 `guest_message` 且部署脚本在应用重启后也会 `setWebhook`，最终订阅以 `getWebhookInfo` 为准）；部署脚本也设置一次，默认 `drop_pending_updates=false`，仅在显式 `CLOADY_DROP_PENDING_UPDATES=1/true` 时清空。
-- Guest Mode 能力：启动在 `SetWebhook` 成功后先以独立 `getMe` 预检 `supports_guest_queries`（不受 `TELEGRAM_BOT_USERNAME` 覆盖或 mention 缓存影响）：为 `true` 直接 `telegramGuest=enabled`，不调用 `setMySettings`（兼容 BotFather 已开启）；否则调用 `setMySettings({"supports_guest_queries": true})`（幂等、仅 token 存在且未关闭时），并在成功后再次 `getMe` 核对。Guest Mode 要求 Bot 绑定 active 且未封禁的 Fragment 用户名（fragment.com 获取/分配给 Bot，可能一次性费用）：绑定后可在 BotFather Mini App → Bot Settings → Guest Mode 开启，或由启动 `getMe`/`setMySettings` 检测/启用；未绑定时 BotFather/setMySettings 返回错误“Guest Mode requires an active, unbanned Fragment username assigned to this bot.”，`/api/health.telegramGuest=failed` 且 `degradedReasons` 含 `telegram_guest_failed`（日志记录脱敏 API `status`/`description` 或 outcome，不含 token/URL/裸 query id/用户内容），但不影响 inline/member/其他功能且不将 `ready` 设为 false；绑定后重启/重新部署触发启动检测（或手动开启后重启）。再次 `getMe` 失败只告警并保留已启用状态；返回 false 时 `telegramGuest=disabled` 且降级原因 `telegram_guest_disabled`。替代方案：inline 模式（任意聊天 `@bot <X链接>` 选结果，无需入群）或把 Bot 拉进群并关闭隐私模式/设为管理员后用 member 回复触发。`TELEGRAM_GUEST_QUERIES=0/false/off/no`（忽略大小写/空白）显式关闭：`Handle` 忽略 `guest_message`、Go 应用启动的 `SetWebhook` 省略 `guest_message`（部署脚本当前仍可能写入）、启动跳过启用/核对且 `telegramGuest=disabled`；零值默认开启。
+- `TELEGRAM_WEBHOOK_MANAGED=1` 时，仅发布脚本负责 `setWebhook` 和所需的 `setMySettings`，Go 进程只读观察；自管模式才由 Go 启动配置。以验收结果为准，见[运维手册](docs/operations.md)。
+- Guest Mode 需要 active 且未封禁、已分配给 Bot 的 Fragment 用户名；是否订阅 `guest_message` 与能力状态遵循 `TELEGRAM_GUEST_QUERIES`。
 
 ## 7. 可观测性与健康
 
-- `GET /api/health`：`ok` 始终 true；`ready=cardReady`；`degraded` 由 `card_not_ready`/`telegram_webhook_failed`/`telegram_webhook_error`/`telegram_guest_failed`/`telegram_guest_disabled`/`deploy_log_failed` 决定；webhook `last_error_message` 缺失/空/`none`/`<nil>` 不算错误；暴露 webhook、deployLog、`telegramGuest`（`unknown`/`enabled`/`failed`/`disabled`）与队列深度（含 `guestQueue`、`fyTranslateQueue`）。
+- `GET /api/health`：`ok` 始终为 true，`ready=cardReady`；降级原因与状态字段以 [HTTP API](docs/http-api.md#apihealth) 为准。
 - `GET /metrics`：固定 label 指标，包含更新入队/丢弃/完成/失败、队列深度（含 `xpost_guest_queue_depth`）、卡片排队/等槽超时/活跃/完成/失败、`xpost_upstream_failures_total`、`xpost_translate_failures_total`。
 - 日志：slog JSON/text，`LOG_LEVEL`/`LOG_FORMAT`；带 trace_id；脱敏 Bot token、Bearer 凭据、API key 与管理员密码；访问日志不写 query，业务日志不写正文/链接。
-- Trace：上游请求/hedge/fallback/status/article、翻译、full/background-full、Telegram Bot 调用（`bot_start`/`bot_finish` + summary）均可在 `/api/trace/{id}` 查看。
+- Quick GET 与同页 Full GET 通过短期私有 continuation 共用可用的 `trace_id`；后台补全沿用发起请求的诊断号，使用独立预算与两个去重槽位。没有公开日志查询端点；事件与排查流程见[运维手册](docs/operations.md)。
 
 ## 8. 部署摘要
 
-- Go 部署命令见 [docs/configuration.md](docs/configuration.md)：upload 来源必须 `--replace`；build 为打包内容 sha256 前 12 位（`go-...`，`BUILD_ID` 可覆盖）。
-- 部署脚本保留既有应用变量（包括 `TELEGRAM_BOT_TOKEN`、`PROVIDER_CONFIG_KEY`、管理员密码变量、`PROVIDER_STORE_PATH` 自定义值等），写死契约变量（`PORT`、`BUILD`、`PUBLIC_DIR`、字体变量、`DEPLOY_LOG_CHAT`、`DEPLOY_NOTES`、`TELEGRAM_PUBLIC_BASE`、`PUBLIC_ASSET_BASE`）。
-- Provider 配置位于 `/data/providers.json` 持久卷；`--replace` 删除旧应用前通过 S3 备份 `providers.json`/`.bak` 到本地 `data/provider-backups/<app>/`，新应用恢复并校验摘要；旧卷无文件默认 fail closed，需显式 `CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP=1` 或 `CLOADY_PROVIDER_BACKUP_FILE`。
-- 部署后校验 `/api/version` 的 `build` 与 `startedAt`，并校验 Provider 文件可读；`fixx.cc.cd` TLS 证书仍需单独恢复。
-- 部署完成消息附带 `<PUBLIC_BASE>/admin/providers` 完整管理页地址；未配置管理员口令时注明返回 404。
-- 当前唯一跨重启业务数据是 Provider 加密配置；推文/翻译/卡片/trace/会话/限流均在内存，`--replace` 后重建。
+生产发布和回退以[运维手册](docs/operations.md)为准。唯一跨重启的业务数据是持久卷中的加密 Provider 配置；缓存、队列、追踪和会话不跨进程共享。正常启动不会发送发布更新。
 
 ## 9. 测试与验收
 
 - 统一门禁：`npm run verify`（gofmt → Go 单测 → 指定 race 包 → Linux 构建 → 部署脚本单测 → 浏览器 E2E）；快速：`npm run verify -- --quick`；细节见 [docs/testing.md](docs/testing.md)。
 - Go 单测不访问外网；上游/翻译/Telegram/媒体用本地 `httptest` 或注入替身；E2E 使用 `test/mock-upstream.mjs`，管理页 E2E 为 `test/admin-providers.e2e.mjs`。
-- 必须覆盖的关键回归：quick/full 与后台补齐、卡片单飞/超时/取消/缓存上限、媒体代理重试与 page 切片、webhook 队列满 503、health 降级原因与错误脱敏、trace attempts 确定性、Admin 认证/CSRF/Origin/限流/key 脱敏、管理页登录/CRUD/排序/只写密钥/冲突重载/退出失效/模型拉取状态机/PC 与手机布局/无公开入口、部署 token 优先级与并发锁、部署日志管理页 URL、Provider store 版本冲突与迁移、Provider 分组回退/冷却/重试/errorClass/revision 隔离/整链测试与脱敏、公网 only-dark 语义 token/焦点环/二维码/媒体/标签/PC 与手机布局。
+- 必须覆盖的关键回归：quick/full 与后台补齐、卡片单飞/超时/取消/缓存上限、媒体代理重试与 page 切片、webhook 队列满 503、health 降级原因与错误脱敏、trace attempts 确定性、Admin 认证/CSRF/Origin/限流/key 脱敏、管理页登录/CRUD/排序/只写密钥/冲突重载/退出失效/模型拉取状态机/PC 与手机布局/无公开入口、部署 token 优先级与并发锁、发布产物身份、通知恢复与回执、Provider store 版本冲突与迁移、Provider 分组回退/冷却/重试/errorClass/revision 隔离/整链测试与脱敏、公网 only-dark 语义 token/焦点环/二维码/媒体/标签/PC 与手机布局。
 
 ## 10. 禁止项与已知边界
 
