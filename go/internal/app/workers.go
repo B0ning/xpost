@@ -13,6 +13,7 @@ import (
 	"xpost/internal/metrics"
 	"xpost/internal/telegram"
 	"xpost/internal/translate"
+	"xpost/internal/workctx"
 )
 
 const (
@@ -79,7 +80,7 @@ func (q *updateQueue) work() {
 	}
 	workerCtx := context.Background()
 	if q.life != nil {
-		workerCtx = q.life.ctx
+		workerCtx = workctx.WithLifetime(workerCtx, q.life.ctx)
 	}
 	for update := range q.ch {
 		q.metrics.updatesInFlight.Add(1)

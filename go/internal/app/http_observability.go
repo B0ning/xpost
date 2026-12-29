@@ -36,6 +36,9 @@ func (s *server) observeHTTP(stage, route string, next http.HandlerFunc) http.Ha
 	return func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		ctx := logging.WithRequestID(r.Context(), newHTTPID())
+		if s.life != nil {
+			ctx = workctx.WithLifetime(ctx, s.life.ctx)
+		}
 		requestStage := stage
 		var traceID string
 		if stage == "tweet" {

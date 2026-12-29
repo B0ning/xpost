@@ -15,7 +15,10 @@ func WithLifetime(ctx, lifetime context.Context) context.Context {
 		return context.WithValue(ctx, lifetimeKey{}, lifetime)
 	}
 	derived, cancel := context.WithCancel(ctx)
-	context.AfterFunc(lifetime, cancel)
+	stopLifetime := context.AfterFunc(lifetime, cancel)
+	// Remove the lifetime callback as soon as this operation ends for any
+	// reason; sustained request traffic must not accumulate callbacks on life.
+	context.AfterFunc(derived, func() { stopLifetime() })
 	return context.WithValue(derived, lifetimeKey{}, lifetime)
 }
 
