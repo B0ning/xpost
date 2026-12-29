@@ -11,10 +11,6 @@ import (
 	"fmt"
 	"html"
 	"image"
-	"image/draw"
-	_ "image/gif"
-	"image/jpeg"
-	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -28,13 +24,11 @@ import (
 	"sync"
 	"time"
 
-	_ "golang.org/x/image/webp"
-
 	"xpost/internal/admin"
 	"xpost/internal/card"
 	"xpost/internal/clientip"
-	"xpost/internal/imageutil"
 	"xpost/internal/logging"
+	"xpost/internal/mediahttp"
 	"xpost/internal/model"
 	"xpost/internal/provider"
 	"xpost/internal/service"
@@ -45,8 +39,6 @@ import (
 )
 
 const (
-	maxImageBytes = 8 << 20
-	maxHLBytes    = 2 << 20
 	cardTTL       = 30 * time.Minute
 	failureTTL    = 5 * time.Minute
 	// Card caches are bounded by both entry count and total image bytes.
@@ -64,7 +56,6 @@ const (
 	// defaultCardFullTimeout bounds the Full parse before a normal card falls
 	// back to quick data. Thumb previews always use quick data directly.
 	defaultCardFullTimeout = 10 * time.Second
-	userAgent              = "XPost-Go/0.1 (+https://xpost.cloady.io)"
 	// articleAPIBudget bounds the title/body translation a translation-only
 	// request performs before projecting. The translator caches by source text,
 	// so subsequent readers are cheap.
@@ -79,15 +70,10 @@ const (
 	// with 503 when full keeps goroutine/flight maps and upstream fan-out bounded.
 	parseAdmissionSlots = 64
 	cardAdmissionSlots  = 32
-	imageSlots          = 16
-	videoSlots          = 8
-	maxVideoBytes       = 512 << 20
-	videoStreamTimeout  = 5 * time.Minute
 )
 
 var (
 	botPattern = regexp.MustCompile(`(?i)bot|crawler|spider|slurp|embed|preview|telegram|twitter|facebook|discord|whatsapp|slack|linkedin|meta-externalagent|curl|wget|python-requests|java|okhttp|go-http`)
-	hlsURI     = regexp.MustCompile(`URI="([^"]+)"`)
 	statusPath = regexp.MustCompile(`^/[A-Za-z0-9_]{1,20}/status/`)
 )
 
@@ -133,10 +119,8 @@ type Config struct {
 }
 
 func ConfigFromEnv() Config {
-	hosts := map[string]struct{}{}
-	for host := range defaultImageHosts() {
-		hosts[host] = struct{}{}
-	}
+	hosts := defaultImageHosts()
+	upstreamClient, videoClient := defaultMediaClients()
 	port := env("PORT", "3000")
 	adminPassword := admin.PasswordFromEnv()
 	var providerStore provider.ProviderStore
@@ -160,8 +144,8 @@ func ConfigFromEnv() Config {
 		DeployRunID:    strings.TrimSpace(os.Getenv("XPOST_DEPLOY_RUN_ID")),
 		PublicDir:      strings.TrimSpace(os.Getenv("PUBLIC_DIR")),
 		AllowedHosts:   hosts,
-		UpstreamClient: newUpstreamClient(hosts, 15*time.Second),
-		VideoClient:    newUpstreamClient(hosts, 0),
+		UpstreamClient: upstreamClient,
+		VideoClient:    videoClient,
 		StartedAt:      time.Now(),
 		Translator:     translator,
 		Providers:      providerStore,
@@ -220,19 +204,9 @@ func New(cfg Config) http.Handler {
 			Providers:  cfg.Providers,
 		})
 	}
+	mediaPolicy := configureMedia(&cfg)
 	if cfg.Cards == nil {
 		cfg.Cards = card.New(card.Config{AllowedHosts: cfg.AllowedHosts})
-	}
-	if len(cfg.AllowedHosts) == 0 {
-		cfg.AllowedHosts = defaultImageHosts()
-	}
-	if cfg.UpstreamClient == nil {
-		cfg.UpstreamClient = newUpstreamClient(cfg.AllowedHosts, 15*time.Second)
-	}
-	if cfg.VideoClient == nil {
-		stream := *cfg.UpstreamClient
-		stream.Timeout = 0
-		cfg.VideoClient = &stream
 	}
 	if cfg.Traces == nil {
 		cfg.Traces = trace.NewStore(400, 128)
@@ -263,6 +237,7 @@ func New(cfg Config) http.Handler {
 		cardAdmission:  make(chan struct{}, cardAdmissionSlots),
 		imageSlots:     make(chan struct{}, imageSlots),
 		videoSlots:     make(chan struct{}, videoSlots),
+		mediaPolicy:    mediaPolicy,
 	}
 	s.updates = newUpdateQueue(tg, s.metrics, updateWorkers, updateQueueLen)
 	s.fastUpdates = newUpdateQueue(tg, s.metrics, fastUpdateWorkers, fastUpdateQueueLen)
@@ -288,6 +263,7 @@ func New(cfg Config) http.Handler {
 	mux.HandleFunc("GET /api/video", s.observeHTTP("video", "/api/video", s.video))
 	mux.HandleFunc("GET /api/video/{name}", s.observeHTTP("video", "/api/video/{name}", s.video))
 	mux.HandleFunc("GET /api/hls", s.observeHTTP("hls", "/api/hls", s.hls))
+	mux.HandleFunc("GET /api/hls/resource", s.observeHTTP("hls_resource", "/api/hls/resource", s.hlsResource))
 	mux.HandleFunc("POST /tg/webhook", s.observeHTTP("webhook", "/tg/webhook", s.webhook))
 	mux.HandleFunc("GET /status/{id}", s.observeHTTP("status_page", "/status/{id}", s.admitParse(s.tweetPage)))
 	mux.HandleFunc("GET /{user}/status/{id}", s.observeHTTP("status_page", "/{user}/status/{id}", s.admitParse(s.tweetPage)))
@@ -375,6 +351,7 @@ type server struct {
 	cardAdmission  chan struct{}
 	imageSlots     chan struct{}
 	videoSlots     chan struct{}
+	mediaPolicy    mediahttp.Policy
 	rejectionLogs  rejectionSampler
 
 	// cardFullTimeoutOverride shortens the Full parse budget in tests.
@@ -836,234 +813,6 @@ func writeJSONEtag(w http.ResponseWriter, r *http.Request, value any) {
 	w.Header().Set("x-content-type-options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
-}
-
-func (s *server) image(w http.ResponseWriter, r *http.Request) {
-	if !s.tryAdmission(s.imageSlots) {
-		w.Header().Set("retry-after", "1")
-		writeError(w, http.StatusServiceUnavailable, "BUSY", "图片队列已满，请稍后重试")
-		return
-	}
-	defer s.releaseAdmission(s.imageSlots)
-	raw := strings.TrimSpace(r.URL.Query().Get("u"))
-	if raw == "" {
-		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "missing u")
-		return
-	}
-	target, err := url.Parse(raw)
-	if err != nil || target.Scheme != "https" || target.Host == "" {
-		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid image url")
-		return
-	}
-	if !s.allowedHost(target.Hostname()) {
-		writeError(w, http.StatusForbidden, "FORBIDDEN", "image host not allowed")
-		return
-	}
-	const attempts = 2
-	var lastErr error
-	lastStatus := 0
-	for _, candidate := range imageTargets(target) {
-		for attempt := range attempts {
-			req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, candidate.String(), nil)
-			if err != nil {
-				writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid image url")
-				return
-			}
-			req.Header.Set("User-Agent", userAgent)
-			req.Header.Set("Accept", "image/*")
-			req.Header.Set("Referer", "https://x.com/")
-			resp, err := s.cfg.UpstreamClient.Do(req)
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				lastStatus = resp.StatusCode
-				resp.Body.Close()
-				if resp.StatusCode >= 500 && attempt+1 < attempts {
-					continue
-				}
-				// A missing maxres thumbnail has a smaller known fallback.
-				break
-			}
-			ctype := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("content-type"), ";")[0]))
-			if !isImageContentType(ctype) {
-				resp.Body.Close()
-				lastErr = nil
-				break
-			}
-			body, err := io.ReadAll(io.LimitReader(resp.Body, maxImageBytes+1))
-			resp.Body.Close()
-			if err != nil || len(body) > maxImageBytes {
-				lastErr = err
-				if attempt+1 < attempts {
-					continue
-				}
-				break
-			}
-			serveImage(w, r, body, ctype)
-			return
-		}
-	}
-	writeImageFailure(w, imageFailureStatus(lastStatus, lastErr))
-}
-
-// serveImage forwards the original bytes. Only older links with an explicit
-// page parameter request a slice of a tall image.
-func serveImage(w http.ResponseWriter, r *http.Request, body []byte, ctype string) {
-	query := r.URL.Query()
-	if !query.Has("page") {
-		writeImageBody(w, r, body, ctype)
-		return
-	}
-	page, err := strconv.Atoi(strings.TrimSpace(query.Get("page")))
-	if err != nil || page < 1 {
-		writeImagePageMissing(w)
-		return
-	}
-	_, format, err := imageutil.CheckBytes(body)
-	if err != nil {
-		writeImageFailure(w, http.StatusBadGateway)
-		return
-	}
-	img, _, err := image.Decode(bytes.NewReader(body))
-	if err != nil {
-		// Decoders cover JPEG, PNG, GIF and WebP; an unreadable image cannot be
-		// sliced, and a wrong whole-image answer would repeat it on every page.
-		writeImageFailure(w, http.StatusBadGateway)
-		return
-	}
-	bounds := img.Bounds()
-	pages := model.ImagePages(int64(bounds.Dx()), int64(bounds.Dy()))
-	if page > pages {
-		writeImagePageMissing(w)
-		return
-	}
-	if pages == 1 {
-		writeImageBody(w, r, body, ctype)
-		return
-	}
-	slice, sliceType, err := imagePage(img, format, page, pages)
-	if err != nil {
-		writeImageFailure(w, http.StatusBadGateway)
-		return
-	}
-	writeImageBody(w, r, slice, sliceType)
-}
-
-// imagePage cuts one page out of img and re-encodes it. Integer offsets put
-// every source row in exactly one slice: row boundaries are page*height/pages,
-// so the slices tile the image without a gap or an overlap.
-func imagePage(img image.Image, format string, page, pages int) ([]byte, string, error) {
-	bounds := img.Bounds()
-	top := (page - 1) * bounds.Dy() / pages
-	bottom := page * bounds.Dy() / pages
-	rect := image.Rect(bounds.Min.X, bounds.Min.Y+top, bounds.Max.X, bounds.Min.Y+bottom)
-	slice := cropImage(img, rect)
-	var buffer bytes.Buffer
-	if format == "jpeg" {
-		if err := jpeg.Encode(&buffer, slice, &jpeg.Options{Quality: 90}); err != nil {
-			return nil, "", err
-		}
-		return buffer.Bytes(), "image/jpeg", nil
-	}
-	// WebP has no encoder in the stdlib or x/image, and a palette or alpha
-	// slice should not turn into a lossy JPEG; PNG keeps every pixel.
-	if err := png.Encode(&buffer, slice); err != nil {
-		return nil, "", err
-	}
-	return buffer.Bytes(), "image/png", nil
-}
-
-// cropImage returns a view of the rect without copying when the decoder
-// supports subimages; every decoder the proxy registers does.
-func cropImage(img image.Image, rect image.Rectangle) image.Image {
-	if sub, ok := img.(interface {
-		SubImage(image.Rectangle) image.Image
-	}); ok {
-		return sub.SubImage(rect)
-	}
-	cropped := image.NewRGBA(image.Rect(0, 0, rect.Dx(), rect.Dy()))
-	draw.Draw(cropped, cropped.Bounds(), img, rect.Min, draw.Src)
-	return cropped
-}
-
-// writeImagePageMissing answers a page the image does not have. It is never
-// cached: a 404 for a page budget mistake would otherwise stick.
-func writeImagePageMissing(w http.ResponseWriter) {
-	w.Header().Set("cache-control", "no-store")
-	writeError(w, http.StatusNotFound, "NOT_FOUND", "image page not found")
-}
-
-// writeImageBody sends the bytes with headers Telegram's media fetcher needs.
-func writeImageBody(w http.ResponseWriter, r *http.Request, body []byte, ctype string) {
-	w.Header().Set("content-type", ctype)
-	w.Header().Set("cache-control", "public, max-age=604800, immutable")
-	w.Header().Set("x-content-type-options", "nosniff")
-	// Explicit length: without it Go streams chunked, and Telegram's media fetcher
-	// silently drops chunked image responses (the image then disappears from the
-	// rich message while the text still renders).
-	w.Header().Set("content-length", strconv.Itoa(len(body)))
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(body)
-	}
-}
-
-// imageTargets adds the mqdefault fallback for a YouTube maxres thumbnail:
-// older videos have no maxres image, and hqdefault/sddefault carry baked-in
-// 4:3 letterbox bars.
-func imageTargets(target *url.URL) []*url.URL {
-	if target == nil {
-		return nil
-	}
-	targets := []*url.URL{target}
-	if !strings.EqualFold(target.Hostname(), "i.ytimg.com") {
-		return targets
-	}
-	if !strings.HasSuffix(strings.ToLower(target.Path), "/maxresdefault.jpg") {
-		return targets
-	}
-	fallback := *target
-	dir := target.Path[:strings.LastIndex(target.Path, "/")+1]
-	fallback.Path = dir + "mqdefault.jpg"
-	return append(targets, &fallback)
-}
-
-func isImageContentType(ctype string) bool {
-	switch ctype {
-	case "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/avif":
-		return true
-	}
-	return false
-}
-
-// writeImageFailure reports an unusable upstream image. It must never answer
-// 200: Telegram caches a 200 image, and a colour placeholder would then stick
-// to the message even after the real cover recovers.
-func writeImageFailure(w http.ResponseWriter, status int) {
-	w.Header().Set("cache-control", "no-store")
-	code := "IMAGE_UPSTREAM_FAILED"
-	if status == http.StatusGatewayTimeout {
-		code = "IMAGE_TIMEOUT"
-	}
-	writeError(w, status, code, "image upstream failed")
-}
-
-func imageFailureStatus(upstreamStatus int, err error) int {
-	if upstreamStatus == http.StatusGatewayTimeout {
-		return http.StatusGatewayTimeout
-	}
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return http.StatusGatewayTimeout
-		}
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
-			return http.StatusGatewayTimeout
-		}
-	}
-	return http.StatusBadGateway
 }
 
 func validID(id string) bool {
@@ -1871,25 +1620,6 @@ func isBot(r *http.Request) bool {
 	return botPattern.MatchString(r.Header.Get("user-agent"))
 }
 
-func newUpstreamClient(hosts map[string]struct{}, timeout time.Duration) *http.Client {
-	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			TLSHandshakeTimeout:   8 * time.Second,
-			ResponseHeaderTimeout: 10 * time.Second,
-			MaxIdleConnsPerHost:   4,
-			IdleConnTimeout:       30 * time.Second,
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 4 || req.URL.Scheme != "https" || !hostAllowed(hosts, req.URL.Hostname()) {
-				return fmt.Errorf("media redirect not allowed")
-			}
-			return nil
-		},
-	}
-}
-
 // adminProvidersPage serves the standalone provider management shell. It is
 // public so the page can render its login form, but it carries no data and all
 // reads/writes still go through the authenticated /admin/api/* handler.
@@ -1955,174 +1685,6 @@ func (s *server) static(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, file)
 }
 
-func (s *server) allowedHost(host string) bool {
-	return hostAllowed(s.cfg.AllowedHosts, host)
-}
-
-func hostAllowed(hosts map[string]struct{}, host string) bool {
-	host = strings.ToLower(host)
-	if _, ok := hosts[host]; ok {
-		return true
-	}
-	for allowed := range hosts {
-		if strings.HasSuffix(host, "."+allowed) {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *server) video(w http.ResponseWriter, r *http.Request) {
-	if !s.tryAdmission(s.videoSlots) {
-		w.Header().Set("retry-after", "1")
-		writeError(w, http.StatusServiceUnavailable, "BUSY", "视频队列已满，请稍后重试")
-		return
-	}
-	defer s.releaseAdmission(s.videoSlots)
-	raw := strings.TrimSpace(r.URL.Query().Get("u"))
-	target, err := url.Parse(raw)
-	if err != nil || target.Scheme != "https" || !s.allowedHost(target.Hostname()) {
-		writeError(w, http.StatusForbidden, "FORBIDDEN", "video host not allowed")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), videoStreamTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid video url")
-		return
-	}
-	if rangeValue := r.Header.Get("range"); rangeValue != "" {
-		req.Header.Set("range", rangeValue)
-	}
-	req.Header.Set("user-agent", userAgent)
-	req.Header.Set("referer", "https://x.com/")
-	resp, err := s.cfg.VideoClient.Do(req)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "UPSTREAM_ERROR", "video fetch failed")
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		writeError(w, http.StatusBadGateway, "UPSTREAM_ERROR", fmt.Sprintf("video upstream %d", resp.StatusCode))
-		return
-	}
-	contentType := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("content-type"), ";")[0]))
-	if !allowedVideoContentType(contentType) {
-		writeError(w, http.StatusBadGateway, "UPSTREAM_ERROR", "video upstream content type not allowed")
-		return
-	}
-	if resp.ContentLength > maxVideoBytes {
-		writeError(w, http.StatusBadGateway, "UPSTREAM_ERROR", "video upstream too large")
-		return
-	}
-	for _, header := range []string{"content-type", "content-length", "content-range", "accept-ranges", "etag"} {
-		if value := resp.Header.Get(header); value != "" {
-			w.Header().Set(header, value)
-		}
-	}
-	w.Header().Set("cache-control", "public, max-age=86400")
-	w.Header().Set("x-content-type-options", "nosniff")
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(videoStreamTimeout))
-	w.WriteHeader(resp.StatusCode)
-	if r.Method != http.MethodHead {
-		written, copyErr := io.Copy(w, io.LimitReader(resp.Body, maxVideoBytes+1))
-		if copyErr == nil && written > maxVideoBytes {
-			logging.Warn(ctx, "video stream exceeded limit", "bytes", written)
-			panic(http.ErrAbortHandler)
-		}
-	}
-}
-
-func allowedVideoContentType(value string) bool {
-	switch value {
-	case "video/mp4", "video/quicktime", "video/webm", "video/x-m4v":
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *server) hls(w http.ResponseWriter, r *http.Request) {
-	if !s.tryAdmission(s.videoSlots) {
-		w.Header().Set("retry-after", "1")
-		writeError(w, http.StatusServiceUnavailable, "BUSY", "媒体队列已满，请稍后重试")
-		return
-	}
-	defer s.releaseAdmission(s.videoSlots)
-	raw := strings.TrimSpace(r.URL.Query().Get("u"))
-	target, err := url.Parse(raw)
-	if err != nil || target.Scheme != "https" || !s.allowedHost(target.Hostname()) {
-		writeError(w, http.StatusForbidden, "FORBIDDEN", "hls host not allowed")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid hls url")
-		return
-	}
-	req.Header.Set("user-agent", userAgent)
-	req.Header.Set("referer", "https://x.com/")
-	resp, err := s.cfg.UpstreamClient.Do(req)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "UPSTREAM_ERROR", "hls fetch failed")
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		writeError(w, http.StatusBadGateway, "UPSTREAM_ERROR", fmt.Sprintf("hls upstream %d", resp.StatusCode))
-		return
-	}
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxHLBytes+1))
-	if err != nil || len(rawBody) > maxHLBytes {
-		writeError(w, http.StatusBadGateway, "UPSTREAM_ERROR", "hls playlist too large")
-		return
-	}
-	rewritten := rewriteHLS(string(rawBody), target)
-	w.Header().Set("content-type", "application/vnd.apple.mpegurl")
-	w.Header().Set("cache-control", "no-store")
-	w.Header().Set("x-content-type-options", "nosniff")
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write([]byte(rewritten))
-	}
-}
-
-func rewriteHLS(playlist string, base *url.URL) string {
-	rewrite := func(value string) string {
-		reference, err := url.Parse(strings.TrimSpace(value))
-		if err != nil {
-			return value
-		}
-		absolute := base.ResolveReference(reference)
-		if absolute.Scheme != "https" {
-			return value
-		}
-		return "/api/hls?u=" + url.QueryEscape(absolute.String())
-	}
-	lines := strings.Split(playlist, "\n")
-	for index, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "#") {
-			lines[index] = hlsURI.ReplaceAllStringFunc(line, func(match string) string {
-				parts := hlsURI.FindStringSubmatch(match)
-				if len(parts) != 2 {
-					return match
-				}
-				return `URI="` + rewrite(parts[1]) + `"`
-			})
-			continue
-		}
-		lines[index] = rewrite(trimmed)
-	}
-	return strings.Join(lines, "\n")
-}
-
 // writeCardError distinguishes "post does not exist" from "render failed".
 var errCardBusy = errors.New("card render queue full")
 
@@ -2178,16 +1740,6 @@ func fallbackFonts() []string {
 		filepath.Join(dir, "NotoSansKannada-Regular.ttf"),
 		filepath.Join(dir, "NotoEmoji-Regular.ttf"),
 	}
-}
-
-func defaultImageHosts() map[string]struct{} {
-	hosts := map[string]struct{}{}
-	for _, host := range strings.Split(env("IMAGE_PROXY_HOSTS", "pbs.twimg.com,abs.twimg.com,video.twimg.com,twimg.com,i.ytimg.com"), ",") {
-		if host = strings.TrimSpace(strings.ToLower(host)); host != "" {
-			hosts[host] = struct{}{}
-		}
-	}
-	return hosts
 }
 
 func telegramGuestQueriesDisabled() bool {

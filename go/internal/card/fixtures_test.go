@@ -6,11 +6,11 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 
 	"xpost/internal/model"
+	"xpost/internal/testutil"
 )
 
 // fixtureRenderer returns a renderer plus a local 800×419 card thumbnail, so
@@ -23,12 +23,6 @@ func fixtureRenderer(t *testing.T) (*Renderer, string) {
 	}))
 	t.Cleanup(server.Close)
 	medium, semibold := fontPaths(t)
-	client := server.Client()
-	target, err := url.Parse(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client.Transport = rewriteTransport{base: client.Transport, target: target}
 	r := New(Config{
 		FontFile: medium, SemiboldFile: semibold,
 		Client: client, AllowedHosts: map[string]struct{}{"127.0.0.1": {}, "i.ytimg.com": {}},
@@ -36,25 +30,7 @@ func fixtureRenderer(t *testing.T) (*Renderer, string) {
 	if err := r.Ready(); err != nil {
 		t.Skipf("font asset not available: %v", err)
 	}
-	return r, server.URL + "/card.png"
-}
-
-// rewriteTransport serves the YouTube thumbnail from the local fixture server:
-// the player panel now requests i.ytimg.com, and the test must stay offline.
-type rewriteTransport struct {
-	base   http.RoundTripper
-	target *url.URL
-}
-
-func (transport rewriteTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if strings.EqualFold(req.URL.Hostname(), "i.ytimg.com") {
-		clone := req.Clone(req.Context())
-		clone.URL.Scheme = transport.target.Scheme
-		clone.URL.Host = transport.target.Host
-		clone.Host = transport.target.Host
-		req = clone
-	}
-	return transport.base.RoundTrip(req)
+	return r, testutil.MediaOrigin + "/card.png"
 }
 
 func cardRenderer(t *testing.T) *Renderer {
