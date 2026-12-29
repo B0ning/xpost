@@ -163,6 +163,7 @@ func decodeKey(encoded string) ([]byte, error) {
 // bootstraps from opts.Legacy/empty when the file does not exist). A missing
 // or invalid key, wrong key, tampered file or invalid schema fails closed.
 func NewFileStore(opts StoreOptions) (*FileStore, error) {
+	started := time.Now()
 	key, err := decodeKey(opts.Key)
 	if err != nil {
 		return nil, err
@@ -207,6 +208,7 @@ func NewFileStore(opts StoreOptions) (*FileStore, error) {
 		}
 		store.current = newSnapshot(revision, SourceFile, cfg, opts.AllowPrivateBase)
 		registerSecrets(cfg)
+		storeEvent(context.Background(), "load", "activate", "ok", "", SourceFile, revision, started)
 		return store, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -228,6 +230,7 @@ func NewFileStore(opts StoreOptions) (*FileStore, error) {
 	}
 	store.current = newSnapshot(0, source, cfg, opts.AllowPrivateBase)
 	registerSecrets(cfg)
+	storeEvent(context.Background(), "load", "bootstrap", "ok", "", source, 0, started)
 	return store, nil
 }
 
@@ -356,6 +359,7 @@ func (s *FileStore) BackupPath() string { return s.path + ".bak" }
 // when ProviderInput.APIKey is nil; a pointer to "" clears; non-empty replaces.
 // expectedRevision must equal the current snapshot revision.
 func (s *FileStore) Save(ctx context.Context, input ConfigInput, expectedRevision uint64) (*Snapshot, error) {
+	started := time.Now()
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -397,6 +401,7 @@ func (s *FileStore) Save(ctx context.Context, input ConfigInput, expectedRevisio
 	snapshot := newSnapshot(nextRevision, SourceFile, cfg, s.allowPrivate)
 	s.current = snapshot
 	registerSecrets(cfg)
+	storeEvent(ctx, "save", "activate", "ok", "", SourceFile, nextRevision, started)
 	return snapshot, nil
 }
 

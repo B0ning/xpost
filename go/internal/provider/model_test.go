@@ -414,6 +414,10 @@ func TestNewHTTPClient(t *testing.T) {
 	if client.Timeout != 3*time.Second || client.CheckRedirect == nil {
 		t.Fatalf("explicit timeout not used: %+v", client)
 	}
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok || transport.MaxIdleConns != 16 || transport.MaxIdleConnsPerHost != 3 || transport.IdleConnTimeout != 30*time.Second {
+		t.Fatalf("idle transport bounds = %#v", transport)
+	}
 	origin, _ := url.Parse("https://api.example.com/v1")
 	target, _ := url.Parse("https://other.example.com/v1")
 	if err := client.CheckRedirect(&http.Request{URL: target}, []*http.Request{{URL: origin}}); err == nil {

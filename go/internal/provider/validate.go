@@ -21,16 +21,19 @@ var lookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) 
 }
 
 const (
-	MinTimeoutMS   = 1_000
-	MaxTimeoutMS   = 120_000
-	MinAttempts    = 1
-	MaxAttempts    = 5
-	MaxIDLength    = 64
-	MaxNameLength  = 100
-	MaxModelLength = 200
-	MaxURLBytes    = 2048
-	MaxAPIKeyBytes = 4096
-	MaxRedirects   = 4
+	providerMaxIdleConns        = 16
+	providerMaxIdleConnsPerHost = 3
+	providerIdleConnTimeout     = 30 * time.Second
+	MinTimeoutMS                = 1_000
+	MaxTimeoutMS                = 120_000
+	MinAttempts                 = 1
+	MaxAttempts                 = 5
+	MaxIDLength                 = 64
+	MaxNameLength               = 100
+	MaxModelLength              = 200
+	MaxURLBytes                 = 2048
+	MaxAPIKeyBytes              = 4096
+	MaxRedirects                = 4
 )
 
 // ValidateOptions controls validation behavior that depends on deployment.
@@ -397,6 +400,9 @@ func NewTransport(allowPrivate bool) *http.Transport {
 	// proxy before the resolved provider address is checked by DialContext.
 	transport.Proxy = nil
 	transport.DialContext = safeDialContext(allowPrivate, lookupIPAddr)
+	transport.MaxIdleConns = providerMaxIdleConns
+	transport.MaxIdleConnsPerHost = providerMaxIdleConnsPerHost
+	transport.IdleConnTimeout = providerIdleConnTimeout
 	return transport
 }
 

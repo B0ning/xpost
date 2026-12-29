@@ -144,15 +144,17 @@ type TranslationMetrics struct {
 	Failures       uint64
 	Fallbacks      uint64
 	CooldownSkips  uint64
+	RecoveryProbes uint64
 	FailureClasses map[string]uint64
 }
 
 type translateMetrics struct {
-	attempts      atomic.Uint64
-	successes     atomic.Uint64
-	failures      atomic.Uint64
-	fallbacks     atomic.Uint64
-	cooldownSkips atomic.Uint64
+	attempts       atomic.Uint64
+	successes      atomic.Uint64
+	failures       atomic.Uint64
+	fallbacks      atomic.Uint64
+	cooldownSkips  atomic.Uint64
+	recoveryProbes atomic.Uint64
 
 	mu             sync.Mutex
 	failureByClass map[string]uint64
@@ -183,6 +185,7 @@ func (m *translateMetrics) snapshot() TranslationMetrics {
 		Failures:       m.failures.Load(),
 		Fallbacks:      m.fallbacks.Load(),
 		CooldownSkips:  m.cooldownSkips.Load(),
+		RecoveryProbes: m.recoveryProbes.Load(),
 		FailureClasses: classes,
 	}
 }
@@ -216,11 +219,12 @@ type cooldownEntry struct {
 }
 
 type providerEngine struct {
-	t         *Translator
-	mu        sync.Mutex
-	revision  uint64
-	cooldowns map[string]cooldownEntry
-	metrics   translateMetrics
+	t          *Translator
+	mu         sync.Mutex
+	revision   uint64
+	cooldowns  map[string]cooldownEntry
+	allCooling bool
+	metrics    translateMetrics
 
 	now     func() time.Time
 	sleep   func(context.Context, time.Duration) error
@@ -288,10 +292,15 @@ func (e *providerEngine) order(entries []chainCandidate) []chainCandidate {
 		}
 	}
 	if len(healthy) == 0 {
-		// Every provider is cooling: still try the original order once so a
-		// recovered provider can serve traffic immediately.
+		// Every provider is cooling: make one bounded recovery probe in chain
+		// order, avoiding a synchronized burst across the cooling set.
+		e.allCooling = len(entries) > 0
+		if len(entries) > 1 {
+			return entries[:1]
+		}
 		return entries
 	}
+	e.allCooling = false
 	if len(cooling) > 0 {
 		e.metrics.cooldownSkips.Add(uint64(len(cooling)))
 	}
@@ -304,6 +313,12 @@ func (e *providerEngine) recordSuccess(entry chainCandidate) {
 		delete(e.cooldowns, entry.provider.ID)
 	}
 	e.mu.Unlock()
+}
+
+func (e *providerEngine) allProvidersCooling() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.allCooling
 }
 
 func (e *providerEngine) recordFailure(entry chainCandidate, class string, retryAfter time.Duration, hasRetryAfter bool) {
@@ -672,6 +687,10 @@ func (e *providerEngine) translateSingle(ctx context.Context, value string) (str
 		return "", &AllProvidersFailedError{Summary: sanitize("no enabled providers configured")}
 	}
 	ordered := e.order(entries)
+	if e.allProvidersCooling() && len(ordered) > 0 {
+		e.metrics.recoveryProbes.Add(1)
+		logging.Debug(ctx, "translate recovery probe", "provider_id", ordered[0].provider.ID, "provider_revision", ordered[0].providerRevision, "recovery_probe", true)
+	}
 	runs := make([]providerRunSummary, 0, len(ordered))
 	for index, entry := range ordered {
 		if err := ctx.Err(); err != nil {

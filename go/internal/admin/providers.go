@@ -18,6 +18,7 @@ import (
 
 	"xpost/internal/logging"
 	"xpost/internal/provider"
+	"xpost/internal/translate"
 )
 
 type updateProvidersRequest struct {
@@ -690,8 +691,12 @@ func (h *Handler) runProviderTest(parent context.Context, snapshot *provider.Sna
 		return result
 	}
 	var parsed chatCompletionResponse
-	if err := json.Unmarshal(body, &parsed); err != nil || len(parsed.Choices) == 0 ||
-		strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
+	if err := json.Unmarshal(body, &parsed); err != nil || len(parsed.Choices) == 0 {
+		result.Code, result.Category = "PROVIDER_TEST_FAILED", "invalid_response"
+		return result
+	}
+	output := strings.TrimSpace(parsed.Choices[0].Message.Content)
+	if err := translate.ValidateProviderOutput(text, output); err != nil {
 		result.Code, result.Category = "PROVIDER_TEST_FAILED", "invalid_response"
 		return result
 	}

@@ -27,12 +27,30 @@ go test -race ./internal/provider ./internal/translate ./internal/admin ./intern
 
 第一次 race 调用未进入编译：进程继承的 `TMP/TEMP` 指向已删除的 `goal-trace` 临时目录；改为当前 goal-admin `.local/go-tmp` 后 race 全绿。
 
-## 未在本 checkpoint 实现或未独立验收
+## 当前边界与未解决项
 
-- **#172**：Admin 单体探测尚未完全复用生产 `translate` output validator；现有分类/限时测试仍在基线。
-- **#173/#174/#175**：基线已有术语/URL/不可信 source 保护；本 checkpoint 未扩大语言语料或 Markdown 结构契约。
-- **#193**：冷却恢复探测与独立探测配额未新增。
-- **#219/#220/#221**：Admin 私有 operation ID、探测 mode UI 展示、ProviderStore 启动/保存阶段事件未新增；避免提交未验证的管理协议改动。
-- **#165/#215**：翻译缓存字节预算和 cache/join/stale 诊断未新增。
-- **#162**：连接复用已完成，idle pool 数值预算未单独固定。
+- **#172**：已共享 `translate.ValidateProviderOutput`；Admin response 分类和独立状态回归通过。
+- **#173/#174/#175**：已覆盖术语重复/虚构拒绝、代码结构保护占位符和日文汉字/中文元数据语料。
+- **#193**：已限制全冷却为单个有界 recovery probe，并暴露固定计数。
+- **#219/#220/#221**：已增加 Admin operation start/finish、私有编号 UI 和 ProviderStore bootstrap/load/save 固定阶段事件。
+- **#165/#215**：已增加 2 MiB 翻译缓存字节上限、`CacheStats` 以及 hit/join 诊断字段；stale 仍由现有 revision 清理路径表示。
+- **#162**：Translator 复用 HTTP client/Transport，并固定 `MaxIdleConns=16`、`MaxIdleConnsPerHost=3`、`IdleConnTimeout=30s`；取消、redirect 和 DNS/IP 策略保持。
 - #203 私有查询平台验收、#204 网页联通、部署和 issue 状态不在本工作树处理。
+
+## 后续 checkpoint 工作树内补充
+
+在提交 `6a5cdd0f9d2dccf7f08a303f63cbbeb4f86f5079` 之后，本工作树又补齐并验证：
+
+- #172：`admin` 单 Provider 解析结果现在调用 `translate.ValidateProviderOutput`，共享空输出、prompt echo、术语和中文输出判定。
+- #173/#174/#175：严格保护 inline code/fenced code；新增 `XPOST_PROTECTED_n` 占位符按序恢复，重复/重排/缺失均拒绝；增加日文汉字标题与中文元数据语料。
+- #193：全 Provider 冷却时只发一个有界 recovery probe，并记录 `RecoveryProbes`；不创建队列。
+- #219/#220：Admin 每个请求发 server-owned `X-Admin-Operation-ID`，结构化记录 start/finish；页面显示失败响应中的私有操作编号。
+- #221：ProviderStore bootstrap/load/save 成功阶段记录固定 `provider_store` event/stage/source/revision 字段，凭据、路径和正文不进入日志。
+- #165/#215：翻译缓存暴露有界 `CacheStats`（entries/bytes/hits/misses/evictions），使用 2 MiB 字节上限并记录 hit/join；revision 清空缓存字节计数。
+
+补充检查通过：
+
+```text
+node --check public/admin/providers.js
+go test -race ./internal/provider ./internal/translate ./internal/admin ./internal/logging ./internal/clientip
+```
