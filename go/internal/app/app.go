@@ -39,8 +39,8 @@ import (
 )
 
 const (
-	cardTTL       = 30 * time.Minute
-	failureTTL    = 5 * time.Minute
+	cardTTL    = 30 * time.Minute
+	failureTTL = 5 * time.Minute
 	// Card caches are bounded by both entry count and total image bytes.
 	// Uploads are capped at 8 MiB each, so the byte ceiling is the tighter
 	// bound for large web cards; generated cards and covers stay much smaller.

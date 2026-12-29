@@ -25,7 +25,8 @@ func fixtureRenderer(t *testing.T) (*Renderer, string) {
 	medium, semibold := fontPaths(t)
 	r := New(Config{
 		FontFile: medium, SemiboldFile: semibold,
-		Client: client, AllowedHosts: map[string]struct{}{"127.0.0.1": {}, "i.ytimg.com": {}},
+		Client:       testutil.MediaClient(server, testutil.MediaHost, "i.ytimg.com"),
+		AllowedHosts: map[string]struct{}{testutil.MediaHost: {}, "i.ytimg.com": {}},
 	})
 	if err := r.Ready(); err != nil {
 		t.Skipf("font asset not available: %v", err)

@@ -16,6 +16,7 @@ import (
 
 	"xpost/internal/model"
 	"xpost/internal/telegram"
+	"xpost/internal/testutil"
 )
 
 func bombPNGHeader(width, height uint32) []byte {
