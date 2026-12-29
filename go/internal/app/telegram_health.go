@@ -51,7 +51,7 @@ func (s *server) telegramHealth() map[string]subsystemHealth {
 }
 
 func (s *server) monitorTelegram(ctx context.Context) {
-	s.configureTelegram(ctx, s.telegram)
+	s.configureTelegramContext(ctx, s.telegram)
 	ticker := time.NewTicker(telegramHealthInterval)
 	defer ticker.Stop()
 	for {

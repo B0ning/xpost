@@ -91,7 +91,12 @@ func (q *updateQueue) submit(update map[string]any) bool {
 	}
 }
 
-func (q *updateQueue) depth() int { return len(q.ch) }
+func (q *updateQueue) depth() int {
+	if q == nil {
+		return 0
+	}
+	return len(q.ch)
+}
 
 // handleUpdate runs one update with a deadline and panic guard. It is
 // synchronous so a bounded worker owns the whole job.

@@ -59,6 +59,9 @@ func cardBelongsTo(key, id string) bool {
 }
 
 func (s *server) syncCardRevisionLocked() {
+	if s.cfg.Tweets == nil {
+		return
+	}
 	t := s.cfg.Tweets.Translator()
 	if t == nil {
 		return

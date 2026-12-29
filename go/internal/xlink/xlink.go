@@ -25,7 +25,7 @@ type Target struct {
 
 var (
 	bareID      = regexp.MustCompile(`^[0-9]{5,20}$`)
-	statusPath  = regexp.MustCompile(`(?i)^/(?:(i/web|[a-z0-9_]{1,20})/)?status/([0-9]{1,20})(?:/(?:photo|video)/[1-9][0-9]*)?/?$`)
+	statusPath  = regexp.MustCompile(`(?i)^/(?:(i/web|[a-z0-9_-]{1,20})/)?status/([0-9]{1,20})(?:/(?:photo|video)/[1-9][0-9]*)?/?$`)
 	articlePath = regexp.MustCompile(`(?i)^/i/article/([0-9]{5,20})/?$`)
 )
 

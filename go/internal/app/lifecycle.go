@@ -19,13 +19,14 @@ type lifecycle struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	work     sync.WaitGroup
-	done     chan struct{}
-	abort    sync.Once
+	done            chan struct{}
+	admissionClosed chan struct{}
+	abort           sync.Once
 }
 
 func newLifecycle() *lifecycle {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &lifecycle{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	return &lifecycle{ctx: ctx, cancel: cancel, done: make(chan struct{}), admissionClosed: make(chan struct{})}
 }
 
 func (s *server) admitBackground(parent context.Context) (context.Context, func(), bool) {
@@ -70,11 +71,7 @@ func (s *server) StopAdmission() {
 		return
 	}
 	life.stopping = true
-	for _, q := range s.updateQueues() {
-		if q != nil {
-			q.stop()
-		}
-	}
+	close(life.admissionClosed)
 	go func() {
 		life.work.Wait()
 		life.cancel()
