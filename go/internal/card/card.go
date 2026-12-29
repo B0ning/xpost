@@ -3,7 +3,6 @@ package card
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -32,6 +31,7 @@ import (
 
 	"xpost/internal/imageutil"
 	"xpost/internal/logging"
+	"xpost/internal/mediahttp"
 	"xpost/internal/model"
 	"xpost/internal/textutil"
 	"xpost/internal/trace"
@@ -143,15 +143,6 @@ var (
 	panelColor = color.RGBA{22, 24, 28, 255}
 )
 
-var defaultMediaHosts = map[string]struct{}{
-	"pbs.twimg.com":   {},
-	"abs.twimg.com":   {},
-	"video.twimg.com": {},
-	"ton.twimg.com":   {},
-	"twimg.com":       {},
-	"i.ytimg.com":     {},
-}
-
 type Config struct {
 	FontFile     string
 	SemiboldFile string
@@ -185,7 +176,8 @@ type faceKey struct {
 }
 
 type Renderer struct {
-	cfg Config
+	cfg         Config
+	mediaPolicy mediahttp.Policy
 
 	mu     sync.Mutex
 	parsed map[string]*opentype.Font
@@ -207,25 +199,13 @@ func New(cfg Config) *Renderer {
 	if cfg.SemiboldFile == "" {
 		cfg.SemiboldFile = filepath.Join("..", "assets", "fonts", "PingFangSC-Semibold.ttf")
 	}
-	if len(cfg.AllowedHosts) == 0 {
-		cfg.AllowedHosts = defaultMediaHosts
-	}
 	if cfg.FetchConcurrency <= 0 {
 		cfg.FetchConcurrency = 4
 	}
-	if cfg.Client == nil {
-		cfg.Client = &http.Client{
-			Timeout: 8 * time.Second,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 4 || req.URL.Scheme != "https" || !mediaHostAllowed(cfg.AllowedHosts, req.URL.Hostname()) {
-					return fmt.Errorf("media redirect not allowed")
-				}
-				return nil
-			},
-		}
-	}
+	policy := mediahttp.New(cfg.AllowedHosts)
+	cfg.Client = policy.Client(cfg.Client, 8*time.Second)
 	return &Renderer{
-		cfg: cfg, parsed: map[string]*opentype.Font{}, faces: map[faceKey]font.Face{},
+		cfg: cfg, mediaPolicy: policy, parsed: map[string]*opentype.Font{}, faces: map[faceKey]font.Face{},
 		fetchSlots: make(chan struct{}, cfg.FetchConcurrency),
 		failUntil:  map[string]time.Time{},
 	}
@@ -2442,12 +2422,12 @@ func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize b
 		return nil
 	}
 	parsed, err := url.Parse(target)
-	host := ""
-	if err == nil {
-		host = parsed.Hostname()
+	if err != nil || !r.mediaPolicy.Allows(parsed) {
+		logging.Debug(ctx, "media fetch skipped", "reason", "destination not allowed")
+		return nil
 	}
 	if r.recentlyFailed(target) {
-		logging.Debug(ctx, "media fetch skipped", "host", host, "reason", "recent failure")
+		logging.Debug(ctx, "media fetch skipped", "reason", "recent failure")
 		return nil
 	}
 	if r.fetchSlots != nil {
@@ -2461,13 +2441,9 @@ func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize b
 	if ctx.Err() != nil {
 		return nil
 	}
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || !r.allowedHost(parsed.Hostname()) {
-		logging.Debug(ctx, "media fetch skipped", "host", host, "reason", "host not allowed")
-		return nil
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		logging.Debug(ctx, "media fetch skipped", "host", host, "reason", "invalid request", "err", err)
+		logging.Debug(ctx, "media fetch skipped", "reason", "invalid request")
 		return nil
 	}
 	req.Header.Set("user-agent", "XPost-Go/0.1")
@@ -2478,18 +2454,13 @@ func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize b
 		if ctx.Err() == nil {
 			r.rememberFailure(target)
 		}
-		logging.Debug(ctx, "media fetch failed", "host", host, "reason", "transport", "err", transportErr(err))
+		logging.Debug(ctx, "media fetch failed", "reason", "transport")
 		return nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		r.rememberFailure(target)
-		logging.Debug(ctx, "media fetch failed", "host", host, "reason", "status", "status", resp.StatusCode)
-		return nil
-	}
-	if resp.Request != nil && !r.allowedHost(resp.Request.URL.Hostname()) {
-		r.rememberFailure(target)
-		logging.Debug(ctx, "media fetch failed", "host", host, "reason", "redirect host not allowed")
+		logging.Debug(ctx, "media fetch failed", "reason", "status", "status", resp.StatusCode)
 		return nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxImage+1))
@@ -2497,7 +2468,7 @@ func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize b
 		if ctx.Err() == nil {
 			r.rememberFailure(target)
 		}
-		logging.Debug(ctx, "media fetch failed", "host", host, "reason", "read", "err", err)
+		logging.Debug(ctx, "media fetch failed", "reason", "read")
 		return nil
 	}
 	if ctx.Err() != nil {
@@ -2505,12 +2476,12 @@ func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize b
 	}
 	r.clearFailure(target)
 	if _, _, err := imageutil.CheckBytes(body); err != nil {
-		logging.Debug(ctx, "media fetch failed", "host", host, "reason", "decode_limits", "err", err)
+		logging.Debug(ctx, "media fetch failed", "reason", "decode_limits")
 		return nil
 	}
 	img, _, err := image.Decode(bytes.NewReader(body))
 	if err != nil {
-		logging.Debug(ctx, "media fetch failed", "host", host, "reason", "decode", "err", err)
+		logging.Debug(ctx, "media fetch failed", "reason", "decode")
 		return nil
 	}
 	if ctx.Err() != nil {
@@ -2525,16 +2496,6 @@ func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize b
 		return dst
 	}
 	return img
-}
-
-// transportErr strips the request URL from a transport error: a media URL is
-// only ever logged by host.
-func transportErr(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.Err != nil {
-		return urlErr.Err
-	}
-	return err
 }
 
 // recentlyFailed stops repeated dials to an unreachable host: without it every
@@ -2569,23 +2530,6 @@ func (r *Renderer) clearFailure(target string) {
 	r.failMu.Lock()
 	delete(r.failUntil, target)
 	r.failMu.Unlock()
-}
-
-func (r *Renderer) allowedHost(host string) bool {
-	return mediaHostAllowed(r.cfg.AllowedHosts, host)
-}
-
-func mediaHostAllowed(hosts map[string]struct{}, host string) bool {
-	host = strings.ToLower(host)
-	if _, ok := hosts[host]; ok {
-		return true
-	}
-	for allowed := range hosts {
-		if strings.HasSuffix(host, "."+allowed) {
-			return true
-		}
-	}
-	return false
 }
 
 func fitImage(img image.Image, w, h float64) image.Image {

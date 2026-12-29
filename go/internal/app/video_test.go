@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"xpost/internal/testutil"
 )
 
 func TestConfigFromEnvSeparatesStreamingVideoClient(t *testing.T) {
@@ -51,16 +53,16 @@ func TestVideoProxyStreamsBodyPastUpstreamTimeout(t *testing.T) {
 	}))
 	defer upstreamServer.Close()
 
-	slowClient := *upstreamServer.Client()
+	slowClient := *testutil.MediaClient(upstreamServer, testutil.MediaHost)
 	slowClient.Timeout = upstreamTimeout
 	srv := httptest.NewServer(New(Config{
 		StartedAt:      time.Now(),
-		AllowedHosts:   map[string]struct{}{"127.0.0.1": {}},
+		AllowedHosts:   map[string]struct{}{testutil.MediaHost: {}},
 		UpstreamClient: &slowClient,
 	}))
 	defer srv.Close()
 
-	videoURL := upstreamServer.URL + "/slow.mp4"
+	videoURL := testutil.MediaOrigin + "/slow.mp4"
 	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get(srv.URL + "/api/video?u=" + url.QueryEscape(videoURL))
 	if err != nil {
 		t.Fatal(err)
@@ -93,8 +95,8 @@ func TestHLSAdmissionRejectsWhenFullAndReleases(t *testing.T) {
 	defer upstream.Close()
 	srv := httptest.NewServer(New(Config{
 		StartedAt:      time.Now(),
-		AllowedHosts:   map[string]struct{}{"127.0.0.1": {}},
-		UpstreamClient: upstream.Client(),
+		AllowedHosts:   map[string]struct{}{testutil.MediaHost: {}},
+		UpstreamClient: testutil.MediaClient(upstream, testutil.MediaHost),
 	}))
 	defer srv.Close()
 	// Registered after the servers so a failed assertion unblocks the handlers
@@ -102,7 +104,7 @@ func TestHLSAdmissionRejectsWhenFullAndReleases(t *testing.T) {
 	defer releaseAll()
 
 	client := &http.Client{Timeout: 3 * time.Second}
-	target := url.QueryEscape(upstream.URL + "/master.m3u8")
+	target := url.QueryEscape(testutil.MediaOrigin + "/master.m3u8")
 	endpointURL := srv.URL + "/api/hls?u=" + target
 	results := make(chan int, videoSlots)
 	var requests sync.WaitGroup
@@ -182,11 +184,11 @@ func TestVideoProxyForwardsRange206(t *testing.T) {
 
 	srv := httptest.NewServer(New(Config{
 		StartedAt:      time.Now(),
-		AllowedHosts:   map[string]struct{}{"127.0.0.1": {}},
-		UpstreamClient: upstreamServer.Client(),
+		AllowedHosts:   map[string]struct{}{testutil.MediaHost: {}},
+		UpstreamClient: testutil.MediaClient(upstreamServer, testutil.MediaHost),
 	}))
 	defer srv.Close()
-	videoURL := upstreamServer.URL + "/clip.mp4"
+	videoURL := testutil.MediaOrigin + "/clip.mp4"
 	proxyURL := srv.URL + "/api/video?u=" + url.QueryEscape(videoURL)
 
 	req, err := http.NewRequest(http.MethodGet, proxyURL, nil)
@@ -246,14 +248,14 @@ func TestVideoProxyCancelsUpstreamOnClientCancel(t *testing.T) {
 
 	srv := httptest.NewServer(New(Config{
 		StartedAt:      time.Now(),
-		AllowedHosts:   map[string]struct{}{"127.0.0.1": {}},
-		UpstreamClient: upstreamServer.Client(),
+		AllowedHosts:   map[string]struct{}{testutil.MediaHost: {}},
+		UpstreamClient: testutil.MediaClient(upstreamServer, testutil.MediaHost),
 	}))
 	defer srv.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	videoURL := upstreamServer.URL + "/hang.mp4"
+	videoURL := testutil.MediaOrigin + "/hang.mp4"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		srv.URL+"/api/video?u="+url.QueryEscape(videoURL), nil)
 	if err != nil {

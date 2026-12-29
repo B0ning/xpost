@@ -16,6 +16,7 @@ import (
 
 	"xpost/internal/model"
 	"xpost/internal/telegram"
+	"xpost/internal/testutil"
 )
 
 func bombPNGHeader(width, height uint32) []byte {
@@ -153,11 +154,11 @@ func TestVideoContentTypeWhitelistAndNosniff(t *testing.T) {
 	defer upstream.Close()
 	srv := httptest.NewServer(New(Config{
 		StartedAt:      time.Now(),
-		AllowedHosts:   map[string]struct{}{"127.0.0.1": {}},
-		UpstreamClient: upstream.Client(),
+		AllowedHosts:   map[string]struct{}{testutil.MediaHost: {}},
+		UpstreamClient: testutil.MediaClient(upstream, testutil.MediaHost),
 	}))
 	defer srv.Close()
-	bad := srv.URL + "/api/video?u=" + url.QueryEscape(upstream.URL+"/bad.mp4")
+	bad := srv.URL + "/api/video?u=" + url.QueryEscape(testutil.MediaOrigin+"/bad.mp4")
 	resp, err := http.Get(bad)
 	if err != nil {
 		t.Fatal(err)
@@ -166,7 +167,7 @@ func TestVideoContentTypeWhitelistAndNosniff(t *testing.T) {
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("non-video content-type status = %d", resp.StatusCode)
 	}
-	good := srv.URL + "/api/video?u=" + url.QueryEscape(upstream.URL+"/good.mp4")
+	good := srv.URL + "/api/video?u=" + url.QueryEscape(testutil.MediaOrigin+"/good.mp4")
 	resp, err = http.Get(good)
 	if err != nil {
 		t.Fatal(err)

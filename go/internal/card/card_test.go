@@ -21,6 +21,7 @@ import (
 
 	"xpost/internal/model"
 	"xpost/internal/service"
+	"xpost/internal/testutil"
 )
 
 func fontPaths(t *testing.T) (string, string) {
@@ -669,15 +670,15 @@ func TestMultiGIFCardSkipsGIFDownloads(t *testing.T) {
 	defer upstream.Close()
 	medium, semibold := fontPaths(t)
 	r := New(Config{
-		FontFile: medium, SemiboldFile: semibold, Client: upstream.Client(),
-		AllowedHosts: map[string]struct{}{"127.0.0.1": {}},
+		FontFile: medium, SemiboldFile: semibold, Client: testutil.MediaClient(upstream, testutil.MediaHost),
+		AllowedHosts: map[string]struct{}{testutil.MediaHost: {}},
 	})
 	if err := r.Ready(); err != nil {
 		t.Skipf("font asset not available: %v", err)
 	}
 	tweet := &model.Tweet{ID: "2134124679422193754", Text: "gifs", Author: model.Author{Name: "Alice", ScreenName: "alice"}}
 	for index := range 4 {
-		target := upstream.URL + "/gif/" + strconv.Itoa(index)
+		target := testutil.MediaOrigin + "/gif/" + strconv.Itoa(index)
 		tweet.Media = append(tweet.Media, model.Media{
 			Type: "gif", URL: target, Thumb: target, Width: 480, Height: 480,
 		})
@@ -891,11 +892,11 @@ func TestStandalonePhotoRowPixelsAndDownloads(t *testing.T) {
 	}))
 	defer upstream.Close()
 	medium, semibold := fontPaths(t)
-	r := New(Config{FontFile: medium, SemiboldFile: semibold, Client: upstream.Client(), AllowedHosts: map[string]struct{}{"127.0.0.1": {}}})
+	r := New(Config{FontFile: medium, SemiboldFile: semibold, Client: testutil.MediaClient(upstream, testutil.MediaHost), AllowedHosts: map[string]struct{}{testutil.MediaHost: {}}})
 	photoMedia := func(i int) model.Media {
 		return model.Media{
-			Type: "photo", URL: upstream.URL + "/original/" + strconv.Itoa(i) + "?name=orig",
-			Thumb: upstream.URL + "/thumb/" + strconv.Itoa(i), Width: 99, Height: 99,
+			Type: "photo", URL: testutil.MediaOrigin + "/original/" + strconv.Itoa(i) + "?name=orig",
+			Thumb: testutil.MediaOrigin + "/thumb/" + strconv.Itoa(i), Width: 99, Height: 99,
 		}
 	}
 	tweet := &model.Tweet{ID: "1", Text: "caption", Author: model.Author{Name: "Alice"}, Replies: 22}
@@ -1116,14 +1117,14 @@ func TestOmittedHintUsesPanelGap(t *testing.T) {
 	defer server.Close()
 	medium, semibold := fontPaths(t)
 	r := New(Config{
-		FontFile: medium, SemiboldFile: semibold, Client: server.Client(),
-		AllowedHosts: map[string]struct{}{"127.0.0.1": {}},
+		FontFile: medium, SemiboldFile: semibold, Client: testutil.MediaClient(server, testutil.MediaHost),
+		AllowedHosts: map[string]struct{}{testutil.MediaHost: {}},
 	})
 	if err := r.Ready(); err != nil {
 		t.Skipf("font asset not available: %v", err)
 	}
-	photoMedia := model.Media{Type: "photo", URL: server.URL + "/photo.png", Width: 100, Height: 100}
-	gifMedia := model.Media{Type: "gif", URL: server.URL + "/gif.jpg", Width: 100, Height: 100}
+	photoMedia := model.Media{Type: "photo", URL: testutil.MediaOrigin + "/photo.png", Width: 100, Height: 100}
+	gifMedia := model.Media{Type: "gif", URL: testutil.MediaOrigin + "/gif.jpg", Width: 100, Height: 100}
 	tweet := &model.Tweet{
 		ID: "1", URL: "https://x.com/a/status/1", Author: model.Author{Name: "A", ScreenName: "a"},
 		Media: []model.Media{photoMedia, gifMedia, gifMedia},
@@ -1271,17 +1272,17 @@ func TestStandaloneZeroTextPhotoCardRespectsPNGBudget(t *testing.T) {
 			defer server.Close()
 			medium, semibold := fontPaths(t)
 			r := New(Config{
-				FontFile: medium, SemiboldFile: semibold, Client: server.Client(),
-				AllowedHosts: map[string]struct{}{"127.0.0.1": {}},
+				FontFile: medium, SemiboldFile: semibold, Client: testutil.MediaClient(server, testutil.MediaHost),
+				AllowedHosts: map[string]struct{}{testutil.MediaHost: {}},
 			})
 			if err := r.Ready(); err != nil {
 				t.Skip(err)
 			}
-			photoURL := server.URL + "/photo.png"
+			photoURL := testutil.MediaOrigin + "/photo.png"
 			tweet := &model.Tweet{
 				ID: "2133767368656", URL: "https://x.com/Fuzzy_Crunch/status/2133767368656",
 				Standalone: true,
-				Author:     model.Author{Name: "MyGOdeth", ScreenName: "Fuzzy_Crunch", Avatar: server.URL + "/avatar.png"},
+				Author:     model.Author{Name: "MyGOdeth", ScreenName: "Fuzzy_Crunch", Avatar: testutil.MediaOrigin + "/avatar.png"},
 				Media:      []model.Media{{Type: "photo", URL: photoURL, Thumb: photoURL, Width: 720, Height: 1052}},
 			}
 			data, err := r.RenderWithOptions(context.Background(), tweet, tweet.URL, RenderOptions{
@@ -1518,7 +1519,7 @@ func TestCardFetchesLinkThumbnailFromOwnSlot(t *testing.T) {
 	defer server.Close()
 	r := New(Config{
 		FontFile: medium, SemiboldFile: semibold,
-		Client: server.Client(), AllowedHosts: map[string]struct{}{"127.0.0.1": {}},
+		Client: testutil.MediaClient(server, testutil.MediaHost), AllowedHosts: map[string]struct{}{testutil.MediaHost: {}},
 	})
 	if err := r.Ready(); err != nil {
 		t.Skip(err)
@@ -1526,7 +1527,7 @@ func TestCardFetchesLinkThumbnailFromOwnSlot(t *testing.T) {
 	tweet := &model.Tweet{
 		ID: "1", Author: model.Author{Name: "A", ScreenName: "a"}, Text: "body",
 		LinkCard: &model.LinkCard{
-			URL: "https://note.com/x", Domain: "note.com", Title: "T", Image: server.URL + "/thumb.png",
+			URL: "https://note.com/x", Domain: "note.com", Title: "T", Image: testutil.MediaOrigin + "/thumb.png",
 		},
 	}
 	nodes := flatten(tweet)

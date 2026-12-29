@@ -84,6 +84,12 @@ func (s *server) logHTTP(r *http.Request, rec *statusRecorder, stage, route stri
 	status, code := rec.status, rec.errorCode
 	outcome, level := rec.outcome, slog.LevelInfo
 	switch {
+	case rec.media && rec.mediaDelivery.result == "canceled":
+		outcome, code, level = "canceled", "REQUEST_CANCELED", slog.LevelWarn
+	case rec.media && !returned && status >= 200 && status < 300 && rec.mediaDelivery.abortCode() != "":
+		outcome, code, level = rec.mediaDelivery.result, rec.mediaDelivery.abortCode(), slog.LevelWarn
+	case rec.media && returned && rec.mediaDelivery.result == "headers_only" && rec.mediaDelivery.attempts == 1:
+		outcome, level = "responded", slog.LevelDebug
 	case !returned:
 		outcome, code, level = "delivery_unknown", "HANDLER_ABORTED", slog.LevelError
 	case rec.writeFailed:
@@ -118,6 +124,16 @@ func (s *server) logHTTP(r *http.Request, rec *statusRecorder, stage, route stri
 		method = "OTHER"
 	}
 	attrs := []slog.Attr{slog.String("path", route), slog.String("method", method), slog.Int("status", status), slog.String("build", s.cfg.Build)}
+if rec.media {
+		media := rec.mediaDelivery
+		result := media.result
+		if result == "" || outcome == "delivery_unknown" {
+			result = "delivery_unknown"
+		}
+		attrs = append(attrs, slog.String("media_result", result), slog.Bool("media_admitted", media.admitted),
+			slog.Int("media_attempts", media.attempts), slog.Bool("media_fallback", media.fallback),
+			slog.Int("upstream_status", media.upstreamStatus), slog.Int64("media_bytes", media.bytes))
+	}
 	if rec.mediaLink != "" {
 		attrs = append(attrs, slog.String("media_link", rec.mediaLink))
 		if rec.parentTraceID != "" {
@@ -169,7 +185,9 @@ type statusRecorder struct {
 	public      bool
 	errorCode   string
 	outcome     string
-	writeFailed   bool
+writeFailed   bool
+	media         bool
+	mediaDelivery
 	parentTraceID string
 	mediaLink     string
 }
