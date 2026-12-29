@@ -720,7 +720,7 @@ func TestProviderTestDraftFieldsForUnsavedAndSavedProviders(t *testing.T) {
 		before := readModelsStoreState(t, store)
 		server, client, csrf, _ := setupModelsServer(t, store, Config{})
 
-		body := jsonBody(t, map[string]any{"base_url": newUpstream.server.URL + "/v1"})
+		body := jsonBody(t, map[string]any{"base_url": newUpstream.server.URL + "/v1", "api_key": savedKey})
 		response := doRequest(t, client, http.MethodPost,
 			server.URL+"/admin/api/providers/p1/test", body, adminHeaders(server.URL, csrf))
 		if response.Status != http.StatusOK {

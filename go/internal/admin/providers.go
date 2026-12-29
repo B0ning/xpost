@@ -446,6 +446,7 @@ func (h *Handler) resolveDraftProvider(ctx context.Context, w http.ResponseWrite
 		}
 	}
 	where := providerProblemWhere(snapshot, id)
+	previous := item
 	var problems []string
 
 	if draft.BaseURL != nil {
@@ -459,15 +460,15 @@ func (h *Handler) resolveDraftProvider(ctx context.Context, w http.ResponseWrite
 		item.BaseURL = strings.TrimSpace(item.BaseURL)
 	}
 
-	if draft.APIKey != nil {
-		key := strings.TrimSpace(*draft.APIKey)
-		if len(key) > provider.MaxAPIKeyBytes {
-			problems = append(problems, providerFieldProblem(where, "api_key", "must be at most 4096 bytes"))
-		} else if hasControl(key) {
-			problems = append(problems, providerFieldProblem(where, "api_key", "must not contain control characters"))
-		} else {
-			item.APIKey = key
-		}
+	key, keyErr := provider.ResolveAPIKey(previous, item.BaseURL, draft.APIKey)
+	if keyErr != nil {
+		problems = append(problems, providerFieldProblem(where, "api_key", keyErr.Error()))
+	} else if len(key) > provider.MaxAPIKeyBytes {
+		problems = append(problems, providerFieldProblem(where, "api_key", "must be at most 4096 bytes"))
+	} else if hasControl(key) {
+		problems = append(problems, providerFieldProblem(where, "api_key", "must not contain control characters"))
+	} else {
+		item.APIKey = key
 	}
 
 	if draft.TimeoutMS != nil {

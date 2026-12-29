@@ -105,6 +105,18 @@ func FromRequest(r *http.Request, trusted []*net.IPNet) string {
 	return hops[0].String()
 }
 
+// TrustedPeer reports whether the socket peer is in the configured trusted
+// proxy ranges. An empty configuration trusts loopback only.
+func TrustedPeer(r *http.Request, trusted []*net.IPNet) bool {
+	if r == nil {
+		return false
+	}
+	if len(trusted) == 0 {
+		trusted = DefaultTrustedProxies()
+	}
+	return isTrusted(remoteIP(r.RemoteAddr), trusted)
+}
+
 func remoteIP(remoteAddr string) net.IP {
 	value := strings.TrimSpace(remoteAddr)
 	if value == "" {

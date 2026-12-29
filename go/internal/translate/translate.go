@@ -58,6 +58,8 @@ type Translator struct {
 	fixedSnapshot *provider.Snapshot
 	engine        *providerEngine
 	legacy        chainCandidate
+	clientMu      sync.Mutex
+	clients       map[bool]*http.Client
 }
 
 type call struct {
@@ -72,7 +74,7 @@ func New(cfg Config) *Translator {
 	logging.AddSecret(cfg.Key)
 	t := &Translator{
 		cfg: cfg, cache: make(map[string]string), pending: make(map[string]*call),
-		providers: cfg.Providers, legacy: legacyChainCandidate(cfg),
+		providers: cfg.Providers, legacy: legacyChainCandidate(cfg), clients: make(map[bool]*http.Client),
 	}
 	var revision uint64
 	if cfg.Providers != nil {
@@ -318,45 +320,36 @@ func (t *Translator) chat(parent context.Context, text string, explicit bool) (s
 }
 
 func (t *Translator) httpClient(entry chainCandidate) *http.Client {
-	if entry.legacy {
-		allowPrivate := provider.AllowPrivateFromEnv()
-		if t.cfg.Client != nil {
-			client := *t.cfg.Client
-			client.CheckRedirect = provider.CheckRedirect(allowPrivate)
-			if client.Transport == nil || client.Transport == http.DefaultTransport {
-				client.Transport = provider.NewTransport(allowPrivate)
-			} else if transport, ok := client.Transport.(*http.Transport); ok {
-				// Preserve injected test transport settings (for example TLS), but
-				// ignore environment proxy configuration on HTTP transports.
-				transport = transport.Clone()
-				transport.Proxy = nil
-				client.Transport = transport
-			}
-			return &client
-		}
-		return &http.Client{
-			CheckRedirect: provider.CheckRedirect(allowPrivate),
-			Transport:     provider.NewTransport(allowPrivate),
-		}
-	}
 	allowPrivate := false
-	if t.fixedSnapshot != nil {
+	if entry.legacy {
+		allowPrivate = provider.AllowPrivateFromEnv()
+	} else if t.fixedSnapshot != nil {
 		allowPrivate = t.fixedSnapshot.AllowPrivateBase()
 	} else if t.providers != nil {
 		if snap := t.providers.Snapshot(); snap != nil {
 			allowPrivate = snap.AllowPrivateBase()
 		}
 	}
-	if t.cfg.Client != nil {
-		client := *t.cfg.Client
-		client.Timeout = 0
-		client.CheckRedirect = provider.CheckRedirect(allowPrivate)
-		return &client
+	t.clientMu.Lock()
+	defer t.clientMu.Unlock()
+	if t.clients == nil {
+		t.clients = make(map[bool]*http.Client)
 	}
-	return &http.Client{
-		CheckRedirect: provider.CheckRedirect(allowPrivate),
-		Transport:     provider.NewTransport(allowPrivate),
+	if client := t.clients[allowPrivate]; client != nil {
+		return client
 	}
+	client := &http.Client{CheckRedirect: provider.CheckRedirect(allowPrivate)}
+	if t.cfg.Client == nil || t.cfg.Client.Transport == nil || t.cfg.Client.Transport == http.DefaultTransport {
+		client.Transport = provider.NewTransport(allowPrivate)
+	} else if transport, ok := t.cfg.Client.Transport.(*http.Transport); ok {
+		clone := transport.Clone()
+		clone.Proxy = nil
+		client.Transport = clone
+	} else {
+		client.Transport = t.cfg.Client.Transport
+	}
+	t.clients[allowPrivate] = client
+	return client
 }
 
 func (t *Translator) chatProvider(ctx context.Context, entry chainCandidate, text string, explicit bool) (string, error) {

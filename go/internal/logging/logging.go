@@ -149,8 +149,11 @@ func (h handler) handle(ctx context.Context, record slog.Record, event *Event) e
 	if id, _ := ctx.Value(operationIDKey{}).(string); id != "" {
 		out.AddAttrs(slog.String("operation_id", id))
 	}
+	if parent, _ := ctx.Value(parentTraceIDKey{}).(string); parent != "" {
+		out.AddAttrs(slog.String("parent_trace_id", parent))
+	}
 	if event == nil {
-		addBotFields(ctx, &out)
+		addBotFields(ctx, &out, record)
 	}
 	return h.base.Handle(ctx, out)
 }

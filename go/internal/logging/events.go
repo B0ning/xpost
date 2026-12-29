@@ -10,6 +10,12 @@ import (
 
 type requestIDKey struct{}
 type operationIDKey struct{}
+type parentTraceIDKey struct{}
+
+// WithParentTraceID carries only a server-verified short-lived continuation.
+func WithParentTraceID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, parentTraceIDKey{}, id)
+}
 
 // WithRequestID carries a server-issued ID for one inbound request.
 func WithRequestID(ctx context.Context, id string) context.Context {
@@ -100,9 +106,9 @@ func mirror(ctx context.Context, stage, _ string, _ bool) {
 
 // Telegram already supplies stable attempt metadata and emits its own start
 // and finish. Add fields on that record rather than emitting a second copy.
-func addBotFields(ctx context.Context, r *slog.Record) {
-	start := r.Message == "telegram api start"
-	if !start && r.Message != "telegram api finish" {
+func addBotFields(ctx context.Context, r *slog.Record, original slog.Record) {
+	start := original.Message == "telegram api start"
+	if !start && original.Message != "telegram api finish" {
 		return
 	}
 	stage := "bot_finish"
@@ -112,7 +118,7 @@ func addBotFields(ctx context.Context, r *slog.Record) {
 	r.AddAttrs(slog.String("event", "telegram_api"), slog.String("stage", stage), slog.String("trace_retention", trace.Retention(ctx)))
 	var call uint64
 	var code string
-	r.Attrs(func(attr slog.Attr) bool {
+	original.Attrs(func(attr slog.Attr) bool {
 		switch attr.Key {
 		case "call":
 			if attr.Value.Kind() == slog.KindUint64 {
