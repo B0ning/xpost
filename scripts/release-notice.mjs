@@ -85,7 +85,9 @@ export async function telegramReleaseCall(token, method, payload, fetchImpl = gl
   }
   if (!response.ok || data?.ok !== true) {
     const error = new Error(`Telegram ${method}：HTTP ${response.status} 请求未获确认`);
-    error.uncertain = response.status >= 500 || data?.ok !== false;
+    error.rejected = response.status >= 400 && response.status < 500
+      && data?.ok === false && data.error_code === response.status;
+    error.uncertain = !error.rejected;
     throw error;
   }
   return data.result;
@@ -98,8 +100,48 @@ export async function verifyPrivateNoticeRecipient({ token, chat, call = telegra
   }
 }
 
+export async function configureManagedWebhook({ token, base, guestEnabled, guestRequired = false, dropPending, secret, call = telegramReleaseCall }) {
+  let effectiveGuest = Boolean(guestEnabled);
+  if (effectiveGuest && (await call(token, 'getMe', {}))?.supports_guest_queries !== true) {
+    let rejected = false;
+    try {
+      await call(token, 'setMySettings', { supports_guest_queries: true });
+    } catch (error) {
+      if (!error.uncertain) rejected = true;
+    }
+    const supported = (await call(token, 'getMe', {}))?.supports_guest_queries === true;
+    if (!supported && guestRequired) throw new Error('Telegram Guest 能力验收失败');
+    if (!supported) effectiveGuest = false;
+    if (rejected && !supported) effectiveGuest = false;
+  }
+  const allowed = ['message', 'inline_query', 'callback_query', 'chosen_inline_result'];
+  if (effectiveGuest) allowed.push('guest_message');
+  const url = `${base}/tg/webhook`;
+  // A lost write receipt can't prove the secret or queue drop; do not retry or accept based only on getWebhookInfo.
+  await call(token, 'setWebhook', { url, secret_token: secret, allowed_updates: allowed, drop_pending_updates: dropPending });
+  const observed = await call(token, 'getWebhookInfo', {});
+  if (observed?.url !== url || !Array.isArray(observed.allowed_updates)
+    || observed.allowed_updates.length !== allowed.length || allowed.some(item => !observed.allowed_updates.includes(item))) {
+    throw new Error('Telegram webhook 验收失败');
+  }
+  return { guestEnabled: effectiveGuest, webhook: observed };
+}
+
+export function reconcileNoticeReceipt(receipt, { confirmedMessageID, confirmedNotSent } = {}) {
+  if (receipt.status !== 'sending') return receipt;
+  if (confirmedMessageID && confirmedNotSent) throw new Error('请选择确认已发或未发，不能同时指定');
+  if (confirmedMessageID) {
+    const messageID = Number(confirmedMessageID);
+    if (!/^[1-9][0-9]*$/.test(confirmedMessageID) || !Number.isSafeInteger(messageID)) throw new Error('私信消息编号无效');
+    return { ...receipt, status: 'sent', messageID };
+  }
+  if (confirmedNotSent) return { ...receipt, status: 'pending' };
+  throw new Error('上次通知结果未知；核对私信后按文档确认已发送或未发送，避免重复消息');
+}
+
 export async function deliverReleaseNotice({ receipt, save, token, chat, call = telegramReleaseCall }) {
-  if (receipt.status === 'sent') return receipt;
+  if (receipt.recipient !== chat || receipt.botID !== token.split(':', 1)[0]) throw new Error('通知 Bot 或私信目标与回执不一致');
+  if (receipt.status === 'sent' && Number.isSafeInteger(receipt.messageID) && receipt.messageID > 0) return receipt;
   if (receipt.status !== 'pending') throw new Error('上次私信回执未知，核实后再继续以免重复发送');
   // A timeout after Telegram accepted the message is indistinguishable from a
   // failed send. Leave the receipt in an explicit state before the network call.
@@ -110,11 +152,14 @@ export async function deliverReleaseNotice({ receipt, save, token, chat, call = 
       chat_id: chat, text: receipt.message, link_preview_options: { is_disabled: true },
     });
   } catch (error) {
-    if (error.uncertain !== true) save(receipt);
+    if (error.rejected === true) save(receipt);
     throw error;
   }
-  if (!Number.isSafeInteger(result?.message_id) || result.message_id < 1) {
-    throw new Error('Telegram 未返回私信消息编号，需核对后续结果');
+  if (!Number.isSafeInteger(result?.message_id) || result.message_id < 1
+    || result.chat?.type !== 'private' || String(result.chat.id) !== chat) {
+    const error = new Error('Telegram 未返回可核对的私信消息编号，需核对后续结果');
+    error.uncertain = true;
+    throw error;
   }
   const sent = { ...receipt, status: 'sent', messageID: result.message_id };
   save(sent);

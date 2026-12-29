@@ -23,8 +23,8 @@ export function resolveEffectiveBotToken(localToken, existingToken) {
 }
 
 /**
- * Single-writer deployment lock under data/. Any existing lock blocks a second
- * destructive --replace; stale locks are never removed automatically to avoid
+ * Single-writer deployment lock shared by the repository's Git worktrees.
+ * Existing locks are never removed automatically to avoid
  * a race that could steal a live process's replacement lock.
  */
 export function acquireDeployLock(file, { now = Date.now() } = {}) {
@@ -45,7 +45,8 @@ export function acquireDeployLock(file, { now = Date.now() } = {}) {
         holder = JSON.parse(fs.readFileSync(file, 'utf8'));
       }
     } catch { /* missing, corrupt, or concurrently removed lock */ }
-    throw new Error(`已有部署锁（pid=${holder?.pid ?? 'unknown'}，createdAt=${holder?.createdAt ?? 'unknown'}，${file}）；确认没有部署进程后手动清理部署锁`);
+    const pid = Number.isSafeInteger(holder?.pid) ? holder.pid : 'unknown';
+    throw new Error(`已有部署锁（pid=${pid}）；确认没有部署进程后手动清理部署锁`);
   }
 
   const ownerFile = path.join(file, `${ownerId}.json`);
@@ -165,7 +166,8 @@ function isRuntimeFile(filename) {
 export function collectCommittedPackage(repo, commit, include = packageInclude()) {
   if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error('部署提交必须是完整的 Git SHA');
   const git = (args, options = {}) => execFileSync('git', ['-C', repo, ...args], {
-    ...options, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    timeout: 15_000, ...options, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' },
+    stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
   });
   const listing = git(['ls-tree', '-rz', '--long', commit, '--', ...include], { encoding: 'utf8', maxBuffer: 1 << 20 });
   const records = [];
@@ -218,13 +220,13 @@ export async function readResponseBytes(response, limit) {
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) return Buffer.concat(chunks, size);
+      if (done) return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size);
       size += value.byteLength;
       if (size > limit) {
         await reader.cancel();
         throw new Error('响应超过大小上限');
       }
-      chunks.push(Buffer.from(value));
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
     }
   } finally {
     reader.releaseLock();
@@ -356,7 +358,82 @@ export function clipReleaseNotes(text, maxRunes = 3500) {
 
 export const DEFAULT_PROVIDER_STORE_PATH = '/data/providers.json';
 export const PROVIDER_VOLUME_MOUNT = '/data';
-export const MAX_PROVIDER_BACKUP_BYTES = 16 * 1024 * 1024;
+// Match the limits and envelope in go/internal/provider/store.go.
+const MAX_PROVIDER_DOCUMENT_BYTES = 64 * 1024;
+export const MAX_PROVIDER_BACKUP_BYTES = MAX_PROVIDER_DOCUMENT_BYTES * 3;
+
+function providerBase64(value, allowUnpadded = false) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) throw new Error('invalid base64');
+  const bytes = Buffer.from(value, 'base64');
+  const canonical = bytes.toString('base64');
+  if (value !== canonical && !(allowUnpadded && value === canonical.replace(/=+$/, ''))) throw new Error('invalid base64');
+  return bytes;
+}
+
+export function providerBackupKey(value) {
+  let key;
+  try {
+    key = providerBase64(value?.trim(), true);
+    if (key.length === 32) return key;
+  } catch { /* Report a fixed diagnostic without the supplied key. */ }
+  key?.fill(0);
+  throw new Error('PROVIDER_CONFIG_KEY 必须是 32 字节的 Base64 密钥');
+}
+
+function inspectProviderBackup(bytes, key) {
+  let plaintext;
+  try {
+    if (bytes.length > MAX_PROVIDER_BACKUP_BYTES) throw new Error();
+    const envelope = JSON.parse(bytes.toString('utf8'));
+    if (Object.keys(envelope).length !== 4 || envelope.format !== 'xpost-provider-store' || envelope.version !== 1) throw new Error();
+    const nonce = providerBase64(envelope.nonce);
+    const ciphertext = providerBase64(envelope.ciphertext);
+    if (nonce.length !== 12 || ciphertext.length <= 16 || ciphertext.length - 16 > MAX_PROVIDER_DOCUMENT_BYTES) throw new Error();
+    const cipher = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+    cipher.setAAD(Buffer.from('xpost-provider-store\0v1\0schema=1'));
+    cipher.setAuthTag(ciphertext.subarray(-16));
+    plaintext = cipher.update(ciphertext.subarray(0, -16));
+    cipher.final();
+    const document = JSON.parse(plaintext.toString('utf8'));
+    if (Object.keys(document).length !== 4 || document.schemaVersion !== 1
+      || !Number.isSafeInteger(document.revision) || document.revision < 1
+      || !Array.isArray(document.providers) || !Array.isArray(document.groups)) throw new Error();
+    return { revision: document.revision, providerCount: document.providers.length };
+  } catch {
+    throw new Error('Provider 加密备份无法用配置密钥读取');
+  } finally {
+    plaintext?.fill(0);
+  }
+}
+
+/** Authenticate both objects before restore; explicit recovery may promote a valid .bak. */
+export function verifyProviderBackupContents(entries, encodedKey, { recover = false } = {}) {
+  if (!entries.length) return [];
+  const key = providerBackupKey(encodedKey);
+  try {
+    const checked = new Map();
+    for (const { role, bytes } of entries) {
+      if (!['primary', 'backup'].includes(role) || checked.has(role)) throw new Error('Provider 加密备份角色无效');
+      let summary;
+      try {
+        summary = inspectProviderBackup(bytes, key);
+      } catch (error) {
+        if (!recover || role !== 'primary') throw error;
+      }
+      checked.set(role, summary && { role, bytes, byteLength: bytes.length, sha256: sha256Hex(bytes), ...summary });
+    }
+    const primary = checked.get('primary');
+    const backup = checked.get('backup');
+    if (!primary) {
+      if (recover && backup) return [{ ...backup, role: 'primary', recovered: true }];
+      throw new Error('恢复需要可读取的 Provider 主配置备份');
+    }
+    if (backup && backup.revision > primary.revision) throw new Error('Provider 备份修订版本晚于主文件');
+    return backup ? [primary, backup] : [primary];
+  } finally {
+    key.fill(0);
+  }
+}
 
 /** Normalize an absolute container path without letting ".." escape root. */
 export function normalizeContainerPath(value) {
@@ -536,9 +613,7 @@ export function createS3VolumeClient(s3, { fetchImpl = globalThis.fetch, now = (
     },
     async putObject(key, bytes) {
       const body = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
-      if (body.length > MAX_PROVIDER_BACKUP_BYTES) {
-        throw new Error(`S3 object ${key} exceeds ${MAX_PROVIDER_BACKUP_BYTES} bytes`);
-      }
+      if (body.length > MAX_PROVIDER_BACKUP_BYTES) throw new Error('S3 对象超过大小上限');
       const response = await request('PUT', key, { body });
       if (response.body) await response.body.cancel();
       if (!response.ok) throw new Error(`S3 PUT -> HTTP ${response.status}`);
@@ -576,7 +651,7 @@ export async function restoreProviderBackup({
 }) {
   const volume = findProviderVolume(volumes, storePath, { requirePersistent });
   if (!volume) {
-    throw new Error(`未找到包含 ${storePath} 的${requirePersistent ? '持久卷' : '卷'}`);
+    throw new Error(`未找到 Provider 路径所在的${requirePersistent ? '持久卷' : '卷'}`);
   }
   if (!Array.isArray(entries) || entries.length === 0) return { volume, written: [] };
   const keys = await getVolumeKeys(volume);
@@ -585,13 +660,22 @@ export async function restoreProviderBackup({
   const written = [];
   for (const entry of entries) {
     const target = targets.get(entry.role);
-    if (!target) throw new Error(`卷挂载 ${volume.mountPath} 不支持恢复 ${entry.role}`);
+    if (!target) throw new Error('卷挂载不支持恢复此 Provider 对象');
     const bytes = Buffer.isBuffer(entry.bytes) ? entry.bytes : Buffer.from(entry.bytes);
     const digest = sha256Hex(bytes);
-    await client.putObject(target.objectKey, bytes);
-    const check = await client.getObject(target.objectKey);
-    if (!check || sha256Hex(check) !== digest) {
-      throw new Error(`恢复后校验失败：${target.objectKey}`);
+    const previous = await client.getObject(target.objectKey);
+    if (previous && sha256Hex(previous) !== digest) throw new Error('目标卷已有不同的 Provider 配置，未覆盖');
+    if (!previous) {
+      try {
+        await client.putObject(target.objectKey, bytes);
+      } catch (error) {
+        const observed = await client.getObject(target.objectKey);
+        if (!observed || sha256Hex(observed) !== digest) throw error;
+        written.push({ role: entry.role, objectKey: target.objectKey, byteLength: bytes.length, sha256: digest });
+        continue;
+      }
+      const check = await client.getObject(target.objectKey);
+      if (!check || sha256Hex(check) !== digest) throw new Error('恢复后摘要校验失败');
     }
     written.push({ role: entry.role, objectKey: target.objectKey, byteLength: bytes.length, sha256: digest });
   }
@@ -604,7 +688,7 @@ export async function verifyProviderBackup({
 }) {
   const volume = findProviderVolume(volumes, storePath, { requirePersistent });
   if (!volume) {
-    throw new Error(`未找到包含 ${storePath} 的${requirePersistent ? '持久卷' : '卷'}`);
+    throw new Error(`未找到 Provider 路径所在的${requirePersistent ? '持久卷' : '卷'}`);
   }
   if (!Array.isArray(expected) || expected.length === 0) return { volume, verified: [] };
   const keys = await getVolumeKeys(volume);
@@ -613,11 +697,11 @@ export async function verifyProviderBackup({
   const verified = [];
   for (const entry of expected) {
     const target = targets.get(entry.role);
-    if (!target) throw new Error(`卷挂载 ${volume.mountPath} 不支持校验 ${entry.role}`);
+    if (!target) throw new Error('卷挂载不支持校验此 Provider 对象');
     const bytes = await client.getObject(target.objectKey);
-    if (bytes === null) throw new Error(`持久卷缺少 ${target.objectKey}`);
+    if (bytes === null) throw new Error('持久卷缺少预期 Provider 文件');
     const digest = sha256Hex(bytes);
-    if (digest !== entry.sha256) throw new Error(`持久卷校验不匹配：${target.objectKey}`);
+    if (digest !== entry.sha256) throw new Error('持久卷 Provider 文件摘要不匹配');
     verified.push({ role: entry.role, objectKey: target.objectKey, byteLength: bytes.length, sha256: digest });
   }
   return { volume, verified };
@@ -788,6 +872,33 @@ export function classifyDeployFrame(frame, expectedId = '') {
     return { terminal: true, ok: false, reason: 'failed', id, status };
   }
   return { terminal: false, ok: false, reason: 'pending', id, status };
+}
+
+/** A changelog baseline is not a rollback artifact: prove the actual prior platform source. */
+export function verifyRollbackTarget({ existing, deploy, version, baseline }) {
+  if (!existing) return null;
+  const safeID = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(value);
+  const { source } = existing;
+  if (!safeID(existing.id) || !safeID(deploy?.id) || !classifyDeployFrame(deploy, deploy?.id).ok
+    || !/^[A-Za-z0-9._-]{1,64}$/.test(version?.build ?? '') || !Number.isFinite(Date.parse(version?.startedAt))) {
+    throw new Error('未能确认运行中、可回退的上一平台发布');
+  }
+  if (version.sourceCommit && !['git', 'dev', baseline].includes(version.sourceCommit)) {
+    throw new Error('当前运行产物与已发布基线不一致');
+  }
+  let previousSource;
+  if (source?.type === 'upload' && safeID(source.uploadId)) {
+    const deployedUpload = deploy.source?.uploadId ?? deploy.uploadId;
+    if (deployedUpload !== undefined && deployedUpload !== source.uploadId) throw new Error('上一平台发布的上传来源不一致');
+    previousSource = { type: 'upload', uploadId: source.uploadId };
+  } else if (source?.type === 'git' && deploy.sha === baseline && /^[a-f0-9]{40}$/.test(baseline)) {
+    previousSource = { type: 'git', sha: baseline };
+  } else {
+    throw new Error('无法确认上一发布的上传 ID 或 Git SHA，未变更应用');
+  }
+  return { appID: existing.id, deployID: deploy.id, source: previousSource,
+    canRollback: deploy.canRollback === true, commit: baseline, previousBuild: version.build,
+    artifactDigest: /^[a-f0-9]{64}$/.test(version.artifactDigest ?? '') ? version.artifactDigest : undefined };
 }
 
 /** Render the fields needed to diagnose a failed target-build verification. */

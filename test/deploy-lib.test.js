@@ -2,17 +2,22 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fs from 'node:fs';
+import os from 'node:os';
+import { createCipheriv } from 'node:crypto';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createCloadyClient } from '../scripts/deploy-api.mjs';
-import { deliverReleaseNotice, incrementalReleaseNotes, privateNoticeRecipient, releaseNotice, verifyPrivateNoticeRecipient } from '../scripts/release-notice.mjs';
+import { runRelease } from '../scripts/deploy.mjs';
+import { configureManagedWebhook, deliverReleaseNotice, incrementalReleaseNotes, privateNoticeRecipient,
+  reconcileNoticeReceipt, releaseNotice, telegramReleaseCall, verifyPrivateNoticeRecipient } from '../scripts/release-notice.mjs';
 import {
   acquireDeployLock, changelogUnreleased, classifyDeployFrame, clipReleaseNotes, collectCommittedPackage, collectPackageFiles, createS3VolumeClient, identifyPatchedDeploy,
   DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled, findProviderVolume, formatVersionFailure, goBuildId, hashPackageFiles, needsCurrentSourceDeploy,
   normalizeContainerPath, packageInclude, planDeployAction, planProviderMigration, providerBackupEntries, providerStoreWithinMount,
   providerVolumeObjectKey, readProviderBackup, requireProviderBackupFiles, resolveEffectiveBotToken, resolveProviderMigrationPaths, selectDeployTarget,
-  resolveProviderStorePath, restoreProviderBackup, sha256Hex, signS3Request, validateCloadyApi, verifyProviderBackup,
+  MAX_PROVIDER_BACKUP_BYTES, resolveProviderStorePath, restoreProviderBackup, sha256Hex, signS3Request,
+  validateCloadyApi, verifyProviderBackup, verifyProviderBackupContents,
 } from '../scripts/deploy-lib.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -571,14 +576,14 @@ test('只允许向已验证的用户私信并持有可核实回执', async () =>
   await verifyPrivateNoticeRecipient({ token: 'fake', chat: '12345', call: async () => ({ type: 'private', id: 12345 }) });
   let sends = 0;
   let disk;
-  const args = { receipt: { status: 'pending', message: '本次增量' }, token: 'fake', chat: '12345',
+  const args = { receipt: { status: 'pending', message: '本次增量', recipient: '12345', botID: '42' }, token: '42:synthetic', chat: '12345',
     save: state => { disk = state; }, call: async (_token, method, payload) => {
       assert.equal(disk.status, 'sending');
       assert.equal(method, 'sendMessage');
       assert.equal(payload.chat_id, '12345');
       assert.equal(payload.text, '本次增量');
       sends++;
-      return { message_id: 7 };
+      return { message_id: 7, chat: { type: 'private', id: 12345 } };
     } };
   assert.equal((await deliverReleaseNotice(args)).messageID, 7);
   await deliverReleaseNotice({ ...args, receipt: disk });
@@ -587,6 +592,15 @@ test('只允许向已验证的用户私信并持有可核实回执', async () =>
   assert.equal(disk.status, 'sending');
   await assert.rejects(deliverReleaseNotice({ ...args, receipt: disk }), /回执未知/);
   assert.equal(sends, 1);
+  await assert.rejects(deliverReleaseNotice({ ...args, token: '99:different' }), /不一致/);
+  assert.throws(() => reconcileNoticeReceipt(disk, { confirmedMessageID: '12', confirmedNotSent: true }), /不能同时/);
+  assert.throws(() => reconcileNoticeReceipt(disk, { confirmedMessageID: '0x07' }), /编号无效/);
+  assert.equal(reconcileNoticeReceipt(disk, { confirmedMessageID: '7' }).messageID, 7);
+  await assert.rejects(deliverReleaseNotice({ ...args, call: async () => ({ message_id: 8, chat: { id: '999', type: 'private' } }) }), /核对/);
+  assert.equal(disk.status, 'sending');
+  await assert.rejects(deliverReleaseNotice({ ...args, call: (token, method, payload) => telegramReleaseCall(token, method, payload,
+    async () => Response.json({ ok: false, error_code: 403 }, { status: 403 })) }), { rejected: true });
+  assert.equal(disk.status, 'pending');
 });
 
 test('平台写入回执不明时先复核生效结果，不重复发送写请求', async () => {
@@ -600,8 +614,279 @@ test('平台写入回执不明时先复核生效结果，不重复发送写请�
   });
   const observed = await api('/deploy', { method: 'POST', reconcile: async () => ({ deploy: { id: 'observed' } }) });
   assert.equal(observed.deploy.id, 'observed');
-  await assert.rejects(api('/deploy', { method: 'POST' }), /未取得平台回执/);
-  assert.equal(writes, 2);
+  await assert.rejects(api('/deploy', { method: 'POST' }), { uncertain: true });
+  await assert.rejects(api('/deploy', { method: 'POST', reconcile: async () => { throw new Error('read timeout'); } }), { uncertain: true });
+  assert.equal(writes, 3);
+});
+
+test('平台清晰拒绝写入不重试，超量流式响应立即取消', async () => {
+  let requests = 0;
+  let canceled = false;
+  const api = createCloadyClient({ base: 'https://cloady.test/api', token: 'fixture', pause: async () => {},
+    fetchImpl: async (_url, options) => {
+      requests++;
+      if (options.method === 'POST') return new Response(null, { status: 403 });
+      return new Response(new ReadableStream({
+        pull: controller => controller.enqueue(new Uint8Array((2 << 20) + 1)),
+        cancel: () => { canceled = true; },
+      }));
+    },
+  });
+  await assert.rejects(api('/deploy', { method: 'POST', reconcile: () => assert.fail('403 is not a committed write') }), { status: 403, uncertain: false });
+  await assert.rejects(api('/deploy'), /无法确认/);
+  assert.equal(requests, 4);
+  assert.equal(canceled, true);
+});
+
+test('Guest 能力回执丢失只核对一次；禁用时实际订阅不包含 Guest', async () => {
+  for (const guestEnabled of [true, false]) {
+    let supported = false;
+    let webhook;
+    const methods = [];
+    await configureManagedWebhook({ token: '42:synthetic', base: 'https://app.test', guestEnabled, dropPending: false,
+      secret: 'synthetic', call: async (_token, method, payload) => {
+        methods.push(method);
+        if (method === 'getMe') return { supports_guest_queries: supported };
+        if (method === 'setMySettings') {
+          supported = payload.supports_guest_queries;
+          throw Object.assign(new Error('lost response'), { uncertain: true });
+        }
+        if (method === 'setWebhook') webhook = payload;
+        if (method === 'getWebhookInfo') return webhook;
+      } });
+    assert.deepEqual(methods, guestEnabled
+      ? ['getMe', 'setMySettings', 'getMe', 'setWebhook', 'getWebhookInfo'] : ['setWebhook', 'getWebhookInfo']);
+    assert.equal(webhook.allowed_updates.includes('guest_message'), guestEnabled);
+    assert.equal(webhook.drop_pending_updates, false);
+  }
+});
+
+const fixtureKey = Buffer.alloc(32, 43).toString('base64');
+function encryptedProviderBackup(revision, providerCount) {
+  const nonce = Buffer.alloc(12, revision);
+  const cipher = createCipheriv('aes-256-gcm', Buffer.from(fixtureKey, 'base64'), nonce);
+  cipher.setAAD(Buffer.from('xpost-provider-store\0v1\0schema=1'));
+  const config = { schemaVersion: 1, revision, providers: Array.from({ length: providerCount }, (_, i) => ({
+    id: `fixture${i}`, name: `Fixture ${i}`, enabled: true, base_url: 'https://provider.test/v1', model: 'fixture',
+    api_key: 'synthetic-provider-credential', timeout_ms: 1000, max_attempts: 1, temperature: 0.2,
+    created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z',
+  })), groups: [] };
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(config)), cipher.final(), cipher.getAuthTag()]);
+  return Buffer.from(JSON.stringify({ format: 'xpost-provider-store', version: 1, nonce: nonce.toString('base64'), ciphertext: ciphertext.toString('base64') }));
+}
+
+test('离线恢复验证实际认证加密；缺少主文件时核对 .bak 修订和 Provider 数量', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xpost-offline-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'providers.json');
+  const previous = encryptedProviderBackup(3, 2);
+  fs.writeFileSync(`${file}.bak`, previous);
+  const logs = [];
+  const args = { args: ['--verify-provider-backup'], env: { CLOADY_PROVIDER_BACKUP_FILE: file, PROVIDER_CONFIG_KEY: fixtureKey },
+    fetchImpl: () => assert.fail('offline check reached the network'), output: event => logs.push(event) };
+  await runRelease(args);
+  assert.deepEqual(logs[0].entries, [{ role: 'primary', recovered: true, revision: 3, providerCount: 2,
+    byteLength: previous.length, sha256: sha256Hex(previous) }]);
+  assert.doesNotMatch(JSON.stringify(logs), /synthetic-provider-credential|ciphertext/);
+  assert.equal(fs.existsSync(file), false);
+  const encrypted = JSON.parse(previous);
+  const tampered = Buffer.from(encrypted.ciphertext, 'base64');
+  tampered[0] ^= 1;
+  encrypted.ciphertext = tampered.toString('base64');
+  assert.throws(() => verifyProviderBackupContents([{ role: 'primary', bytes: Buffer.from(JSON.stringify(encrypted)) }], fixtureKey), /无法用配置密钥读取/);
+  await assert.rejects(runRelease({ ...args, env: { ...args.env, PROVIDER_CONFIG_KEY: Buffer.alloc(32).toString('base64') } }), /无法用配置密钥读取/);
+  fs.writeFileSync(file, Buffer.alloc(MAX_PROVIDER_BACKUP_BYTES + 1));
+  await assert.rejects(runRelease(args), /有界普通文件/);
+  fs.rmSync(file);
+  const recover = { ...args, args: ['--restore-provider-backup'] };
+  await assert.rejects(runRelease(recover), /停止所有 Provider 写入实例/);
+  recover.env = { ...args.env, CLOADY_CONFIRM_SINGLE_WRITER: '1' };
+  await runRelease(recover);
+  await assert.rejects(runRelease(recover), /未覆盖/);
+  assert.deepEqual(fs.readFileSync(file), previous);
+  assert.deepEqual(fs.readFileSync(`${file}.bak`), previous);
+});
+
+test('Provider 恢复写入回执丢失后按摘要复核，再运行时既不重复写也不覆盖不同对象', async () => {
+  const volumes = [{ name: 'fixture', kind: 'volume', mountPath: '/data' }];
+  const bytes = encryptedProviderBackup(1, 1);
+  const options = { volumes, storePath: '/data/providers.json', entries: [{ role: 'primary', bytes }],
+    getVolumeKeys: () => ({ s3: { endpoint: 'https://s3.test', bucket: 'fixture', accessKeyId: 'fixture', secretAccessKey: 'fixture' } }) };
+  let stored;
+  let writes = 0;
+  const fetchImpl = async (_url, init) => {
+    if (init.method === 'PUT') {
+      writes++;
+      stored = init.body;
+      throw new Error('lost receipt');
+    }
+    return stored ? new Response(stored) : new Response(null, { status: 404 });
+  };
+  await restoreProviderBackup({ ...options, fetchImpl });
+  await restoreProviderBackup({ ...options, fetchImpl });
+  await assert.rejects(restoreProviderBackup({ ...options, fetchImpl,
+    entries: [{ role: 'primary', bytes: encryptedProviderBackup(2, 1) }] }), /未覆盖/);
+  assert.equal(writes, 1);
+});
+
+function releaseFixture(t, { patchOnly = true, deployFailure = false, loseNotice = false, staleVariables = false } = {}) {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'xpost-release-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const write = (name, contents) => {
+    const file = path.join(repo, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, contents);
+  };
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('init', '-q');
+  for (const file of packageInclude()) write(file === 'go' ? 'go/main.go' : file === 'public' ? 'public/index.html' : file,
+    file === 'Dockerfile' ? 'FROM example.test/golang:1 AS build\n' : 'fixture\n');
+  write('CHANGELOG.md', '## Unreleased\n- Already sent\n## old\n- Historical\n');
+  const commit = name => {
+    git('-c', 'core.autocrlf=false', 'add', '.');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', name);
+    return git('rev-parse', 'HEAD');
+  };
+  const previous = commit('previous');
+  write('go/main.go', 'updated artifact\n');
+  write('CHANGELOG.md', '## Unreleased\n- Already sent\n- New feature\n## next\n- Versioned fix\n## old\n- Editorial correction\n');
+  const candidate = commit('reviewed candidate');
+  git('update-ref', 'refs/remotes/origin/main', candidate);
+  const digest = hashPackageFiles(collectCommittedPackage(repo, candidate));
+  const scope = '/api/workspaces/fixture';
+  const appRoute = `${scope}/apps/xpost`;
+  const app = { name: 'xpost', slug: 'xpost', id: 'old-app', env: 'production', region: 'jpn1',
+    source: { type: 'upload', uploadId: 'old-upload' }, endpoints: [{ protocol: 'http', url: 'https://app.test' }] };
+  const vars = new Map();
+  const set = (key, value, isSecret = false) => vars.set(key, { id: key, key, value, isSecret });
+  set('DEPLOY_LOG_CHAT', '12345');
+  set('DEPLOY_NOTES', 'Legacy startup notice');
+  set('TELEGRAM_GUEST_QUERIES', 'off');
+  set('XPOST_LAST_RELEASE_COMMIT', previous);
+  const oldVersion = { build: 'old-build', sourceCommit: previous, startedAt: '2026-01-01T00:00:00Z' };
+  let active = { id: 'old-deploy', status: 'live', source: { ...app.source } };
+  let live = oldVersion;
+  let elapsed = 0;
+  let webhook;
+  let restarts = 0;
+  const events = [];
+  const writes = [];
+  const messages = [];
+  const fetchImpl = async (address, init) => {
+    assert.equal(init.redirect, 'error');
+    const url = new URL(address);
+    const { pathname } = url;
+    const { method } = init;
+    const body = init.body === undefined ? undefined : JSON.parse(init.body);
+    const json = Response.json;
+    if (url.hostname === 'app.test') {
+      if (pathname === '/api/version') return json(live);
+      if (pathname === '/api/health') return json({ build: live.build, ready: true });
+    }
+    if (url.hostname === 's3.test') return new Response(null, { status: 404 });
+    if (url.hostname === 'api.telegram.org') {
+      const operation = pathname.split('/').at(-1);
+      let result;
+      if (operation === 'getChat') result = { id: 12345, type: 'private' };
+      else if (operation === 'setWebhook') {
+        assert.equal(live.webhookManaged, true);
+        writes.push('webhook');
+        webhook = body;
+        result = true;
+      } else if (operation === 'getWebhookInfo') result = webhook;
+      else if (operation === 'sendMessage') {
+        writes.push('notice');
+        messages.push(body.text);
+        assert.match(vars.get('XPOST_RELEASE_NOTICE_STATE').value, /:pending$/);
+        if (loseNotice) throw new Error('fixture lost Telegram response');
+        result = { message_id: 7, chat: { id: 12345, type: 'private' } };
+      } else assert.fail(`unexpected Telegram operation: ${operation}`);
+      return json({ ok: true, result });
+    }
+    assert.equal(url.hostname, 'cloady.test');
+    if (method === 'GET') {
+      if (pathname === scope) return json({ workspace: { services: [app] } });
+      if (pathname === `${appRoute}/vars`) return json({ vars: [...vars.values()].map(v => v.isSecret ? { ...v, value: undefined } : v) });
+      if (pathname.endsWith('/reveal')) return json({ value: vars.get(pathname.split('/').at(-2))?.value });
+      if (pathname === `${appRoute}/volumes`) return json({ volumes: [{ kind: 'volume', name: 'fixture', mountPath: '/data' }] });
+      if (pathname === `${appRoute}/keys`) return json({ s3: { endpoint: 'https://s3.test', bucket: 'fixture', accessKeyId: 'a', secretAccessKey: 'b' } });
+      if (pathname === `${appRoute}/deploys/active`) return json({ deploy: active });
+      if (pathname === `${appRoute}/status`) return json({ status: 'running' });
+    } else if (pathname === `${scope}/uploads`) {
+      writes.push('upload');
+      assert.equal(body.files[0].path, 'app.zip');
+      return json({ uploadId: 'new-upload' });
+    } else if (pathname.includes('/vars')) {
+      const key = body.key ?? pathname.split('/').at(-1);
+      writes.push(`var:${key}`);
+      set(key, body.value, body.isSecret);
+      return new Response(null, { status: 204 });
+    } else if (method === 'PATCH' && pathname === appRoute) {
+      writes.push('patch source');
+      assert.equal(vars.get('DEPLOY_NOTES').value, '');
+      assert.match(vars.get('XPOST_DEPLOY_RUN_ID').value, /^[a-f0-9-]+$/);
+      app.source = body.source;
+      if (!patchOnly) active = { id: 'new-deploy', status: deployFailure ? 'failed' : 'live', source: app.source };
+      // The write applied, but its response was lost.
+      throw new Error('lost PATCH response');
+    } else if (pathname === `${appRoute}/deploy`) {
+      writes.push('current source');
+      assert.equal(body, undefined);
+      active = { id: 'new-deploy', status: 'live', source: app.source };
+      return json({ deployId: active.id });
+    } else if (pathname === `${appRoute}/services/app/restart`) {
+      writes.push('restart');
+      restarts++;
+      live = { build: `go-${digest.slice(0, 12)}`, sourceCommit: candidate, artifactDigest: digest,
+        deploymentId: vars.get('XPOST_DEPLOY_RUN_ID').value,
+        webhookManaged: !(staleVariables && restarts === 1) && vars.get('TELEGRAM_WEBHOOK_MANAGED').value === '1',
+        startedAt: `2026-01-0${1 + restarts}T00:00:00Z` };
+      return new Response(null, { status: 204 });
+    }
+    assert.fail(`unexpected ${method} fixture request to ${pathname}`);
+  };
+  const env = { CLOADY_API: 'https://cloady.test/api', CLOADY_API_ALLOWLIST: 'https://cloady.test', CLOADY_TOKEN: 'synthetic',
+    CLOADY_WORKSPACE: 'fixture', CLOADY_REVIEWED_COMMIT: candidate, TELEGRAM_BOT_TOKEN: '42:synthetic' };
+  const run = (args = [], extra = {}) => runRelease({ repo, env: { ...env, ...extra }, args, fetchImpl,
+    output: e => events.push(e), now: () => elapsed, pause: async ms => { elapsed += ms; } });
+  return { candidate, previous, events, writes, messages, vars, run, active, app };
+}
+
+test('演练与正式发布核对相同的回退来源；仅改来源的 PATCH 用当前来源发布一次', async t => {
+  const fixture = releaseFixture(t, { staleVariables: true });
+  await fixture.run(['--dry-run']);
+  assert.deepEqual(fixture.writes, []);
+  assert.equal(fixture.events[0].rollback_deploy_id, 'old-deploy');
+  fixture.app.source.uploadId = '';
+  await assert.rejects(fixture.run(['--dry-run']), /无法确认上一发布/);
+  await assert.rejects(fixture.run(), /无法确认上一发布/);
+  assert.deepEqual(fixture.writes, []);
+  fixture.app.source.uploadId = 'old-upload';
+  await fixture.run();
+  assert.deepEqual(fixture.writes.filter(operation => !operation.startsWith('var:')),
+    ['upload', 'patch source', 'current source', 'restart', 'restart', 'webhook', 'notice']);
+  assert.match(fixture.messages[0], /本次更新：\n- New feature\n- Versioned fix$/);
+  assert.doesNotMatch(fixture.messages[0], /Already sent|Editorial correction/);
+  const accepted = fixture.events.find(event => event.event === 'release.verified');
+  assert.equal(accepted.deploy_id, 'new-deploy');
+  assert.equal(fixture.vars.get('XPOST_RELEASE_NOTICE_STATE').value, `${accepted.run_id}:sent`);
+  assert.equal(fixture.vars.get('XPOST_LAST_RELEASE_COMMIT').value, fixture.candidate);
+});
+
+test('PATCH 发布明确失败不另行发布；丢失私信回执须显式确认且不重发', async t => {
+  const rejected = releaseFixture(t, { patchOnly: false, deployFailure: true });
+  await assert.rejects(rejected.run(), /目标发布失败/);
+  assert.deepEqual(rejected.writes.filter(operation => !operation.startsWith('var:')), ['upload', 'patch source']);
+
+  const unknown = releaseFixture(t, { patchOnly: false, loseNotice: true });
+  await assert.rejects(unknown.run(), { uncertain: true });
+  assert.equal(unknown.vars.get('XPOST_LAST_RELEASE_COMMIT').value, unknown.previous);
+  await assert.rejects(unknown.run(['--resume-notice']), /上次通知结果未知/);
+  await assert.rejects(unknown.run(['--resume-notice'], { CLOADY_TG_LOG_CHAT: '12346', CLOADY_CONFIRMED_NOTICE_MESSAGE_ID: '7' }), /回执不一致/);
+  await unknown.run(['--resume-notice'], { CLOADY_CONFIRMED_NOTICE_MESSAGE_ID: '7' });
+  assert.equal(unknown.messages.length, 1);
+  assert.equal(unknown.vars.get('XPOST_LAST_RELEASE_COMMIT').value, unknown.candidate);
+  assert.match(unknown.vars.get('XPOST_RELEASE_NOTICE_STATE').value, /:sent$/);
 });
 
 test('构建从已提交的运行文件读取且不吸收工作树内容', () => {
