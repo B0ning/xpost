@@ -586,6 +586,15 @@ func TestShouldTranslateChineseEvenWhenUpstreamSaysJapanese(t *testing.T) {
 	}
 }
 
+func TestShouldTranslateKanjiOnlyJapaneseHint(t *testing.T) {
+	if !ShouldTranslate("東京大学", "ja") {
+		t.Fatal("kanji-only Japanese headline should enter translation")
+	}
+	if ShouldTranslate("这是中文标题", "ja") {
+		t.Fatal("Chinese grammatical markers should suppress translation")
+	}
+}
+
 func TestShouldTranslateSkipsNonProse(t *testing.T) {
 	cases := []struct {
 		text string

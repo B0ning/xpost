@@ -13,6 +13,50 @@ import (
 // Whitespace inside the brackets is tolerated because models occasionally pad
 // the token (for example "[[ XPOST_URL_0 ]]") without translating it.
 var urlPlaceholderPattern = regexp.MustCompile(`\[\[\s*XPOST_URL_(\d+)\s*\]\]`)
+var protectedTextPattern = regexp.MustCompile("(?s)```.*?```|`[^`\\r\\n]+`")
+var protectedTextPlaceholderPattern = regexp.MustCompile(`\[\[\s*XPOST_PROTECTED_(\d+)\s*\]\]`)
+
+func maskProtectedText(value string) (string, []string) {
+	matches := protectedTextPattern.FindAllStringIndex(value, -1)
+	if len(matches) == 0 {
+		return value, nil
+	}
+	var out strings.Builder
+	protected := make([]string, 0, len(matches))
+	last := 0
+	for index, match := range matches {
+		out.WriteString(value[last:match[0]])
+		out.WriteString("[[XPOST_PROTECTED_")
+		out.WriteString(strconv.Itoa(index))
+		out.WriteString("]]")
+		protected = append(protected, value[match[0]:match[1]])
+		last = match[1]
+	}
+	out.WriteString(value[last:])
+	return out.String(), protected
+}
+
+func restoreProtectedText(value string, protected []string) (string, error) {
+	matches := protectedTextPlaceholderPattern.FindAllStringSubmatchIndex(value, -1)
+	if len(matches) != len(protected) {
+		if len(protected) == 0 && len(matches) == 0 {
+			return value, nil
+		}
+		return "", &outputValidationError{reason: "protected text changed", code: "protected_text"}
+	}
+	var out strings.Builder
+	last := 0
+	for index, match := range matches {
+		if value[match[2]:match[3]] != strconv.Itoa(index) {
+			return "", &outputValidationError{reason: "protected text changed", code: "protected_text"}
+		}
+		out.WriteString(value[last:match[0]])
+		out.WriteString(protected[index])
+		last = match[1]
+	}
+	out.WriteString(value[last:])
+	return out.String(), nil
+}
 
 func urlPlaceholder(index int) string {
 	return "[[XPOST_URL_" + strconv.Itoa(index) + "]]"

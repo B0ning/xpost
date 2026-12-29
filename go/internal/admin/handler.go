@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
@@ -20,7 +21,29 @@ import (
 	"xpost/internal/clientip"
 	"xpost/internal/logging"
 	"xpost/internal/provider"
+	"xpost/internal/trace"
 )
+
+type adminResponseWriter struct {
+	http.ResponseWriter
+	status int
+	code   string
+}
+
+func (w *adminResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *adminResponseWriter) WriteHeader(status int) {
+	if w.status != 0 {
+		return
+	}
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+func (w *adminResponseWriter) Write(body []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(body)
+}
 
 // Handler serves /admin/*. Mount it at /admin and /admin/ in the main mux.
 type Handler struct {
@@ -115,6 +138,25 @@ func New(cfg Config) *Handler {
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
+	op := "adm-" + trace.NewID()
+	r = r.WithContext(logging.WithOperationID(r.Context(), op))
+	w.Header().Set("X-Admin-Operation-ID", op)
+	aw := &adminResponseWriter{ResponseWriter: w}
+	w = aw
+	action := adminAction(r.URL.Path, r.Method)
+	logging.Emit(r.Context(), slog.LevelInfo, "admin operation", logging.Event{Name: "admin_operation", Stage: "start", Outcome: "started"}, slog.String("action", action))
+	defer func() {
+		status := aw.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		outcome := "ok"
+		level := slog.LevelInfo
+		if status >= 400 {
+			outcome, level = "failed", slog.LevelWarn
+		}
+		logging.Emit(r.Context(), level, "admin operation", logging.Event{Name: "admin_operation", Stage: "finish", Outcome: outcome, ErrorCode: aw.code, Duration: time.Since(started)}, slog.String("action", action), slog.Int("http_status", status))
+	}()
 	h.setSecurityHeaders(w)
 	if !h.passwordSet {
 		writeAPIError(w, http.StatusNotFound, "NOT_FOUND", "not_found", started)
@@ -172,6 +214,31 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func adminAction(path, method string) string {
+	switch path {
+	case "/admin/api/session":
+		return "session"
+	case "/admin/api/login":
+		return "login"
+	case "/admin/api/logout":
+		return "logout"
+	case "/admin/api/providers":
+		if method == http.MethodGet {
+			return "providers_read"
+		}
+		if method == http.MethodPut {
+			return "providers_save"
+		}
+		return "providers_method"
+	case "/admin/api/chain/test":
+		return "chain_test"
+	}
+	if _, action, ok := providerActionID(path); ok {
+		return "provider_" + action
+	}
+	return "unknown"
+}
+
 func providerActionID(path string) (string, string, bool) {
 	const prefix = "/admin/api/providers/"
 	if !strings.HasPrefix(path, prefix) {
@@ -205,6 +272,9 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func writeAPIError(w http.ResponseWriter, status int, code, category string, started time.Time, problems ...string) {
+	if audit, ok := w.(*adminResponseWriter); ok {
+		audit.code = code
+	}
 	duration := time.Since(started).Milliseconds()
 	if duration < 0 {
 		duration = 0

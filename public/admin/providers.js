@@ -403,7 +403,7 @@ function successMessageForResponse(res, fallback) {
     const wait = Number.parseInt(res.retryAfter || '', 10);
     message = wait > 0 ? `尝试次数过多，请在 ${wait} 秒后重试。` : '尝试次数过多，请稍后重试。';
   }
-  return { code, category, problems, message };
+  return { code, category, problems, message, operationId: res.operationId || '' };
 }
 
 async function requestJSON(path, options = {}) {
@@ -430,10 +430,11 @@ async function requestJSON(path, options = {}) {
       data,
       etag: response.headers.get('etag') || '',
       retryAfter: response.headers.get('retry-after') || '',
+      operationId: response.headers.get('x-admin-operation-id') || '',
       networkError: false,
     };
   } catch {
-    return { ok: false, status: 0, data: null, etag: '', retryAfter: '', networkError: true };
+    return { ok: false, status: 0, data: null, etag: '', retryAfter: '', operationId: '', networkError: true };
   }
 }
 
@@ -1156,6 +1157,7 @@ function renderProviderTestResult(container, providerId) {
   if (result.error) {
     container.classList.add('fail');
     container.append(h('div', { text: `测试请求失败：${result.error.message}` }));
+    if (result.error.operationId) container.append(h('div', { class: 'hint', text: `操作编号：${result.error.operationId}` }));
     if (result.error.problems && result.error.problems.length) {
       container.append(h('ul', {}, result.error.problems.map((problem) => h('li', { text: problem }))));
     }
@@ -2125,6 +2127,7 @@ function renderChainResult() {
     }
     container.classList.add('fail');
     container.append(h('div', { text: `整链测试请求失败：${info.message}` }));
+    if (info.operationId) container.append(h('div', { class: 'hint', text: `操作编号：${info.operationId}` }));
     if (info.code) container.append(h('div', { class: 'hint', text: `错误码：${info.code}` }));
     if (info.problems && info.problems.length) {
       container.append(h('ul', {}, info.problems.map((problem) => h('li', { text: problem }))));
