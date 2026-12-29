@@ -113,9 +113,11 @@ func TestResolveArticleIDMirrorWithoutCandidates(t *testing.T) {
 
 func TestResolveArticleIDSearchWinsOverMirror(t *testing.T) {
 	fake := &articleMirrorFake{
-		searchBody: `{"results":[{"id":"777","text":"quote of ` + testArticleID + `"}]}`,
+		searchBody: `{"results":[{"id":"999","text":"mention ` + testArticleID + `"},
+			{"id":"888","article":{"id":"` + testArticleID + `"}},
+			{"id":"777","article":{"id":"` + testArticleID + `"}}]}`,
 		page:       `<a href="https://x.com/i/status/33333">unused</a>`,
-		articleIDs: map[string]string{"33333": testArticleID},
+		articleIDs: map[string]string{"999": "11111", "888": "11111", "777": testArticleID, "33333": testArticleID},
 	}
 	server := fake.server(t)
 	id, err := fake.client(server).ResolveArticleID(context.Background(), testArticleID)
@@ -124,6 +126,9 @@ func TestResolveArticleIDSearchWinsOverMirror(t *testing.T) {
 	}
 	if hits := fake.mirrorHits.Load(); hits != 0 {
 		t.Fatalf("mirror fetched %d times after a search hit", hits)
+	}
+	if hits := fake.statusHits.Load(); hits != 3 {
+		t.Fatalf("verified %d candidates, want mention, stale metadata, and valid carrier", hits)
 	}
 }
 

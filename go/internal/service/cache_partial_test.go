@@ -17,23 +17,22 @@ func ageFullCache(t *testing.T, svc *Service, id string, age time.Duration) {
 	t.Helper()
 	svc.fullMu.Lock()
 	defer svc.fullMu.Unlock()
-	entry, ok := svc.fullEntries[id]
-	if !ok {
+	entry := svc.fullEntries.entries[fullKey{id: id}]
+	if entry == nil {
 		t.Fatalf("full cache entry %q missing", id)
 	}
 	entry.at = time.Now().Add(-age)
-	svc.fullEntries[id] = entry
 }
 
 func fullCacheEntry(t *testing.T, svc *Service, id string) cacheEntry {
 	t.Helper()
 	svc.fullMu.Lock()
 	defer svc.fullMu.Unlock()
-	entry, ok := svc.fullEntries[id]
-	if !ok {
+	entry := svc.fullEntries.entries[fullKey{id: id}]
+	if entry == nil {
 		t.Fatalf("full cache entry %q missing", id)
 	}
-	return entry
+	return entry.value
 }
 
 func TestFullPartialTranslationRetriesAfterPartialTTL(t *testing.T) {
@@ -109,12 +108,12 @@ func TestFullPartialTranslationRetriesAfterPartialTTL(t *testing.T) {
 
 	// A complete result still uses FullTTL, far past PartialTTL.
 	ageFullCache(t, svc, "1", 2*partialTTL)
-	aged := fullCacheEntry(t, svc, "1")
+	before, fullBefore, _ := svc.CacheStats()
 	third, err := svc.Full(ctx, "1")
 	if err != nil || third.Translation != "这是完整的中文译文。" {
 		t.Fatalf("cached full = %#v, err=%v", third, err)
 	}
-	if got := fullCacheEntry(t, svc, "1"); !got.at.Equal(aged.at) {
+	if baseAfter, fullAfter, _ := svc.CacheStats(); fullAfter.Hits != fullBefore.Hits+1 || baseAfter.Hits != before.Hits {
 		t.Fatal("complete full cache entry was rebuilt after PartialTTL")
 	}
 	if translationCalls.Load() != 2 {

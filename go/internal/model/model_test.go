@@ -300,6 +300,19 @@ func TestNormalizeQuoteOmitted(t *testing.T) {
 	}
 }
 
+func TestNormalizeQuoteDropsInlineCyclesBeforeQuickView(t *testing.T) {
+	self := Normalize(map[string]any{"id": "1", "quote": map[string]any{"id": "1"}})
+	if self.Quote != nil || self.QuoteOmitted != 1 || self.IsStandalone() {
+		t.Fatalf("self quote = %#v", self)
+	}
+	two := Normalize(map[string]any{
+		"id": "1", "quote": map[string]any{"id": "2", "quote": map[string]any{"id": "1"}},
+	})
+	if two.Quote == nil || two.Quote.ID != "2" || two.Quote.Quote != nil || two.QuoteOmitted != 1 {
+		t.Fatalf("two-post cycle = %#v", two)
+	}
+}
+
 // FxTwitter reports a deleted or restricted quote as a tombstone without an
 // id or author. It must survive normalization as a placeholder, not disappear.
 func TestNormalizeTombstone(t *testing.T) {

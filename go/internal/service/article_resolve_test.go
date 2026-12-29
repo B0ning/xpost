@@ -102,7 +102,10 @@ func TestResolveArticleTransientSearchErrorRetries(t *testing.T) {
 				return
 			}
 			w.Header().Set("content-type", "application/json")
-			_, _ = fmt.Fprintf(w, `{"results":[{"id":"777","text":"quote of %s"}]}`, cacheTestArticleID)
+			_, _ = fmt.Fprintf(w, `{"results":[{"id":"777","article":{"id":%q}}]}`, cacheTestArticleID)
+		case "/2/status/777":
+			w.Header().Set("content-type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"status":{"id":"777","article":{"id":%q}}}`, cacheTestArticleID)
 		case "/":
 			mirrorHits.Add(1)
 			http.NotFound(w, r)

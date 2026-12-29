@@ -1427,14 +1427,15 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		if target.kind == "article" {
 			h.svc.Invalidate(target.id)
 		}
-		trace.Log(ctx, "refresh", "cache invalidated")
+		trace.Log(ctx, "parse-cache", "cache=base/full outcome=refresh")
 		logging.Info(ctx, "refresh requested", "kind", target.kind)
 	}
 	runner.set(0.35)
+	view := target.view()
 	// Parsing must finish, not time out: translation, parent and quote chains can
 	// legitimately take a while, and a truncated result is worse than a slow one.
 	lookupCtx, cancel := context.WithTimeout(ctx, 100*time.Second)
-	tweet, err := h.svc.Full(lookupCtx, id)
+	tweet, _, err := h.svc.FullWithView(lookupCtx, id, view)
 	cancel()
 	if err != nil || tweet == nil {
 		trace.Log(ctx, "lookup", "failed")
@@ -1445,7 +1446,6 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 	trace.Log(ctx, "lookup", "ok text=%d media=%d quote=%v parent=%v translation=%v",
 		len([]rune(tweet.Text)), len(tweet.Media), tweet.Quote != nil, tweet.Parent != nil, tweet.Translation != "")
 	runner.set(0.68)
-	view := target.view()
 	if view.TranslationOnly && tweet.Article != nil {
 		h.svc.TranslateArticleWithin(ctx, tweet.Article, articleTranslateBudget)
 	}
@@ -1761,7 +1761,7 @@ func (h *Handler) sendDirectRich(ctx context.Context, chatID, replyTo, kind, id,
 	if h.cfg.Traces != nil && trace.ID(ctx) == "" {
 		ctx = h.cfg.Traces.ToContext(ctx, h.cfg.Traces.Start())
 	}
-	tweet, err := h.svc.Full(ctx, id)
+	tweet, _, err := h.svc.FullWithView(ctx, id, view)
 	if err != nil || tweet == nil {
 		_, _ = h.sendRich(ctx, chatID, replyTo,
 			failureText(ctx, deliveryTarget{kind: kind, id: id}, "推文不存在或暂时不可见"))

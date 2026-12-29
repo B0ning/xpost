@@ -811,25 +811,25 @@ func (s *server) tweet(w http.ResponseWriter, r *http.Request) {
 	trace.Log(r.Context(), "web-parse", "quick=%t refresh=%t", quick, refresh)
 	id, err := s.cfg.Tweets.Resolve(r.Context(), raw)
 	if err != nil {
-		writeTweetError(w, err)
+		writeTweetError(w, r.Context(), err)
 		return
 	}
 	if refresh {
 		s.cfg.Tweets.Invalidate(id)
 		s.invalidateCards(id)
-		trace.Log(r.Context(), "refresh", "web cache invalidated for %s", id)
+		trace.Log(r.Context(), "parse-cache", "cache=base/full outcome=refresh")
 	}
 	view := cardView(r)
 	if quick {
 		tweet, err := s.cfg.Tweets.Base(r.Context(), id)
 		if err != nil {
-			writeTweetError(w, err)
+			writeTweetError(w, r.Context(), err)
 			return
 		}
 		payload := s.cfg.Tweets.Present(tweet, view)
 		// An article is translated on the full path only; the quick payload is
 		// marked pending so the page asks for the projected full result.
-		if service.NeedsMore(tweet) || (view.TranslationOnly && tweet.Article != nil) {
+		if service.NeedsMore(tweet, view) || (view.TranslationOnly && tweet.Article != nil) {
 			copyTweet := *payload
 			copyTweet.TranslationPending = true
 			payload = &copyTweet
@@ -850,7 +850,7 @@ func (s *server) tweet(w http.ResponseWriter, r *http.Request) {
 					bgCtx = s.cfg.Traces.ToContext(bgCtx, traceID)
 				}
 				started := time.Now()
-				_, err := s.cfg.Tweets.Full(bgCtx, id)
+				_, _, err := s.cfg.Tweets.FullWithView(bgCtx, id, view)
 				outcome := "ok"
 				switch {
 				case errors.Is(err, context.DeadlineExceeded):
@@ -873,9 +873,9 @@ func (s *server) tweet(w http.ResponseWriter, r *http.Request) {
 		writeJSONEtag(w, r, payload)
 		return
 	}
-	tweet, err := s.cfg.Tweets.Full(r.Context(), id)
+	tweet, _, err := s.cfg.Tweets.FullWithView(r.Context(), id, view)
 	if err != nil {
-		writeTweetError(w, err)
+		writeTweetError(w, r.Context(), err)
 		return
 	}
 	if view.TranslationOnly && tweet.Article != nil {
@@ -884,17 +884,40 @@ func (s *server) tweet(w http.ResponseWriter, r *http.Request) {
 	writeJSONEtag(w, r, s.cfg.Tweets.Present(tweet, view))
 }
 
-func writeTweetError(w http.ResponseWriter, err error) {
+func writeTweetError(w http.ResponseWriter, ctx context.Context, err error) {
+	status, code, message, outcome := tweetError(err)
+	trace.Log(ctx, "web-parse", "outcome=%s error_code=%s status=%d", outcome, code, status)
+	writeError(w, status, code, message)
+}
+
+func tweetError(err error) (status int, code, message, outcome string) {
 	switch {
 	case errors.Is(err, service.ErrInvalidURL):
-		writeError(w, http.StatusBadRequest, "INVALID_URL", "无法识别推文链接")
+		return http.StatusBadRequest, "INVALID_URL", "无法识别推文链接", "invalid_url"
 	case errors.Is(err, service.ErrNotFound), errors.Is(err, upstream.ErrNotFound):
-		writeError(w, http.StatusNotFound, "TWEET_NOT_FOUND", "推文不存在或不可见")
+		return http.StatusNotFound, "TWEET_NOT_FOUND", "推文不存在或不可见", "not_found"
 	case errors.Is(err, context.DeadlineExceeded):
-		writeError(w, http.StatusGatewayTimeout, "TWEET_TIMEOUT", "解析超时")
+		return http.StatusGatewayTimeout, "TWEET_TIMEOUT", "解析超时", "timeout"
+	case errors.Is(err, context.Canceled):
+		return 499, "TWEET_CANCELED", "解析已取消", "canceled"
 	default:
-		writeError(w, http.StatusBadGateway, "TWEET_FAILED", "解析失败")
+		return http.StatusBadGateway, "TWEET_FAILED", "解析失败", "error"
 	}
+}
+
+func (s *server) traceOG(w http.ResponseWriter, r *http.Request) *http.Request {
+	if s.cfg.Traces == nil {
+		return r
+	}
+	id := s.cfg.Traces.Start()
+	w.Header().Set("x-trace-id", id)
+	return r.WithContext(s.cfg.Traces.ToContext(r.Context(), id))
+}
+
+func writeOGParseError(w http.ResponseWriter, ctx context.Context, err error) {
+	status, code, message, outcome := tweetError(err)
+	trace.Log(ctx, "og-parse", "outcome=%s error_code=%s status=%d", outcome, code, status)
+	http.Error(w, message, status)
 }
 
 func writeJSONEtag(w http.ResponseWriter, r *http.Request, value any) {
@@ -1555,11 +1578,11 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 		// Thumb previews serve quick data directly: translation may take far
 		// longer than Telegram's preview fetch allows.
 		quickCtx, quickCancel := context.WithTimeout(ctx, 5*time.Second)
-		tweet, err = s.cfg.Tweets.Card(quickCtx, id)
+		tweet, err = s.cfg.Tweets.CardWithView(quickCtx, id, view)
 		quickCancel()
 	} else {
 		fullCtx, fullCancel := context.WithTimeout(ctx, s.cardFullTimeout())
-		tweet, partial, err = s.cfg.Tweets.FullWithPartial(fullCtx, id)
+		tweet, partial, err = s.cfg.Tweets.FullWithView(fullCtx, id, view)
 		fullCancel()
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1570,7 +1593,7 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 			logging.Warn(ctx, "card full parse failed, falling back", "id", id, "err", err)
 			fallback = true
 			fallbackCtx, fallbackCancel := context.WithTimeout(ctx, 5*time.Second)
-			tweet, err = s.cfg.Tweets.Card(fallbackCtx, id)
+			tweet, err = s.cfg.Tweets.CardWithView(fallbackCtx, id, view)
 			fallbackCancel()
 		}
 	}
@@ -1792,18 +1815,12 @@ func (s *server) tweetPage(w http.ResponseWriter, r *http.Request) {
 		s.serveShell(w, r, "")
 		return
 	}
+	r = s.traceOG(w, r)
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	tweet, err := s.cfg.Tweets.Full(ctx, id)
 	if err != nil {
-		tweet, err = s.cfg.Tweets.Base(ctx, id)
-	}
-	if err != nil || tweet == nil {
-		if errors.Is(err, service.ErrNotFound) || errors.Is(err, upstream.ErrNotFound) {
-			http.Error(w, "推文不存在或不可见", http.StatusNotFound)
-			return
-		}
-		s.serveShell(w, r, "")
+		writeOGParseError(w, ctx, err)
 		return
 	}
 	canonical := "https://x.com/" + url.PathEscape(firstNonEmpty(user, tweet.Author.ScreenName, "i")) + "/status/" + id
@@ -1820,16 +1837,17 @@ func (s *server) articlePage(w http.ResponseWriter, r *http.Request) {
 		s.serveShell(w, r, "")
 		return
 	}
+	r = s.traceOG(w, r)
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	id, err := s.cfg.Tweets.Resolve(ctx, "/i/article/"+articleID)
 	if err != nil {
-		http.Error(w, "长文章不存在或暂时无法解析", http.StatusNotFound)
+		writeOGParseError(w, ctx, err)
 		return
 	}
 	tweet, err := s.cfg.Tweets.Full(ctx, id)
-	if err != nil || tweet == nil {
-		s.serveShell(w, r, "")
+	if err != nil {
+		writeOGParseError(w, ctx, err)
 		return
 	}
 	meta := ogMeta(tweet, "https://x.com/i/article/"+articleID, s.cfg.PublicBase)

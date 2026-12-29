@@ -288,8 +288,8 @@ func TestTranslateArticleWithinBudgetAppliesFallbackAndStopsBackground(t *testin
 		t.Fatalf("budget fallback translation length = %d, want %d", len(article.Translation), len(article.Body))
 	}
 	for index, block := range article.Translation {
-		if block.Text != article.Body[index].Text {
-			t.Fatalf("budget fallback block %d = %q, want source %q", index, block.Text, article.Body[index].Text)
+		if block.Text != model.TranslationUnavailable {
+			t.Fatalf("budget fallback block %d = %q, want unavailable notice", index, block.Text)
 		}
 	}
 	for range 3 {
@@ -346,8 +346,8 @@ func TestTranslateArticleWithinBudgetWaitingOnSharedFlightAppliesFallback(t *tes
 
 	waiter := &model.Article{ID: leader.ID, Body: append([]model.ArticleBlock(nil), leader.Body...)}
 	svc.TranslateArticleWithin(context.Background(), waiter, 50*time.Millisecond)
-	if len(waiter.Translation) != len(waiter.Body) || waiter.Translation[0].Text != leader.Body[0].Text {
-		t.Fatalf("waiter budget fallback = %#v, want source blocks", waiter.Translation)
+	if len(waiter.Translation) != len(waiter.Body) || waiter.Translation[0].Text != model.TranslationUnavailable {
+		t.Fatalf("waiter budget fallback = %#v, want unavailable notice", waiter.Translation)
 	}
 
 	unblock()
@@ -373,13 +373,7 @@ func TestTranslateArticleCloneReusesCompletedTranslation(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("first call translation requests = %d, want 1", calls.Load())
 	}
-	key := articleTranslateKeyFor(article)
-	svc.translateMu.Lock()
-	_, stored := svc.translateResults[key]
-	svc.translateMu.Unlock()
-	if !stored {
-		t.Fatal("completed article translation was not stored for cloned Full responses")
-	}
+	before := svc.translateResults.stats.Hits
 
 	clone := &model.Article{
 		ID:    article.ID,
@@ -387,8 +381,8 @@ func TestTranslateArticleCloneReusesCompletedTranslation(t *testing.T) {
 		Body:  append([]model.ArticleBlock(nil), source...),
 	}
 	svc.TranslateArticle(context.Background(), clone)
-	if calls.Load() != 1 {
-		t.Fatalf("clone translation requests = %d, want cached result", calls.Load())
+	if _, _, stats := svc.CacheStats(); stats.Hits != before+1 || calls.Load() != 1 {
+		t.Fatalf("clone did not hit article cache: requests=%d stats=%+v", calls.Load(), stats)
 	}
 	if len(clone.Translation) != 1 || clone.Translation[0].Text != "这是克隆复用的中文译文" {
 		t.Fatalf("clone translation = %#v", clone.Translation)

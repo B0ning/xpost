@@ -26,7 +26,7 @@ func newTestService(t *testing.T) *Service {
 
 // A failed translator must leave the article rendered once, not duplicated and
 // not half-filled.
-func TestTranslateArticleKeepsSourceOnFailure(t *testing.T) {
+func TestTranslateArticleMarksUnavailableWithoutChangingSource(t *testing.T) {
 	svc := newTestService(t)
 	article := &model.Article{
 		Title: "Title",
@@ -38,8 +38,9 @@ func TestTranslateArticleKeepsSourceOnFailure(t *testing.T) {
 	if len(article.Translation) != len(article.Body) {
 		t.Fatalf("translation length = %d", len(article.Translation))
 	}
-	if article.Translation[0].Text != "body" {
-		t.Fatalf("source block changed: %q", article.Translation[0].Text)
+	if article.Body[0].Text != "body" || article.Translation[0].Text != model.TranslationUnavailable ||
+		article.TranslationState != model.ArticleTranslationUnavailable {
+		t.Fatalf("failed translation = %#v", article)
 	}
 	if article.TranslatedTitle != "" {
 		t.Fatalf("failed translation produced a title: %q", article.TranslatedTitle)

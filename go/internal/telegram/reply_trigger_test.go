@@ -54,7 +54,7 @@ func newReplyTestEnv(t *testing.T) *replyTestEnv {
 	tgFake := &telegramFake{}
 	tgServer := httptest.NewServer(http.HandlerFunc(tgFake.handler))
 	t.Cleanup(tgServer.Close)
-	store := trace.NewStore(200, 20)
+	store := trace.NewStore(200, 128)
 	handler := New(Config{
 		Token: "reply-test-token", APIBase: tgServer.URL, PublicBase: "https://xpost.test",
 		Client: tgServer.Client(), Traces: store, BotUsername: replyTestBotUsername,

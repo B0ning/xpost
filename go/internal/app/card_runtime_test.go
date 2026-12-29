@@ -455,7 +455,7 @@ func TestPartialFullCardAndCoverRecoverAfterProvider504(t *testing.T) {
 		t.Fatalf("expected main 504 and translated quote: full=%+v err=%v failures=%d", first, err, failures.Load())
 	}
 	events, _ := traces.Lookup(traceID)
-	if !bytes.Contains(events, []byte("main failed")) || !bytes.Contains(events, []byte("quote ok depth=1")) {
+	if !bytes.Contains(events, []byte("part=post outcome=partial")) || !bytes.Contains(events, []byte("quote ok depth=1")) {
 		t.Errorf("trace does not distinguish the failed main post and successful quote: %s", events)
 	}
 	fold := rich.BuildWith(first, rich.Options{})

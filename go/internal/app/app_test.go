@@ -470,7 +470,7 @@ func TestLinkPanelEndpoint(t *testing.T) {
 	request(http.MethodGet, ownerPath+"&root=https://root.test/", "", http.StatusBadRequest)
 	request(http.MethodGet, ownerPath+"&root=%QZ", "", http.StatusBadRequest)
 	request(http.MethodGet, "/api/card/nope?panel=link", "", http.StatusNotFound)
-	request(http.MethodGet, "/api/card/10007?panel=link", "", http.StatusNotFound)
+	request(http.MethodGet, "/api/card/10007?panel=link", "", http.StatusBadGateway)
 
 	failed := request(http.MethodGet, "/api/card/10005?panel=link&root=12345&t=1", "", http.StatusOK)
 	missing := request(http.MethodGet, "/api/card/10006?panel=link", "", http.StatusOK)

@@ -207,9 +207,9 @@ func TestPresentArticleWithoutTranslationIsExplicit(t *testing.T) {
 				{Type: "p", Text: "hello"},
 				{Type: "p", Text: "中文段落"},
 			},
-			// Failed translation leaves the source in the parallel slots.
+			TranslationState: model.ArticleTranslationPartial,
 			Translation: []model.ArticleBlock{
-				{Type: "p", Text: "hello"},
+				{Type: "p", Text: model.TranslationUnavailable},
 				{Type: "p", Text: "中文段落"},
 			},
 		},
