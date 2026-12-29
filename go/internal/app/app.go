@@ -244,11 +244,11 @@ func New(cfg Config) *server {
 			DisableGuestQueries: cfg.TelegramGuestDisabled, InlineReassertDelay: 2 * time.Second,
 		}, cfg.Tweets)
 		s.telegram = tg
-		s.updates = newUpdateQueue(tg, s.metrics, updateWorkers, updateQueueLen)
-		s.fastUpdates = newUpdateQueue(tg, s.metrics, fastUpdateWorkers, fastUpdateQueueLen)
-		s.chosen = newUpdateQueue(tg, s.metrics, chosenWorkers, chosenQueueLen)
-		s.guestUpdates = newUpdateQueue(tg, s.metrics, guestWorkers, guestQueueLen)
-		s.fyTranslate = newUpdateQueue(tg, s.metrics, cfg.TelegramTextTranslateWorkers, cfg.TelegramTextTranslateQueueLen)
+		s.updates = newLifecycleQueue(s.life, tg, s.metrics, updateWorkers, updateQueueLen)
+		s.fastUpdates = newLifecycleQueue(s.life, tg, s.metrics, fastUpdateWorkers, fastUpdateQueueLen)
+		s.chosen = newLifecycleQueue(s.life, tg, s.metrics, chosenWorkers, chosenQueueLen)
+		s.guestUpdates = newLifecycleQueue(s.life, tg, s.metrics, guestWorkers, guestQueueLen)
+		s.fyTranslate = newLifecycleQueue(s.life, tg, s.metrics, cfg.TelegramTextTranslateWorkers, cfg.TelegramTextTranslateQueueLen)
 	}
 	if cfg.TelegramGuestDisabled {
 		s.setGuestStatus("disabled")

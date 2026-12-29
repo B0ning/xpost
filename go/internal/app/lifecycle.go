@@ -72,6 +72,11 @@ func (s *server) StopAdmission() {
 	}
 	life.stopping = true
 	close(life.admissionClosed)
+	for _, q := range s.updateQueues() {
+		if q != nil {
+			q.stop()
+		}
+	}
 	go func() {
 		life.work.Wait()
 		life.cancel()
