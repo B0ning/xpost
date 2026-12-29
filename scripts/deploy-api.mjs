@@ -3,7 +3,7 @@ import { readResponseBytes } from './deploy-lib.mjs';
 export const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export function createCloadyClient({ base, token, fetchImpl = globalThis.fetch, pause = delay }) {
-  return async function request(route, { method = 'GET', body, reconcile, operation = '平台操作' } = {}) {
+  return async function request(route, { method = 'GET', body, reconcile, operation = '平台操作', signal } = {}) {
     if (!route.startsWith('/') || route.startsWith('//')) throw new Error('无效的平台 API 路径');
     const readOnly = method === 'GET';
     for (let attempt = 1; ; attempt++) {
@@ -11,8 +11,9 @@ export function createCloadyClient({ base, token, fetchImpl = globalThis.fetch, 
       let status;
       let failure;
       try {
+        const timeout = AbortSignal.timeout(30_000);
         response = await fetchImpl(base + route, {
-          method, redirect: 'error', signal: AbortSignal.timeout(60_000),
+          method, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
           headers: {
             authorization: `Bearer ${token}`, accept: 'application/json',
             ...(body === undefined ? {} : { 'content-type': 'application/json' }),
@@ -30,18 +31,25 @@ export function createCloadyClient({ base, token, fetchImpl = globalThis.fetch, 
         failure = status ? `HTTP ${status} 响应无法确认` : '未取得平台回执';
       }
       if (status === 402) throw new Error(`${operation}：平台要求付费确认，操作已停止`);
-      const uncertain = status === undefined || status >= 500 || response?.ok === true;
+      const uncertain = status === undefined || status === 408 || status >= 500 || response?.ok === true;
       if (!readOnly) {
         if (reconcile && (uncertain || status === 409)) {
-          const observed = await reconcile();
-          if (observed !== undefined) return observed;
+          try {
+            const observed = await reconcile();
+            if (observed !== undefined) return observed;
+          } catch {
+            const error = new Error(`${operation}：写入后复核未完成`);
+            error.status = status;
+            error.uncertain = true;
+            throw error;
+          }
         }
         const error = new Error(`${operation}：${failure}`);
         error.status = status;
         error.uncertain = uncertain;
         throw error;
       }
-      if ((!uncertain && status !== 429) || attempt >= 3) {
+      if ((!uncertain && status !== 429) || attempt >= 3 || signal?.aborted) {
         const error = new Error(`${operation}：${failure}`);
         error.status = status;
         throw error;
@@ -51,10 +59,11 @@ export function createCloadyClient({ base, token, fetchImpl = globalThis.fetch, 
   };
 }
 
-export async function readPublicJSON(base, route, fetchImpl = globalThis.fetch) {
+export async function readPublicJSON(base, route, fetchImpl = globalThis.fetch, signal) {
   const url = new URL(route, base);
+  const timeout = AbortSignal.timeout(10_000);
   const response = await fetchImpl(url, {
-    redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(10_000),
+    redirect: 'error', cache: 'no-store', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     headers: { 'cache-control': 'no-cache', accept: 'application/json' },
   });
   if (!response.ok) {
