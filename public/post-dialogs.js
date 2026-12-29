@@ -1,6 +1,6 @@
 import { h } from './dom.js';
 import { diagnosticPanel, LocalFailure, reportFailure } from './diagnostics.js';
-import { fetchMedia, imageProxy, saveImageFiles } from './media-resources.js';
+import { imageProxy, saveImageFiles } from './media-resources.js';
 import { imageFilename, mediaImageUrl } from './post-data.js';
 import { ExportSizeError, renderImage, renderPreview } from './post-export.js';
 
@@ -80,7 +80,7 @@ export async function openExportDialog(getSnapshot, trigger, onClose) {
     reportFailure(diagnostics, op, error, snapshot?.reference,
       error instanceof ExportSizeError ? error.message : '');
   };
-  const mediaError = (operation) => (error) => report(operation, error);
+  const renderOptions = (operation) => ({ signal, mediaFetch: snapshot.mediaFetch, onMediaError: (error) => report(operation, error) });
   save.addEventListener('click', async () => {
     if (save.disabled || save.getAttribute('aria-disabled') === 'true') return;
     save.setAttribute('aria-disabled', 'true');
@@ -89,7 +89,7 @@ export async function openExportDialog(getSnapshot, trigger, onClose) {
     try {
       const output = format.value === 'image/png' && !paginate.checked && !preview.firstPage
         ? preview.blob
-        : await renderImage(snapshot.tweet, { mime: format.value, paginate: paginate.checked, signal, onMediaError: mediaError('export-render') });
+        : await renderImage(snapshot.tweet, { ...renderOptions('export-render'), mime: format.value, paginate: paginate.checked });
       signal.throwIfAborted();
       operation = 'export-save';
       const blobs = Array.isArray(output) ? output : [output];
@@ -108,7 +108,7 @@ export async function openExportDialog(getSnapshot, trigger, onClose) {
   try {
     snapshot = await getSnapshot();
     if (signal.aborted) return;
-    preview = await renderPreview(snapshot.tweet, { signal, onMediaError: mediaError('export-preview') });
+    preview = await renderPreview(snapshot.tweet, renderOptions('export-preview'));
     if (signal.aborted) return;
     const url = URL.createObjectURL(preview.blob);
     signal.addEventListener('abort', () => {
@@ -129,7 +129,7 @@ export async function openExportDialog(getSnapshot, trigger, onClose) {
   }
 }
 
-export function showViewer(photos, startIndex, tweet, reference, trigger, restore) {
+export function showViewer(photos, startIndex, { tweet, reference, mediaFetch }, trigger, restore) {
   const { dialog, close, show, closeButton, signal } = openModal({ title: '图片查看器', closeLabel: '关闭查看器', trigger, restore });
   let index = startIndex;
   let current;
@@ -163,7 +163,7 @@ export function showViewer(photos, startIndex, tweet, reference, trigger, restor
     diagnostics.hidden = true;
     status.textContent = '正在加载图片…';
     try {
-      const { blob, reference: resource } = await fetchMedia(src, { signal: session.signal });
+      const { blob, reference: resource } = await mediaFetch(src, { signal: session.signal });
       if (session.signal.aborted) return;
       objectUrl = URL.createObjectURL(blob);
       image.src = objectUrl;
@@ -186,7 +186,7 @@ export function showViewer(photos, startIndex, tweet, reference, trigger, restor
     const selected = index;
     try {
       const src = imageProxy(mediaImageUrl(photos[selected]));
-      const blob = currentBlob ?? (await fetchMedia(src, { signal })).blob;
+      const blob = currentBlob ?? (await mediaFetch(src, { signal })).blob;
       const filename = imageFilename(tweet).replace(/\.png$/, '') + `-${selected + 1}.jpg`;
       await saveImageFiles([blob], () => filename, { signal, share: true });
       close();

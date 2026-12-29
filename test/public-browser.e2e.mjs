@@ -15,6 +15,7 @@ const publicDir = path.join(repo, 'public');
 const shots = path.join(repo, '.local', 'web-e2e');
 const viewport = { width: 390, height: 844 };
 const pngSignature = '89504e470d0a1a0a';
+const mediaTraceHeader = 'x-media-trace-link';
 const mime = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 'text/html', '.css': 'text/css' };
 const qrScript = createRequire(import.meta.url).resolve('jsqr');
 const host = 'https://x.com/fixture/status/';
@@ -40,9 +41,15 @@ async function startStaticServer() {
         });
         response.end('<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90"><rect width="160" height="90" fill="#f90"/></svg>');
       };
+      if (key === 'trace-redirect' || key === 'trace-local-redirect') {
+        const location = key === 'trace-redirect' ? 'https://synthetic.invalid/api/img?redirected=1'
+          : '/api/img?u=https%3A%2F%2Fpbs.twimg.com%2Fmedia%2Ftrace-target.jpg';
+        response.writeHead(302, { location, 'cache-control': 'no-store' }).end();
+        return;
+      }
       if (request.headers['sec-fetch-dest'] === 'empty' && held.has(key)) {
         const closed = once(response, 'close').then(() => !response.writableEnded);
-        images.emit(key, { send, closed });
+        images.emit(key, { send, closed, link: request.headers[mediaTraceHeader] });
       } else {
         send();
       }
@@ -74,7 +81,7 @@ async function startStaticServer() {
   };
 }
 
-async function fixturePage(context, base) {
+async function fixturePage(context, base, allowedExternal) {
   const page = await context.newPage();
   page.setDefaultTimeout(7500);
   const bad = [];
@@ -82,7 +89,8 @@ async function fixturePage(context, base) {
   const traffic = [];
   page.on('request', (request) => {
     const url = new URL(request.url());
-    if (url.protocol.startsWith('http') && (url.origin !== base || request.method() !== 'GET' || url.pathname.startsWith('/api/trace'))) {
+    if (url.href !== allowedExternal && url.protocol.startsWith('http') &&
+        (url.origin !== base || request.method() !== 'GET' || url.pathname.startsWith('/api/trace'))) {
       traffic.push(`${request.method()} ${url.pathname}`);
     }
   });
@@ -606,6 +614,137 @@ async function copySummary(page, panel, code, parse, resource) {
   assert.equal(extra, undefined);
 }
 
+async function mediaTraceCases(context, environment) {
+  const { base, hold, image, release } = environment;
+  const external = 'https://synthetic.invalid/api/img';
+  const { page, verify } = await fixturePage(context, base, external);
+  const quickLink = 'fixture.quick.opaque-link';
+  const fullLink = 'fixture.full.opaque-link';
+  const errorLink = 'fixture.error.not-accepted';
+  const post = rootPost('81818', { media: [photo('trace-photo')] });
+  const scope = `/fixture/status/${post.id}`;
+  const localImage = (key) => `/api/img?u=${encodeURIComponent(photo(key).url)}`;
+  const fullGate = deferred();
+  const leaks = [];
+  const containsLink = (text) => [quickLink, fullLink, errorLink].some((link) => text.includes(link));
+  page.on('console', (message) => { if (containsLink(message.text())) leaks.push('console'); });
+  page.on('request', (request) => { if (containsLink(request.url())) leaks.push('request URL'); });
+  const tweetRequestLinks = [];
+  await page.route('**/api/tweet?**', async (route) => {
+    const request = route.request();
+    const params = new URL(request.url()).searchParams;
+    const quick = params.has('quick');
+    const path = params.get('url');
+    tweetRequestLinks.push(request.headers()[mediaTraceHeader]);
+    if (path.endsWith('/82828') && quick) {
+      return route.fulfill({ status: 503, headers: { [mediaTraceHeader]: errorLink } });
+    }
+    if (path === scope && !quick) await fullGate.promise;
+    const token = path === scope ? (quick ? quickLink : fullLink)
+      : path.endsWith('/83838') && quick ? quickLink : undefined;
+    const tweet = path === scope ? { ...post, translation: quick ? '' : 'Full media translation', translationPending: quick }
+      : rootPost(path.split('/').at(-1));
+    return route.fulfill({ json: tweet, headers: token ? { [mediaTraceHeader]: token } : {} });
+  });
+
+  const nativeImage = page.waitForRequest((request) => request.resourceType() === 'image' && request.url().includes('trace-photo.jpg'));
+  await openPost(page, base, post.id);
+  assert.equal((await nativeImage).headers()[mediaTraceHeader], undefined, 'Native image must stay unlinked');
+  hold('trace-photo');
+  const quickStarted = image('trace-photo');
+  await page.getByRole('button', { name: '查看图片 1/1' }).click();
+  const quickPhoto = await quickStarted;
+  assert.equal(quickPhoto.link, quickLink);
+  fullGate.resolve();
+  await page.getByText('Full media translation', { exact: true }).waitFor();
+  quickPhoto.send();
+  const gallery = page.getByRole('dialog', { name: '图片查看器' });
+  await gallery.locator('img[src^="blob:"]').waitFor();
+  await page.keyboard.press('Escape');
+
+  const fullStarted = image('trace-photo');
+  await page.locator('.js-export').click();
+  const fullPhoto = await fullStarted;
+  assert.equal(fullPhoto.link, fullLink);
+  fullPhoto.send();
+  const preview = page.getByRole('dialog', { name: '导出预览' });
+  const confirm = await confirmImage(preview);
+  await preview.locator('.export-format').selectOption('image/jpeg');
+  const savedPhoto = image('trace-photo');
+  const savedFile = page.waitForEvent('download');
+  await confirm.click();
+  const forSave = await savedPhoto;
+  assert.equal(forSave.link, fullLink);
+  forSave.send();
+  await assertDownload(await savedFile, 'jpg');
+  release('trace-photo');
+  await preview.waitFor({ state: 'detached' });
+  await page.getByRole('button', { name: '复制原帖链接' }).click();
+  await page.getByText('已复制', { exact: true }).waitFor();
+  assert.equal(await readClipboard(page), post.url);
+
+  const concurrentURL = localImage('trace-overlap');
+  const releaseConcurrent = deferred();
+  const seen = [];
+  const routeRequest = (path) => page.route((url) => url.href === base + path, async (route) => {
+    seen.push([path, route.request().headers()[mediaTraceHeader]]);
+    if (path === concurrentURL) await releaseConcurrent.promise;
+    await route.fulfill({ body: 'fixture' });
+  });
+  const otherMedia = ['/api/video/preview.mp4?u=fixture', '/api/hls?u=fixture', `/api/card/${post.id}?cover=1`];
+  const notMedia = '/api/img-not-a-proxy?u=fixture';
+  const redirect = localImage('trace-redirect');
+  const unlinkedRedirect = localImage('trace-local-redirect');
+  await Promise.all([concurrentURL, notMedia, ...otherMedia].map(routeRequest));
+  const outbound = [];
+  await page.route((url) => url.origin + url.pathname === external, (route) => {
+    outbound.push([route.request().url(), route.request().headers()[mediaTraceHeader]]);
+    return route.fulfill({ headers: { 'access-control-allow-origin': '*' }, body: 'external fixture' });
+  });
+  const observe = (path) => page.waitForRequest((request) => request.url() === base + path);
+  const blocked = observe(redirect);
+  const followed = observe(unlinkedRedirect);
+  const arrivals = Promise.all([quickLink, fullLink, undefined].map((link) => page.waitForRequest((request) =>
+    request.url() === base + concurrentURL && request.headers()[mediaTraceHeader] === link))).finally(releaseConcurrent.resolve);
+  const requests = page.evaluate(async ({ scope, concurrentURL, otherMedia, notMedia, external, redirect, unlinkedRedirect }) => {
+    const { tweetRequests } = await import('/tweet-request.js');
+    const pair = tweetRequests(scope, {});
+    const quick = await pair.quick();
+    const full = await pair.full();
+    const fallback = tweetRequests('/fixture/status/83838', {});
+    await fallback.quick();
+    const withoutLink = await fallback.full();
+    const rejected = tweetRequests('/fixture/status/82828', {});
+    const error = await rejected.quick().catch((failure) => failure.code);
+    const afterError = await rejected.full();
+    const overlap = Promise.all([quick, quick, full, withoutLink].map(({ mediaFetch }) => mediaFetch(concurrentURL)));
+    const cross = await full.mediaFetch(external).then(({ blob }) => blob.text());
+    const redirectFailure = await full.mediaFetch(redirect).catch((failure) => failure.kind);
+    await Promise.all(otherMedia.map((path) => full.mediaFetch(path)));
+    await full.mediaFetch(notMedia);
+    const unlinked = await afterError.mediaFetch(unlinkedRedirect);
+    return { cross, redirectFailure, error, unlinkedType: unlinked.blob.type, sizes: (await overlap).map(({ blob }) => blob.size) };
+  }, { scope, concurrentURL, otherMedia, notMedia, external, redirect, unlinkedRedirect });
+  const [, rejectedRedirect, followedRedirect, results] = await Promise.all([arrivals, blocked, followed, requests]);
+  assert.equal(rejectedRedirect.headers()[mediaTraceHeader], fullLink);
+  assert.equal(followedRedirect.headers()[mediaTraceHeader], undefined);
+  assert.equal(results.unlinkedType, 'image/svg+xml');
+  assert.equal(results.cross, 'external fixture');
+  assert.equal(results.redirectFailure, 'network');
+  assert.equal(results.error, 'HTTP_503');
+  assert.deepEqual(results.sizes, [7, 7, 7, 7]);
+  assert.deepEqual(outbound, [[external, undefined]], 'Only the unlinked external probe may leave the origin');
+  assert.deepEqual(seen.filter(([path]) => path === concurrentURL).map(([, link]) => link).sort(), [fullLink, quickLink, undefined]);
+  for (const path of otherMedia) assert.deepEqual(seen.filter(([url]) => url === path), [[path, fullLink]]);
+  assert.deepEqual(seen.filter(([path]) => path === notMedia), [[notMedia, undefined]]);
+  assert.ok(tweetRequestLinks.every((value) => value === undefined), 'Media token leaked to parse requests');
+  assert.equal(containsLink(await page.content()), false);
+  assert.deepEqual(leaks, []);
+  verify();
+  await page.close();
+  console.log('媒体关联：原生无令牌、快照隔离与同快照共享、预览/JPEG、同源白名单、无令牌回退和禁止跳转通过');
+}
+
 async function mediaTimeout(context, environment) {
   const { base, hold, image, release } = environment;
   const { page, verify } = await fixturePage(context, base);
@@ -660,6 +799,7 @@ export async function runPublicRegressions(suite, executablePath) {
             verify();
             await page.close();
             await checkMobileExportTypography(context, environment.base);
+            await mediaTraceCases(context, environment);
             await mediaTimeout(context, environment);
           }
         }

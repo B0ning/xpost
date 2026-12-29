@@ -1,4 +1,5 @@
 import { responseReference } from './diagnostics.js';
+import { mediaFetchFor } from './media-resources.js';
 
 const MESSAGES = new Map([
   ['INVALID_URL', '无法识别帖子链接。'],
@@ -95,5 +96,5 @@ async function requestTweet(path, { quick = false, view, signal, continuation, a
     throw new TweetError('解析服务返回了无效结果，请重试。', 'INVALID_RESPONSE', reference);
   }
   if (quick) acceptContinuation(response.headers.get(CONTINUATION_HEADER));
-  return { tweet: data, reference };
+  return { tweet: data, reference, mediaFetch: mediaFetchFor(response) };
 }

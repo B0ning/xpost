@@ -514,7 +514,7 @@ function drawNotePanel(ctx, layout, x, y, width) {
 
 async function renderBounded(tweet, {
   mime = 'image/png', quality = 0.94, paginate = false, sliceHeight = 1600, scale = 3,
-  signal, onMediaError, preview = false,
+  signal, mediaFetch, onMediaError, preview = false,
 }) {
   const width = WIDTH;
   const pixelWidth = Math.round(width * scale);
@@ -547,7 +547,7 @@ async function renderBounded(tweet, {
   const assets = new Map();
   const imageFor = (url, timeout = 4000) => {
     if (!url) return Promise.resolve(null);
-    if (!assets.has(url)) assets.set(url, loadExportImage(imageProxy(url), { signal, timeout }).catch((error) => {
+    if (!assets.has(url)) assets.set(url, loadExportImage(imageProxy(url), { signal, timeout, mediaFetch }).catch((error) => {
       if (!signal.aborted) onMediaError?.(error);
       return null;
     }));

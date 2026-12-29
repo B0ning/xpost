@@ -169,7 +169,7 @@ async function boot() {
     share.href = tweetShareUrl(tweet);
     showReference(trace, reference, { onCopyError });
     updatePost(content, tweet, {
-      onPhoto: (photos, index, trigger) => showViewer(photos, index, tweet, reference, trigger,
+      onPhoto: (photos, index, trigger) => showViewer(photos, index, next, trigger,
         () => content.querySelectorAll('.card-main .media-item')[index] ?? archive),
       onMediaFailure: (operation, error, panel) => report(operation, error, reference, panel),
     }, notice);
