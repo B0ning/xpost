@@ -48,11 +48,14 @@ func TestCardMediaPolicyScopesRedirectsWithInjectedTransport(t *testing.T) {
 		},
 	}
 	r := New(Config{Client: client, AllowedHosts: map[string]struct{}{"media.test/photos": {}, ".cdn.test/media": {}}})
-	if got := r.fetchImage(context.Background(), "https://media.test/photos/redirect?token=fixture", true); got == nil || got.Bounds().Size() != (image.Point{X: 2, Y: 3}) {
+	got, release := r.fetchImage(context.Background(), "https://media.test/photos/redirect?token=fixture", true)
+	defer release()
+	if got == nil || got.Bounds().Size() != (image.Point{X: 2, Y: 3}) {
 		t.Fatalf("allowed redirected image: %v", got)
 	}
 	for _, denied := range []string{"https://media.test/photos/refused", "https://sub.media.test/photos/image.png", "https://media.test:9443/photos/image.png"} {
-		if got := r.fetchImage(context.Background(), denied, true); got != nil {
+		if got, release := r.fetchImage(context.Background(), denied, true); got != nil {
+			release()
 			t.Fatal("fetched a destination outside the configured media rules")
 		}
 	}

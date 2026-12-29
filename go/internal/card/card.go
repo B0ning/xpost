@@ -213,6 +213,12 @@ func New(cfg Config) *Renderer {
 	}
 }
 
+// SetDecodeBudget shares the process-wide image budget with the HTTP proxy.
+// It is called during app composition before any renderer work starts.
+func (r *Renderer) SetDecodeBudget(budget *imageutil.Budget) {
+	r.cfg.DecodeBudget = budget
+}
+
 // Ready verifies both font weights once and is safe for concurrent callers.
 func (r *Renderer) Ready() error {
 	r.readyOnce.Do(func() {
@@ -264,6 +270,14 @@ func (r *Renderer) RenderWithOptions(ctx context.Context, tweet *model.Tweet, qr
 	if err := r.prepareNodes(ctx, nodes); err != nil {
 		return nil, err
 	}
+	defer func() {
+		for _, node := range nodes {
+			if node.releaseMedia != nil {
+				node.releaseMedia()
+				node.releaseMedia = nil
+			}
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -729,6 +743,7 @@ type cardNode struct {
 	linkKind     string
 	linkDuration string
 	linkHeight   float64
+	releaseMedia func()
 }
 
 // cardTextBlock is one labelled body section. The translation comes first,
@@ -894,15 +909,32 @@ func planPhotoRow(images []image.Image, width int) (media []cardMedia, height in
 
 // prepareNodes fetches all avatars and media in parallel, then lays out each
 // node sequentially.
-func (r *Renderer) prepareNodes(ctx context.Context, nodes []*cardNode) error {
+func (r *Renderer) prepareNodes(ctx context.Context, nodes []*cardNode) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	type fetch struct {
-		node  *cardNode
-		media []image.Image
+		node     *cardNode
+		media    []image.Image
+		releases []func()
 	}
 	results := make([]fetch, len(nodes))
+	releaseResults := func() {
+		for i := range results {
+			for _, release := range results[i].releases {
+				if release != nil {
+					release()
+				}
+			}
+			results[i].releases = nil
+		}
+	}
+	owned := false
+	defer func() {
+		if !owned {
+			releaseResults()
+		}
+	}()
 	var wg sync.WaitGroup
 	for i, node := range nodes {
 		node := node
@@ -917,6 +949,7 @@ func (r *Renderer) prepareNodes(ctx context.Context, nodes []*cardNode) error {
 			slots++
 		}
 		results[i].media = make([]image.Image, slots)
+		results[i].releases = make([]func(), slots)
 		// The avatar occupies index 0; media follow; then the link thumbnail and
 		// the article cover, in the same order prepareNode reads them back.
 		wg.Add(1)
@@ -965,7 +998,7 @@ func (r *Renderer) prepareNodes(ctx context.Context, nodes []*cardNode) error {
 				inner.Add(1)
 				go func() {
 					defer inner.Done()
-					results[idx].media[t] = r.fetchImage(ctx, target, row && t > 0 && t <= limit)
+					results[idx].media[t], results[idx].releases[t] = r.fetchImage(ctx, target, row && t > 0 && t <= limit)
 				}()
 			}
 			inner.Wait()
@@ -980,8 +1013,17 @@ func (r *Renderer) prepareNodes(ctx context.Context, nodes []*cardNode) error {
 			return err
 		}
 		r.prepareNode(ctx, results[i].node, results[i].media)
+		releases := results[i].releases
+		results[i].node.releaseMedia = func() {
+			for _, release := range releases {
+				if release != nil {
+					release()
+				}
+			}
+		}
 	}
-	return ctx.Err()
+	owned = true
+	return nil
 }
 
 // stripMatchingURL deletes every body copy of a destination the card panel
@@ -1162,7 +1204,8 @@ func (r *Renderer) RenderLinkPanel(ctx context.Context, link *model.LinkCard) ([
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	thumbnail := r.fetchImage(ctx, strings.TrimSpace(link.Image), false)
+	thumbnail, releaseThumbnail := r.fetchImage(ctx, strings.TrimSpace(link.Image), false)
+	defer releaseThumbnail()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -2419,34 +2462,34 @@ func articleCoverURL(tweet *model.Tweet) string {
 	return strings.TrimSpace(tweet.Article.Cover)
 }
 
-func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize bool) image.Image {
+func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize bool) (image.Image, func()) {
 	if target == "" || ctx.Err() != nil {
-		return nil
+		return nil, func() {}
 	}
 	parsed, err := url.Parse(target)
 	if err != nil || !r.mediaPolicy.Allows(parsed) {
 		logging.Debug(ctx, "media fetch skipped", "reason", "destination not allowed")
-		return nil
+		return nil, func() {}
 	}
 	if r.recentlyFailed(target) {
 		logging.Debug(ctx, "media fetch skipped", "reason", "recent failure")
-		return nil
+		return nil, func() {}
 	}
 	if r.fetchSlots != nil {
 		select {
 		case r.fetchSlots <- struct{}{}:
 			defer func() { <-r.fetchSlots }()
 		case <-ctx.Done():
-			return nil
+			return nil, func() {}
 		}
 	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, func() {}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		logging.Debug(ctx, "media fetch skipped", "reason", "invalid request")
-		return nil
+		return nil, func() {}
 	}
 	req.Header.Set("user-agent", "XPost-Go/0.1")
 	req.Header.Set("accept", "image/*")
@@ -2457,13 +2500,13 @@ func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize b
 			r.rememberFailure(target)
 		}
 		logging.Debug(ctx, "media fetch failed", "reason", "transport")
-		return nil
+		return nil, func() {}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		r.rememberFailure(target)
 		logging.Debug(ctx, "media fetch failed", "reason", "status", "status", resp.StatusCode)
-		return nil
+		return nil, func() {}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxImage+1))
 	if err != nil || len(body) > maxImage {
@@ -2471,30 +2514,31 @@ func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize b
 			r.rememberFailure(target)
 		}
 		logging.Debug(ctx, "media fetch failed", "reason", "read")
-		return nil
+		return nil, func() {}
 	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, func() {}
 	}
 	r.clearFailure(target)
 	config, _, err := imageutil.CheckBytes(body)
 	if err != nil {
 		logging.Debug(ctx, "media fetch failed", "reason", "decode_limits")
-		return nil
+		return nil, func() {}
 	}
 	reserve, err := r.cfg.DecodeBudget.Reserve(ctx, int64(config.Width)*int64(config.Height))
 	if err != nil {
 		logging.Debug(ctx, "media fetch failed", "reason", "decode_budget")
-		return nil
+		return nil, func() {}
 	}
-	defer reserve()
 	img, _, err := image.Decode(bytes.NewReader(body))
 	if err != nil {
+		reserve()
 		logging.Debug(ctx, "media fetch failed", "reason", "decode")
-		return nil
+		return nil, func() {}
 	}
 	if ctx.Err() != nil {
-		return nil
+		reserve()
+		return nil, func() {}
 	}
 	bounds := img.Bounds()
 	const contentWidth = width - padding*2
@@ -2502,9 +2546,9 @@ func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize b
 		ratio := float64(contentWidth) / float64(bounds.Dx())
 		dst := image.NewRGBA(image.Rect(0, 0, contentWidth, int(float64(bounds.Dy())*ratio)))
 		xdraw.CatmullRom.Scale(dst, dst.Bounds(), img, bounds, xdraw.Over, nil)
-		return dst
+		return dst, reserve
 	}
-	return img
+	return img, reserve
 }
 
 // recentlyFailed stops repeated dials to an unreachable host: without it every

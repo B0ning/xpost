@@ -125,6 +125,7 @@ type Config struct {
 
 func ConfigFromEnv() Config {
 	hosts := defaultImageHosts()
+	decodeBudget := imageutil.NewBudget(256 << 20)
 	upstreamClient, videoClient := defaultMediaClients()
 	port := env("PORT", "3000")
 	adminPassword := admin.PasswordFromEnv()
@@ -165,9 +166,9 @@ func ConfigFromEnv() Config {
 			FallbackFiles:    fallbackFonts(),
 			AllowedHosts:     hosts,
 			FetchConcurrency: 4,
-			DecodeBudget:     imageutil.NewBudget(256 << 20),
+			DecodeBudget:     decodeBudget,
 		}),
-		DecodeBudget:                         imageutil.NewBudget(256 << 20),
+		DecodeBudget:                         decodeBudget,
 		CardTimeout:                          durationEnv("CARD_TIMEOUT_MS", defaultCardTimeout),
 		PublicBase:                           env("PUBLIC_ASSET_BASE", env("TELEGRAM_PUBLIC_BASE", "http://127.0.0.1:"+port)),
 		TelegramToken:                        strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
@@ -214,8 +215,13 @@ func New(cfg Config) *server {
 		})
 	}
 	mediaPolicy := configureMedia(&cfg)
+	if cfg.DecodeBudget == nil {
+		cfg.DecodeBudget = imageutil.NewBudget(256 << 20)
+	}
 	if cfg.Cards == nil {
-		cfg.Cards = card.New(card.Config{AllowedHosts: cfg.AllowedHosts})
+		cfg.Cards = card.New(card.Config{AllowedHosts: cfg.AllowedHosts, DecodeBudget: cfg.DecodeBudget})
+	} else {
+		cfg.Cards.SetDecodeBudget(cfg.DecodeBudget)
 	}
 	if cfg.Traces == nil {
 		cfg.Traces = trace.NewStore(400, 128)
