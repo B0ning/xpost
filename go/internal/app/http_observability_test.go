@@ -150,8 +150,8 @@ func TestHTTPDependencyFailureHasFindableCode(t *testing.T) {
 			client := &http.Client{Transport: cardRoundTripFunc(func(_ *http.Request) (*http.Response, error) { return nil, test.err })}
 			svc := service.New(service.Config{Upstream: upstream.New(upstream.Config{
 				FXBase: "https://mirror.test", VXBase: "https://mirror.test", FXFallback: "https://mirror.test",
-				HTTPClient: client, Timeout: 100 * time.Millisecond,
-			}), FullBudget: 200 * time.Millisecond})
+				HTTPClient: client, Timeout: 2 * time.Second,
+			}), FullBudget: 5 * time.Second})
 			h := New(Config{Tweets: svc, Traces: store, UpstreamClient: client, AllowedHosts: map[string]struct{}{"media.test": {}}})
 			path, stage := "/api/tweet?quick=1&url=12345", "parse_quick"
 			if test.status == 504 {

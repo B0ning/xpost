@@ -29,6 +29,7 @@ func TestHTTPParseAndOGDistinguishUpstreamOutcomes(t *testing.T) {
 		{"canceled", "TWEET_CANCELED", "canceled", 499, metrics.ReasonCanceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			logs := captureHTTPLogs(t)
 			fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch tc.name {
 				case "timeout":
@@ -56,12 +57,26 @@ func TestHTTPParseAndOGDistinguishUpstreamOutcomes(t *testing.T) {
 					cancel()
 					r = r.WithContext(ended)
 				}
-				w := httptest.NewRecorder()
-				h.ServeHTTP(w, r)
-				id := w.Header().Get("x-trace-id")
-				if w.Code != tc.want || id == "" {
-					t.Fatalf("%s status=%d trace=%q body=%s", target, w.Code, id, w.Body)
+				logs.Reset()
+				w := serveObserved(h, r)
+				id := w.Result().Header.Get(traceIDHeader)
+				events := readHTTPEvents(t, logs)
+				if len(events) != 1 {
+					t.Fatalf("%s did not log one HTTP terminal event: %s", target, logs)
 				}
+				stage, outcome := "status_page", tc.outcome
+				if strings.HasPrefix(target, "/api/") {
+					stage = "parse_full"
+				} else if strings.HasPrefix(target, "/i/article/") {
+					stage = "article_page"
+				}
+				switch outcome {
+				case "error":
+					outcome = "failed"
+				case "not_found":
+					outcome = "rejected"
+				}
+				assertHTTPReference(t, w, events[0], tc.want, stage, outcome, tc.code)
 				if strings.HasPrefix(target, "/api/") {
 					if !strings.Contains(w.Body.String(), tc.code) {
 						t.Fatalf("missing controlled error code %s: %s", tc.code, w.Body)

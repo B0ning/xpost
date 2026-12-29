@@ -796,7 +796,6 @@ func (s *server) tweet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ctx = s.cfg.Traces.Track(ctx)
-		r = r.WithContext(ctx)
 	}
 	trace.Log(ctx, "web-parse", "quick=%t refresh=%t", quick, refresh)
 	if refresh {
@@ -808,7 +807,7 @@ func (s *server) tweet(w http.ResponseWriter, r *http.Request) {
 	if quick {
 		tweet, err := s.cfg.Tweets.Base(ctx, id)
 		if err != nil {
-			writeTweetError(w, r.Context(), err)
+			writeTweetError(w, ctx, err)
 			return
 		}
 		if r.Method == http.MethodGet && trace.Retention(ctx) != "not_tracked" {
@@ -831,7 +830,7 @@ func (s *server) tweet(w http.ResponseWriter, r *http.Request) {
 	}
 	tweet, partial, err := s.cfg.Tweets.FullWithView(ctx, id, view)
 	if err != nil {
-		writeTweetError(w, r.Context(), err)
+		writeTweetError(w, ctx, err)
 		return
 	}
 	if partial {
@@ -858,24 +857,16 @@ func tweetError(err error) (status int, code, message, outcome string) {
 	case errors.Is(err, context.DeadlineExceeded):
 		return http.StatusGatewayTimeout, "TWEET_TIMEOUT", "解析超时", "timeout"
 	case errors.Is(err, context.Canceled):
-		return http.StatusBadRequest, "TWEET_CANCELED", "解析已取消", "canceled"
+		return 499, "TWEET_CANCELED", "解析已取消", "canceled"
 	default:
 		return http.StatusBadGateway, "TWEET_FAILED", "解析失败", "error"
 	}
 }
 
-func (s *server) traceOG(w http.ResponseWriter, r *http.Request) *http.Request {
-	if s.cfg.Traces == nil {
-		return r
-	}
-	id := s.cfg.Traces.Start()
-	w.Header().Set("x-trace-id", id)
-	return r.WithContext(s.cfg.Traces.ToContext(r.Context(), id))
-}
-
 func writeOGParseError(w http.ResponseWriter, ctx context.Context, err error) {
 	status, code, message, outcome := tweetError(err)
 	trace.Log(ctx, "og-parse", "outcome=%s error_code=%s status=%d", outcome, code, status)
+	markHTTPError(w, code)
 	http.Error(w, message, status)
 }
 
@@ -1774,8 +1765,7 @@ func (s *server) tweetPage(w http.ResponseWriter, r *http.Request) {
 		s.serveShell(w, r, "")
 		return
 	}
-	r = s.traceOG(w, r)
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(s.cfg.Traces.Track(r.Context()), 8*time.Second)
 	defer cancel()
 	tweet, err := s.cfg.Tweets.Full(ctx, id)
 	if err != nil {
@@ -1796,8 +1786,7 @@ func (s *server) articlePage(w http.ResponseWriter, r *http.Request) {
 		s.serveShell(w, r, "")
 		return
 	}
-	r = s.traceOG(w, r)
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(s.cfg.Traces.Track(r.Context()), 8*time.Second)
 	defer cancel()
 	id, err := s.cfg.Tweets.Resolve(ctx, "/i/article/"+articleID)
 	if err != nil {
@@ -2215,9 +2204,7 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
-	if rec, ok := w.(*statusRecorder); ok {
-		rec.errorCode = code
-	}
+	markHTTPError(w, code)
 	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": message}})
 }
 

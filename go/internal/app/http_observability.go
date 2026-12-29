@@ -89,7 +89,7 @@ func (s *server) logHTTP(r *http.Request, rec *statusRecorder, stage, route stri
 		outcome, code, level = "canceled", "REQUEST_CANCELED", slog.LevelWarn
 	case status == http.StatusNotModified:
 		outcome = "not_modified"
-	case code == "CARD_CANCELED" || outcome == "canceled":
+	case code == "TWEET_CANCELED" || code == "CARD_CANCELED" || outcome == "canceled":
 		outcome, level = "canceled", slog.LevelWarn
 	case status == http.StatusGatewayTimeout:
 		outcome, level = "timeout", slog.LevelWarn
@@ -224,6 +224,12 @@ func statusErrorCode(status int) string {
 			return "SERVER_ERROR"
 		}
 		return "REQUEST_REJECTED"
+	}
+}
+
+func markHTTPError(w http.ResponseWriter, code string) {
+	if r, ok := w.(*statusRecorder); ok {
+		r.errorCode = code
 	}
 }
 
