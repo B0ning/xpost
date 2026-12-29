@@ -1,0 +1,10 @@
+* text=auto
+/.dockerignore text eol=lf
+/.gitattributes text eol=lf
+/Dockerfile text eol=lf
+/docker-compose.yml text eol=lf
+/go/** text=auto eol=lf
+/public/** text=auto eol=lf
+*.ttf -text
+*.woff2 -text
+*.bin -text

@@ -204,7 +204,6 @@ func TestHealthDegradedOptionalSubsystems(t *testing.T) {
 		chosen:      &updateQueue{ch: make(chan map[string]any, 1)},
 	}
 	s.setWebhookStatus("set failed: unreachable")
-	s.setDeployStatus("failed: chat missing")
 	s.setGuestStatus("failed")
 	rec := httptest.NewRecorder()
 	s.health(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
@@ -216,7 +215,7 @@ func TestHealthDegradedOptionalSubsystems(t *testing.T) {
 		t.Fatalf("degraded body = %#v", body)
 	}
 	reasons := healthReasons(t, body)
-	for _, want := range []string{"telegram_webhook_failed", "deploy_log_failed", "telegram_guest_failed"} {
+	for _, want := range []string{"telegram_webhook_failed", "telegram_guest_failed"} {
 		if !containsString(reasons, want) {
 			t.Fatalf("degraded reasons = %v, want %q", reasons, want)
 		}
@@ -226,7 +225,6 @@ func TestHealthDegradedOptionalSubsystems(t *testing.T) {
 	}
 
 	s.setWebhookStatus("url=https://x.test/tg/webhook pending=0 last_error=none")
-	s.setDeployStatus("sent")
 	s.setGuestStatus("enabled")
 	rec = httptest.NewRecorder()
 	s.health(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))

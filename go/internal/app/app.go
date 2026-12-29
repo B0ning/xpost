@@ -95,6 +95,9 @@ type Config struct {
 	Port           string
 	Build          string
 	Version        string
+	SourceCommit   string
+	ArtifactDigest string
+	DeployRunID    string
 	PublicDir      string
 	AllowedHosts   map[string]struct{}
 	UpstreamClient *http.Client
@@ -111,9 +114,8 @@ type Config struct {
 	TelegramToken         string
 	TelegramBotUsername   string
 	TelegramGuestDisabled bool
+	WebhookManaged        bool
 	Traces                *trace.Store
-	DeployLogChat         string
-	DeployNotes           string
 	// Inline `fy` text translation limits and dedicated worker pool. Zero
 	// values fall back to the production defaults in New.
 	TrustedProxies                []*net.IPNet
@@ -155,6 +157,7 @@ func ConfigFromEnv() Config {
 		Port:           port,
 		Build:          env("BUILD", "dev"),
 		Version:        env("VERSION", "0.1.0"),
+		DeployRunID:    strings.TrimSpace(os.Getenv("XPOST_DEPLOY_RUN_ID")),
 		PublicDir:      strings.TrimSpace(os.Getenv("PUBLIC_DIR")),
 		AllowedHosts:   hosts,
 		UpstreamClient: newUpstreamClient(hosts, 15*time.Second),
@@ -180,8 +183,7 @@ func ConfigFromEnv() Config {
 		TelegramBotUsername:           strings.TrimSpace(os.Getenv("TELEGRAM_BOT_USERNAME")),
 		TelegramGuestDisabled:         telegramGuestQueriesDisabled(),
 		TrustedProxies:                clientip.ParseTrustedProxies(os.Getenv("TRUSTED_PROXIES")),
-		DeployLogChat:                 strings.TrimSpace(os.Getenv("DEPLOY_LOG_CHAT")),
-		DeployNotes:                   strings.TrimSpace(os.Getenv("DEPLOY_NOTES")),
+		WebhookManaged:                truthy(os.Getenv("TELEGRAM_WEBHOOK_MANAGED")),
 		TelegramTextTranslatePerMin:   intEnv("TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN", 6),
 		TelegramTextTranslateWorkers:  intEnv("TELEGRAM_TEXT_TRANSLATE_WORKERS", fyTranslateWorkers),
 		TelegramTextTranslateQueueLen: intEnv("TELEGRAM_TEXT_TRANSLATE_QUEUE_LEN", fyTranslateQueueLen),
@@ -274,14 +276,6 @@ func New(cfg Config) http.Handler {
 		go s.configureTelegram(tg)
 	} else {
 		s.setWebhookStatus("disabled")
-	}
-	switch {
-	case cfg.TelegramToken == "" || cfg.DeployLogChat == "" || cfg.DeployNotes == "":
-		s.setDeployStatus("skipped")
-	case !strings.HasPrefix(cfg.PublicBase, "https://"):
-		s.setDeployStatus("waiting for public base")
-	default:
-		go s.sendDeployLog(tg)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", s.health)
@@ -390,9 +384,6 @@ type server struct {
 	guestMu     sync.Mutex
 	guestStatus string
 	guestReason string
-
-	deployMu     sync.Mutex
-	deployStatus string
 
 	readLimit *readLimiter
 
@@ -528,54 +519,6 @@ func putCoverCacheEntry(entries map[string]coverEntry, key string, entry coverEn
 	}
 }
 
-func (s *server) setDeployStatus(status string) {
-	s.deployMu.Lock()
-	s.deployStatus = status
-	s.deployMu.Unlock()
-}
-
-func (s *server) getDeployStatus() string {
-	s.deployMu.Lock()
-	defer s.deployMu.Unlock()
-	if s.deployStatus == "" {
-		return "unknown"
-	}
-	return s.deployStatus
-}
-
-func (s *server) sendDeployLog(tg *telegram.Handler) {
-	build := s.cfg.Build
-	sum := sha256.Sum256([]byte(build))
-	marker := filepath.Join(os.TempDir(), "xpost-deploy-"+hex.EncodeToString(sum[:8])+".sent")
-	if _, err := os.Stat(marker); err == nil {
-		s.setDeployStatus("skipped: already sent")
-		logging.Debug(context.Background(), "deploy log already sent", "build", build)
-		return
-	}
-	s.setDeployStatus("sending")
-	notes := strings.TrimSpace(s.cfg.DeployNotes)
-	adminURL := strings.TrimRight(s.cfg.PublicBase, "/") + "/admin/providers"
-	adminLine := "AI Provider 管理页：" + adminURL
-	if strings.TrimSpace(s.cfg.AdminPassword) == "" {
-		adminLine += "（未配置管理员环境变量时返回 404）"
-	}
-	message := "XPost 部署完成\n" +
-		"地址：" + s.cfg.PublicBase + "\n" +
-		adminLine + "\n" +
-		"build：" + build + "\n\n" +
-		"本次更新：\n" + notes
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := tg.SendMessage(ctx, s.cfg.DeployLogChat, message); err != nil {
-		s.setDeployStatus("failed: " + tg.ErrorSummary(err))
-		logging.Warn(ctx, "deploy log failed", "build", build, "err", err)
-		return
-	}
-	_ = os.WriteFile(marker, []byte(time.Now().UTC().Format(time.RFC3339)), 0o600)
-	s.setDeployStatus("sent")
-	logging.Info(ctx, "deploy log sent", "build", build)
-}
-
 func (s *server) setWebhookStatus(status string) {
 	s.webhookMu.Lock()
 	s.webhookStatus = status
@@ -620,10 +563,12 @@ func (s *server) getGuestState() (string, string) {
 func (s *server) configureTelegram(tg *telegram.Handler) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	if err := tg.SetWebhook(ctx, strings.TrimRight(s.cfg.PublicBase, "/")+"/tg/webhook"); err != nil {
-		s.setWebhookStatus("set failed: " + tg.ErrorSummary(err))
-		logging.Warn(ctx, "telegram webhook set failed", "err", err)
-		return
+	if !s.cfg.WebhookManaged {
+		if err := tg.SetWebhook(ctx, strings.TrimRight(s.cfg.PublicBase, "/")+"/tg/webhook"); err != nil {
+			s.setWebhookStatus("set failed: " + tg.ErrorSummary(err))
+			logging.Warn(ctx, "telegram webhook set failed", "err", err)
+			return
+		}
 	}
 	info, err := tg.WebhookInfo(ctx)
 	if err != nil {
@@ -695,9 +640,6 @@ func (s *server) healthStatus() (cardReady, ready, degraded bool, reasons []stri
 			}
 		}
 	}
-	if strings.HasPrefix(s.getDeployStatus(), "failed") {
-		reasons = append(reasons, "deploy_log_failed")
-	}
 	if status, reason := s.getGuestState(); reason != "" {
 		reasons = append(reasons, reason)
 	} else if status == "failed" {
@@ -749,7 +691,7 @@ func (s *server) health(w http.ResponseWriter, _ *http.Request) {
 		"degraded":         degraded,
 		"degradedReasons":  reasons,
 		"cardReady":        cardReady,
-		"deployLog":        s.getDeployStatus(),
+		"deployLog":        "managed by deployer",
 		"telegramWebhook":  s.getWebhookStatus(),
 		"telegramGuest":    s.getGuestStatus(),
 		"updateQueue":      s.updates.depth(),
@@ -782,13 +724,17 @@ func (s *server) traceGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) version(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"name":      "XPost",
-		"version":   s.cfg.Version,
-		"build":     s.cfg.Build,
-		"startedAt": s.cfg.StartedAt.UTC().Format(time.RFC3339Nano),
-		"runtime":   runtime.Version(),
+		"ok":             true,
+		"name":           "XPost",
+		"version":        s.cfg.Version,
+		"build":          s.cfg.Build,
+		"sourceCommit":   s.cfg.SourceCommit,
+		"artifactDigest": s.cfg.ArtifactDigest,
+		"deploymentId":   s.cfg.DeployRunID,
+		"startedAt":      s.cfg.StartedAt.UTC().Format(time.RFC3339Nano),
+		"runtime":        runtime.Version(),
 	})
 }
 

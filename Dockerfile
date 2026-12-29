@@ -1,5 +1,6 @@
-FROM golang:1.27 AS build
+FROM golang:1.27.3 AS build
 WORKDIR /app
+COPY Dockerfile .dockerignore docker-compose.yml ./
 COPY go ./go
 # Only the fonts the renderer uses: the full assets/ directory is 56MB of
 # unused Noto fonts.
@@ -13,7 +14,20 @@ COPY assets/fonts/NotoSansDevanagari-Regular.ttf ./assets/fonts/
 COPY assets/fonts/NotoSansKannada-Regular.ttf ./assets/fonts/
 COPY assets/fonts/NotoEmoji-Regular.ttf ./assets/fonts/
 COPY public ./public
+# The upload already embeds the validated source identity. A Git deployment
+# independently fingerprints the actual Docker context before compiling.
+RUN set -eu; \
+    identity=go/cmd/xpostd/artifact-build.txt; \
+    if [ "$(head -n 1 "$identity")" = dev ]; then \
+      digest=$(find Dockerfile .dockerignore docker-compose.yml go public assets/fonts -type f -print | LC_ALL=C sort | \
+        while IFS= read -r file; do \
+          printf '%s\000%s\000' "$file" "$(wc -c < "$file" | tr -d ' ')"; \
+          cat "$file"; printf '\000'; \
+        done | sha256sum | cut -d' ' -f1); \
+      printf 'go-%.12s\ngit\n%s\n' "$digest" "$digest" > "$identity"; \
+    fi
 WORKDIR /app/go
+ENV GOTOOLCHAIN=local
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/xpostd ./cmd/xpostd && \
     mkdir -p /out/data && chown 65532:65532 /out/data
 

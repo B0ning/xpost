@@ -6,44 +6,23 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-import { getFreePort } from './mock-upstream.mjs';
+import { browserExecutable, e2eBinary, startE2EServer, tempWorkspace } from './e2e-harness.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const shotDir = path.join(repo, 'test-results', 'admin-providers');
 fs.mkdirSync(shotDir, { recursive: true });
 
-if (process.env.SKIP_E2E === '1') {
-  console.error('跳过 E2E：SKIP_E2E=1');
-  process.exit(0);
-}
-
-const candidates = [
-  process.env.CHROME_PATH,
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  '/usr/bin/google-chrome',
-  '/usr/bin/chromium',
-].filter(Boolean);
-const executablePath = candidates.find((candidate) => fs.existsSync(candidate));
-if (!executablePath) {
-  console.error('E2E 失败：未找到 Chrome/Edge，可用 CHROME_PATH 指定；本地确需跳过时显式设置 SKIP_E2E=1');
-  process.exit(1);
-}
+const executablePath = browserExecutable();
 
 const adminPassword = 'e2e-admin-pass-2026';
 const seedKey = 'sk-e2e-legacy-seed-7f3a1b';
 const providerKey = 'sk-e2e-provider-new-91c4d2';
 const draftOverrideKey = 'sk-e2e-draft-override-31d7a9';
 const storeKey = Buffer.alloc(32, 11).toString('base64');
-const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xpost-admin-e2e-'));
-const serverBin = path.join(tempDir, process.platform === 'win32' ? 'xpostd.exe' : 'xpostd');
-const fontFile = (name) => path.join(repo, 'assets', 'fonts', name);
+const tempDir = tempWorkspace(repo, 'admin-e2e');
 
 let browser;
 let providerMock;
@@ -152,34 +131,6 @@ function startProviderMock(expectedKey) {
   });
 }
 
-function stopProcess(proc) {
-  return new Promise((resolve) => {
-    if (!proc || proc.exitCode !== null) {
-      resolve();
-      return;
-    }
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      resolve();
-    };
-    proc.once('exit', finish);
-    try {
-      proc.kill();
-    } catch {
-      finish();
-      return;
-    }
-    setTimeout(() => {
-      if (!done) {
-        try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-        finish();
-      }
-    }, 3000);
-  });
-}
-
 function closeServer(server) {
   return new Promise((resolve) => {
     if (!server) {
@@ -190,57 +141,13 @@ function closeServer(server) {
   });
 }
 
-async function waitForServer(base, getLogs) {
-  for (let i = 0; i < 80; i += 1) {
-    try {
-      if ((await fetch(`${base}/api/health`)).ok) return;
-    } catch { /* retry */ }
-    await new Promise((resolve) => setTimeout(resolve, 200));
-  }
-  const logs = getLogs ? getLogs() : '';
-  throw new Error(`Go 服务未启动${logs ? `\n${logs.slice(-2000)}` : ''}`);
-}
-
-async function startGoServer({ port, base, providerBase, disabled, storeUnavailable = false, name }) {
-  const env = {
-    ...process.env,
-    PORT: String(port),
-    BUILD: 'e2e-admin',
-    PUBLIC_DIR: path.join(repo, 'public'),
-    TELEGRAM_PUBLIC_BASE: base,
-    PUBLIC_ASSET_BASE: base,
-    ALLOW_PRIVATE_AI_BASE: '1',
-    LOG_LEVEL: 'info',
-    FONT_FILE: fontFile('PingFangSC-Medium.ttf'),
-    FONT_FILE_SEMIBOLD: fontFile('PingFangSC-Semibold.ttf'),
-    FONT_FILE_EMOJI: fontFile('NotoEmoji-Regular.ttf'),
-  };
-  env['ADMIN_PASSWORD'] = disabled ? '' : adminPassword;
-  if (!disabled) {
-    env.PROVIDER_STORE_PATH = path.join(tempDir, `providers-${name}.json`);
-    env.PROVIDER_CONFIG_KEY = storeUnavailable ? '' : storeKey;
-    env.TRANSLATE_BASE = `${providerBase}/v1`;
-    env.TRANSLATE_KEY = seedKey;
-    env.TRANSLATE_MODEL = 'legacy-model';
-    env.TRANSLATE_TIMEOUT = '5000';
-  } else {
-    delete env.PROVIDER_STORE_PATH;
-    delete env.PROVIDER_CONFIG_KEY;
-    delete env.TRANSLATE_KEY;
-    delete env.TRANSLATE_BASE;
-  }
-  const proc = spawn(serverBin, [], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
-  let logs = '';
-  const collect = (chunk) => {
-    logs = `${logs}${chunk.toString()}`.slice(-20000);
-  };
-  proc.stdout.on('data', collect);
-  proc.stderr.on('data', collect);
-  await waitForServer(base, () => logs);
-  return {
-    proc,
-    logs: () => logs,
-  };
+function startAdminServer({ binary, providerBase, disabled, storeUnavailable = false, name }) {
+  return startE2EServer({ repo, binary, build: 'e2e-admin', env: {
+    ALLOW_PRIVATE_AI_BASE: '1', ADMIN_PASSWORD: disabled ? '' : adminPassword,
+    PROVIDER_STORE_PATH: disabled ? '' : path.join(tempDir, `providers-${name}.json`),
+    PROVIDER_CONFIG_KEY: disabled || storeUnavailable ? '' : storeKey,
+    TRANSLATE_BASE: `${providerBase}/v1`, TRANSLATE_KEY: seedKey, TRANSLATE_MODEL: 'legacy-model', TRANSLATE_TIMEOUT: '5000',
+  }});
 }
 
 async function waitContains(page, selector, text, timeout = 6000) {
@@ -295,38 +202,17 @@ async function apiProviders(page) {
   });
 }
 
-let buildFailed = false;
 try {
-  const build = spawnSync('go', ['build', '-o', serverBin, './cmd/xpostd'], {
-    cwd: path.join(repo, 'go'),
-    stdio: 'inherit',
-  });
-  if (build.error || build.status !== 0) {
-    buildFailed = true;
-    console.error(`E2E 失败：构建 Go xpostd 失败${build.error ? `：${build.error.message}` : ''}`);
-    process.exitCode = build.status || 1;
-  }
-
-  if (!buildFailed) {
+  {
+    const binary = e2eBinary(repo, tempDir);
     providerMock = await startProviderMock(providerKey);
-    const mainPort = await getFreePort();
-    const disabledPort = await getFreePort();
-    const unavailablePort = await getFreePort();
-    mainBase = `http://127.0.0.1:${mainPort}`;
-    disabledBase = `http://127.0.0.1:${disabledPort}`;
-    unavailableBase = `http://127.0.0.1:${unavailablePort}`;
-
-    mainServer = await startGoServer({
-      port: mainPort, base: mainBase, providerBase: providerMock.base, disabled: false, name: 'main',
-    });
-    disabledServer = await startGoServer({
-      port: disabledPort, base: disabledBase, providerBase: null, disabled: true, name: 'disabled',
-    });
-    unavailableServer = await startGoServer({
-      port: unavailablePort, base: unavailableBase, providerBase: providerMock.base,
-      disabled: false, storeUnavailable: true, name: 'unavailable',
-    });
-
+    mainServer = await startAdminServer({ binary, providerBase: providerMock.base, disabled: false, name: 'main' });
+    mainBase = mainServer.base;
+    disabledServer = await startAdminServer({ binary, providerBase: providerMock.base, disabled: true, name: 'disabled' });
+    disabledBase = disabledServer.base;
+    unavailableServer = await startAdminServer({ binary, providerBase: providerMock.base,
+      disabled: false, storeUnavailable: true, name: 'unavailable' });
+    unavailableBase = unavailableServer.base;
     browser = await chromium.launch({ executablePath, headless: true });
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
@@ -1515,9 +1401,7 @@ try {
   process.exitCode = 1;
 } finally {
   if (browser) await browser.close().catch(() => {});
-  await stopProcess(mainServer?.proc);
-  await stopProcess(disabledServer?.proc);
-  await stopProcess(unavailableServer?.proc);
+  await Promise.all([mainServer?.close(), disabledServer?.close(), unavailableServer?.close()]);
   if (providerMock) await closeServer(providerMock.server);
   fs.rmSync(tempDir, { recursive: true, force: true });
 }

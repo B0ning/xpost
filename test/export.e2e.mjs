@@ -1,96 +1,19 @@
 // 导出图 E2E：真实浏览器渲染、下载、二维码解码、JPEG 分页。
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { createCanvas } from '@napi-rs/canvas';
-import { startMockUpstream, getFreePort } from './mock-upstream.mjs';
+import { startMockUpstream } from './mock-upstream.mjs';
+import { browserExecutable, e2eBinary, qrDecoderScript, startE2EServer, tempWorkspace } from './e2e-harness.mjs';
 import { checkMobileExportTypography } from './export-typography.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-if (process.env.SKIP_E2E === '1') {
-  console.error('跳过 E2E：SKIP_E2E=1');
-  process.exit(0);
-}
-const candidates = [
-  process.env.CHROME_PATH,
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  '/usr/bin/google-chrome',
-  '/usr/bin/chromium',
-].filter(Boolean);
-const executablePath = candidates.find((candidate) => fs.existsSync(candidate));
-if (!executablePath) {
-  console.error('E2E 失败：未找到 Chrome/Edge，可用 CHROME_PATH 指定；本地确需跳过时显式设置 SKIP_E2E=1');
-  process.exit(1);
-}
-
-const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xpost-e2e-'));
-const serverBin = path.join(tempDir, process.platform === 'win32' ? 'xpostd.exe' : 'xpostd');
-const build = spawnSync('go', ['build', '-o', serverBin, './cmd/xpostd'], {
-  cwd: path.join(repo, 'go'),
-  stdio: 'inherit',
-});
-if (build.error || build.status !== 0) {
-  fs.rmSync(tempDir, { recursive: true, force: true });
-  console.error(`E2E 失败：构建 Go xpostd 失败${build.error ? `：${build.error.message}` : ''}`);
-  process.exit(build.status || 1);
-}
-
+const executablePath = browserExecutable();
+const tempDir = tempWorkspace(repo, 'export-e2e');
 let mock;
-try {
-  mock = await startMockUpstream();
-} catch (error) {
-  fs.rmSync(tempDir, { recursive: true, force: true });
-  throw error;
-}
-const port = await getFreePort();
-const base = `http://127.0.0.1:${port}`;
-const fontFile = (name) => path.join(repo, 'assets', 'fonts', name);
-let serverLog = '';
-const server = spawn(serverBin, [], {
-  cwd: repo,
-  env: {
-    ...process.env,
-    PORT: String(port),
-    BUILD: 'e2e',
-    PUBLIC_DIR: path.join(repo, 'public'),
-    FONT_FILE: fontFile('PingFangSC-Medium.ttf'),
-    FONT_FILE_SEMIBOLD: fontFile('PingFangSC-Semibold.ttf'),
-    FONT_FILE_EMOJI: fontFile('NotoEmoji-Regular.ttf'),
-    FONT_FILE_FALLBACKS: [
-      'NotoSansSC-Medium.ttf', 'NotoSansKR-Regular.ttf', 'NotoSansArabic-Regular.ttf',
-      'NotoSansThai-Regular.ttf', 'NotoSansDevanagari-Regular.ttf', 'NotoSansKannada-Regular.ttf',
-      'NotoEmoji-Regular.ttf',
-    ].map(fontFile).join(','),
-    FXTWITTER_BASE: mock.base,
-    VXTWITTER_BASE: mock.base,
-    FXTWITTER_FALLBACK_BASE: mock.base,
-    TRANSLATE_BASE: `${mock.base}/v1`,
-    ALLOW_PRIVATE_AI_BASE: '1', // The translation mock is loopback-only.
-    ARTICLE_MIRROR_BASE: mock.base,
-    LOG_LEVEL: 'warn',
-  },
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
-const collectLog = (chunk) => {
-  serverLog = `${serverLog}${chunk}`.slice(-8000);
-};
-server.stdout.on('data', collectLog);
-server.stderr.on('data', collectLog);
-
-async function waitForServer() {
-  for (let i = 0; i < 40; i++) {
-    try {
-      if ((await fetch(`${base}/api/health`)).ok) return;
-    } catch { /* retry */ }
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  throw new Error(`服务未启动${serverLog ? `\n${serverLog}` : ''}`);
-}
+let server;
+let base;
 
 const LABEL_GAP = 12;
 
@@ -170,7 +93,12 @@ async function measureExportLabelGaps(page) {
 
 let browser;
 try {
-  await waitForServer();
+  mock = await startMockUpstream();
+  server = await startE2EServer({ repo, binary: e2eBinary(repo, tempDir), build: 'e2e', env: {
+    FXTWITTER_BASE: mock.base, VXTWITTER_BASE: mock.base, FXTWITTER_FALLBACK_BASE: mock.base,
+    TRANSLATE_BASE: `${mock.base}/v1`, ALLOW_PRIVATE_AI_BASE: '1', ARTICLE_MIRROR_BASE: mock.base,
+  }});
+  base = server.base;
   browser = await chromium.launch({ executablePath, headless: true });
   const page = await browser.newPage({ acceptDownloads: true, viewport: { width: 900, height: 1200 } });
   const mediaRequests = [];
@@ -266,7 +194,7 @@ try {
   if (stat.size < 1000) throw new Error(`导出文件过小：${stat.size}`);
   console.log(`下载导出 OK：${download.suggestedFilename()}，${(stat.size / 1024).toFixed(1)} KB`);
 
-  await page.addScriptTag({ path: path.join(repo, 'node_modules/jsqr/dist/jsQR.js') });
+  await page.addScriptTag({ path: qrDecoderScript });
   const decoded = await page.evaluate(async () => {
     const blob = await window.renderImage(window.tweet);
     const bitmap = await createImageBitmap(blob);
@@ -748,11 +676,7 @@ try {
   console.log('E2E 全部通过 ✅');
 } finally {
   await browser?.close();
-  if (server && server.exitCode === null) {
-    const exited = new Promise((resolve) => server.once('exit', resolve));
-    server.kill();
-    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3000))]);
-  }
-  mock.server.close();
+  await server?.close();
+  mock?.server?.close();
   fs.rmSync(tempDir, { recursive: true, force: true });
 }

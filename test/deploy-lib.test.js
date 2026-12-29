@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createCloadyClient } from '../scripts/deploy-api.mjs';
+import { deliverReleaseNotice, incrementalReleaseNotes, privateNoticeRecipient, releaseNotice, verifyPrivateNoticeRecipient } from '../scripts/release-notice.mjs';
 import {
-  acquireDeployLock, changelogUnreleased, classifyDeployFrame, clipReleaseNotes, collectPackageFiles, createS3VolumeClient, identifyPatchedDeploy,
+  acquireDeployLock, changelogUnreleased, classifyDeployFrame, clipReleaseNotes, collectCommittedPackage, collectPackageFiles, createS3VolumeClient, identifyPatchedDeploy,
   DEFAULT_PROVIDER_STORE_PATH, dropPendingUpdatesEnabled, findProviderVolume, formatVersionFailure, goBuildId, hashPackageFiles, needsCurrentSourceDeploy,
   normalizeContainerPath, packageInclude, planDeployAction, planProviderMigration, providerBackupEntries, providerStoreWithinMount,
   providerVolumeObjectKey, readProviderBackup, requireProviderBackupFiles, resolveEffectiveBotToken, resolveProviderMigrationPaths, selectDeployTarget,
@@ -330,7 +333,7 @@ test('旧应用默认路径与本地自定义路径分离迁移且 dry-run 计�
       fetchImpl: async () => { throw new Error('s3 unavailable'); },
       now,
     }),
-    /s3 unavailable/,
+    /^Error: S3 GET 请求未完成$/,
   );
 });
 
@@ -547,10 +550,79 @@ test('更新说明超长时按完整条目截断并附提示', () => {
   assert.ok(!tiny.includes(first));
 });
 
-test('部署脚本从 CHANGELOG.md 读取更新说明且不再回读 .deploy-notes-sent', () => {
-  const source = fs.readFileSync(path.join(ROOT, 'scripts', 'deploy.mjs'), 'utf8');
-  assert.doesNotMatch(source, /\.deploy-notes-sent/);
-  assert.match(source, /CHANGELOG\.md/);
-  assert.match(source, /changelogUnreleased\(/);
-  assert.match(source, /clipReleaseNotes\(/);
+test('部署增量按上一次成功发布过滤，归档不会重发旧说明', () => {
+  const previous = '## Unreleased\n\n- 上次已经通知\n\n## go-old - 2026-12-01\n\n- 历史说明\n';
+  const current = [
+    '## Unreleased', '- 第二条新功能', '- 上次已经通知',
+    '## go-latest - 2026-12-29', '- 上次已经通知', '- 新修复',
+    '## go-old - 2026-12-01', '- 历史说明文字校订',
+  ].join('\n');
+  assert.equal(incrementalReleaseNotes(current, previous), '- 第二条新功能\n- 新修复');
+  assert.equal(incrementalReleaseNotes(previous, previous), '');
+  const message = releaseNotice({ build: 'go-202', runID: 'run1', url: 'https://xpost.test', notes: incrementalReleaseNotes(current, previous) });
+  assert.match(message, /本次更新：\n- 第二条新功能\n- 新修复$/);
+  assert.doesNotMatch(message, /上次已经通知|历史说明/);
+  assert.match(releaseNotice({build: 'go-202', runID: 'run2', url: 'https://xpost.test', notes: ''}), /本次重新部署无新增变更/);
+});
+
+test('只允许向已验证的用户私信并持有可核实回执', async () => {
+  assert.throws(() => privateNoticeRecipient('-100000000', ''), /用户 ID/);
+  await assert.rejects(verifyPrivateNoticeRecipient({ token: 'fake', chat: '12345', call: async () => ({ type: 'channel', id: 12345 }) }), /私信会话/);
+  await verifyPrivateNoticeRecipient({ token: 'fake', chat: '12345', call: async () => ({ type: 'private', id: 12345 }) });
+  let sends = 0;
+  let disk;
+  const args = { receipt: { status: 'pending', message: '本次增量' }, token: 'fake', chat: '12345',
+    save: state => { disk = state; }, call: async (_token, method, payload) => {
+      assert.equal(disk.status, 'sending');
+      assert.equal(method, 'sendMessage');
+      assert.equal(payload.chat_id, '12345');
+      assert.equal(payload.text, '本次增量');
+      sends++;
+      return { message_id: 7 };
+    } };
+  assert.equal((await deliverReleaseNotice(args)).messageID, 7);
+  await deliverReleaseNotice({ ...args, receipt: disk });
+  assert.equal(sends, 1);
+  await assert.rejects(deliverReleaseNotice({ ...args, call: async () => { throw Object.assign(new Error('超时'), {uncertain: true}); } }), /超时/);
+  assert.equal(disk.status, 'sending');
+  await assert.rejects(deliverReleaseNotice({ ...args, receipt: disk }), /回执未知/);
+  assert.equal(sends, 1);
+});
+
+test('平台写入回执不明时先复核生效结果，不重复发送写请求', async () => {
+  let writes = 0;
+  const api = createCloadyClient({ base: 'https://service.test/api', token: 'fake', pause: async () => {},
+    fetchImpl: async (_url, init) => {
+      assert.equal(init.redirect, 'error');
+      writes++;
+      throw new Error('synthetic network failure');
+    },
+  });
+  const observed = await api('/deploy', { method: 'POST', reconcile: async () => ({ deploy: { id: 'observed' } }) });
+  assert.equal(observed.deploy.id, 'observed');
+  await assert.rejects(api('/deploy', { method: 'POST' }), /未取得平台回执/);
+  assert.equal(writes, 2);
+});
+
+test('构建从已提交的运行文件读取且不吸收工作树内容', () => {
+  const tempRoot = path.join(ROOT, '.local');
+  fs.mkdirSync(tempRoot, { recursive: true });
+  const temp = fs.mkdtempSync(path.join(tempRoot, 'artifact-'));
+  const git = (...args) => execFileSync('git', ['-C', temp, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  try {
+    git('init', '-q');
+    fs.mkdirSync(path.join(temp, 'go'));
+    fs.writeFileSync(path.join(temp, 'go', 'main.go'), 'hello\n');
+    fs.writeFileSync(path.join(temp, 'go', 'dev.env'), 'excluded');
+    git('-c', 'core.autocrlf=false', 'add', 'go');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture');
+    const commit = git('rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(temp, 'go', 'main.go'), 'different\r\n');
+    fs.writeFileSync(path.join(temp, 'go', 'local.go'), 'ignored');
+    const first = collectCommittedPackage(temp, commit, ['go']);
+    assert.equal(Buffer.from(first['go/main.go']).toString(), 'hello\n');
+    assert.deepEqual(Object.keys(first), ['go/main.go']);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
 });

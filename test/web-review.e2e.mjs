@@ -1,13 +1,12 @@
 // 网页端审查 E2E：帖内二维码、媒体完整展示、标签与 PC/手机响应式布局。
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
 import jsQR from 'jsqr';
 import { chromium } from 'playwright-core';
-import { startMockUpstream, getFreePort } from './mock-upstream.mjs';
+import { startMockUpstream } from './mock-upstream.mjs';
+import { browserExecutable, e2eBinary, qrDecoderScript, startE2EServer, tempWorkspace } from './e2e-harness.mjs';
 import { checkMobileExportSnapshot } from './mobile-export-snapshot.mjs';
 import { assertPasteInputFonts, assertPostTextFonts } from './post-text-fonts.mjs';
 
@@ -15,83 +14,11 @@ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const shotDir = path.join(repo, 'test-results', 'web-review');
 fs.mkdirSync(shotDir, { recursive: true });
 
-const candidates = [
-  process.env.CHROME_PATH,
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  '/usr/bin/google-chrome',
-  '/usr/bin/chromium',
-].filter(Boolean);
-const executablePath = candidates.find((candidate) => fs.existsSync(candidate));
-if (!executablePath) {
-  console.error('跳过 E2E：未找到 Chrome/Edge，可用 CHROME_PATH 指定');
-  process.exit(0);
-}
-
-const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xpost-web-review-'));
-const serverBin = path.join(tempDir, process.platform === 'win32' ? 'xpostd.exe' : 'xpostd');
-const build = spawnSync('go', ['build', '-o', serverBin, './cmd/xpostd'], {
-  cwd: path.join(repo, 'go'),
-  stdio: 'inherit',
-});
-if (build.error || build.status !== 0) {
-  fs.rmSync(tempDir, { recursive: true, force: true });
-  console.error(`E2E 失败：构建 Go xpostd 失败${build.error ? `：${build.error.message}` : ''}`);
-  process.exit(build.status || 1);
-}
-
+const executablePath = browserExecutable();
+const tempDir = tempWorkspace(repo, 'web-review');
 let mock;
-try {
-  mock = await startMockUpstream();
-} catch (error) {
-  fs.rmSync(tempDir, { recursive: true, force: true });
-  throw error;
-}
-const port = await getFreePort();
-const base = `http://127.0.0.1:${port}`;
-const fontFile = (name) => path.join(repo, 'assets', 'fonts', name);
-let serverLog = '';
-const server = spawn(serverBin, [], {
-  cwd: repo,
-  env: {
-    ...process.env,
-    PORT: String(port),
-    BUILD: 'web-review',
-    PUBLIC_DIR: path.join(repo, 'public'),
-    FONT_FILE: fontFile('PingFangSC-Medium.ttf'),
-    FONT_FILE_SEMIBOLD: fontFile('PingFangSC-Semibold.ttf'),
-    FONT_FILE_EMOJI: fontFile('NotoEmoji-Regular.ttf'),
-    FONT_FILE_FALLBACKS: [
-      'NotoSansSC-Medium.ttf', 'NotoSansKR-Regular.ttf', 'NotoSansArabic-Regular.ttf',
-      'NotoSansThai-Regular.ttf', 'NotoSansDevanagari-Regular.ttf', 'NotoSansKannada-Regular.ttf',
-      'NotoEmoji-Regular.ttf',
-    ].map(fontFile).join(','),
-    FXTWITTER_BASE: mock.base,
-    VXTWITTER_BASE: mock.base,
-    FXTWITTER_FALLBACK_BASE: mock.base,
-    TRANSLATE_BASE: `${mock.base}/v1`,
-    ALLOW_PRIVATE_AI_BASE: '1', // The translation mock is loopback-only.
-    ARTICLE_MIRROR_BASE: mock.base,
-    LOG_LEVEL: 'warn',
-  },
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
-const collectLog = (chunk) => {
-  serverLog = `${serverLog}${chunk}`.slice(-8000);
-};
-server.stdout.on('data', collectLog);
-server.stderr.on('data', collectLog);
-
-async function waitForServer() {
-  for (let i = 0; i < 80; i++) {
-    try {
-      if ((await fetch(`${base}/api/health`)).ok) return;
-    } catch { /* retry */ }
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  throw new Error(`Go 服务未启动${serverLog ? `\n${serverLog}` : ''}`);
-}
+let server;
+let base;
 
 const photoItem = (id, i) => ({
   type: 'photo',
@@ -614,7 +541,12 @@ async function mediaColumns(page, selector) {
 
 let browser;
 try {
-  await waitForServer();
+  mock = await startMockUpstream();
+  server = await startE2EServer({ repo, binary: e2eBinary(repo, tempDir), build: 'web-review', env: {
+    FXTWITTER_BASE: mock.base, VXTWITTER_BASE: mock.base, FXTWITTER_FALLBACK_BASE: mock.base,
+    TRANSLATE_BASE: `${mock.base}/v1`, ALLOW_PRIVATE_AI_BASE: '1', ARTICLE_MIRROR_BASE: mock.base,
+  }});
+  base = server.base;
   const version = await (await fetch(`${base}/api/version`)).json();
   if (!String(version.runtime ?? '').startsWith('go') || version.build !== 'web-review') {
     throw new Error(`web-review E2E 未运行在 Go xpostd 上：${JSON.stringify(version)}`);
@@ -633,8 +565,8 @@ try {
     hasTouch: true,
     acceptDownloads: true,
   });
-  await desktopContext.addInitScript({ path: path.join(repo, 'node_modules/jsqr/dist/jsQR.js') });
-  await mobileContext.addInitScript({ path: path.join(repo, 'node_modules/jsqr/dist/jsQR.js') });
+  await desktopContext.addInitScript({ path: qrDecoderScript });
+  await mobileContext.addInitScript({ path: qrDecoderScript });
 
   const desktop = await desktopContext.newPage();
   const mobile = await mobileContext.newPage();
@@ -1339,11 +1271,7 @@ try {
   console.log(`截图目录：${shotDir}`);
 } finally {
   await browser?.close();
-  if (server && server.exitCode === null) {
-    const exited = new Promise((resolve) => server.once('exit', resolve));
-    server.kill();
-    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3000))]);
-  }
+  await server?.close();
   mock?.server?.close();
   fs.rmSync(tempDir, { recursive: true, force: true });
 }
