@@ -17,9 +17,8 @@ FONT_FILE_SEMIBOLD=../assets/fonts/PingFangSC-Semibold.ttf \
 ```
 
 日志（Go 服务）：stdout 每行一条结构化日志。`LOG_LEVEL=debug|info|warn|error`（默认 `info`）
-控制级别，`LOG_FORMAT=json|text`（默认 `json`）控制格式。Telegram 解析相关日志带
-`trace_id`，与消息里 `via:` 下的 `#<追踪码>` 一致。用 `GET /api/trace/{id}` 查询时去掉 `#`。
-`summary.edit` 统计编辑尝试和结果，`summary.send` 统计新消息。按 `events` 中的 `bot.call` 配对请求和响应，可区分进度、最终结果和重试。记录保存在内存中，重启后清空。详见 [追踪接口](docs/http-api.md#apitraceid)。
+控制级别，`LOG_FORMAT=json|text`（默认 `json`）控制格式。
+网页复制诊断号，或复制 Telegram `via:` 下的 `#<追踪码>`，私下交给有日志权限的维护者或经授权的 AI。没有公开追踪查询；详见[运维手册](docs/operations.md)。
 
 浏览器打开 `http://127.0.0.1:3099/`，或访问 `/用户名/status/ID`。Go 服务默认监听 `:PORT`（默认 `3000`），不读取 `HOST`/`NODE_ENV`。Docker 镜像已提供 PingFang 双字重与多语言/Emoji 字体；本地运行需按上面的路径提供字体，`/api/health` 的 `cardReady` 会校验字体。字体需自行确认分发许可。
 
@@ -43,30 +42,14 @@ FONT_FILE_SEMIBOLD=../assets/fonts/PingFangSC-Semibold.ttf \
 - 仅译文：`-T`（大小写不敏感，`-t` 同义）只显示译文，不显示“原文”标签；无译文时明确显示“译文暂不可用”，中文原文保留。可和 `-f`/`-s` 合并为 `-ft`、`-st`、`-fst`。
 - 线程裁剪与视图参数：`-f`（father，不取父帖）、`-s`（son，不取引用子帖）、`-T`（translation，仅译文），不区分大小写；机器人里紧跟链接或纯 ID，页面里写成 `?f=1`/`?s=1`/`?t=1`/`?flags=fst`。HTTP 接口对应 `?noFather=1`/`?noSon=1`/`?translationOnly=1`。
 - 限流与重试：`/api/tweet` 每 IP 令牌桶 60 桶、120 次/分钟，超限返回 429 + `Retry-After`；客户端 IP 仅在 socket 对端属于 `TRUSTED_PROXIES`（默认 loopback）时解析 `X-Forwarded-For`（从右向左取首个不可信跳并校验 IP）。`/api/card` GET、`/api/img`、`/api/video`、`/api/hls` 不做业务 429 限流（避免 Telegram 抓媒体被丢弃），但有有界并发准入；视频流 5 分钟超时、512 MiB 上限与 video Content-Type 白名单。上游镜像 5xx 自动重试一次（404 不重试），并限制同源重定向、JSON Content-Type 与 8 MiB 响应体。
-- HTTP：`/api/health`、`/api/version`、`/metrics`、`/api/trace/{id}`、`/api/tweet`（quick/full）、`/api/card`（GET/HEAD）、`/api/img`、`/api/video`（Range/206）、`/api/hls`、机器人 OG 页、`/tg/webhook`；可选 AI Provider 独立管理页 `/admin/providers` 与认证 JSON API `/admin/api/*`。
+- HTTP：`/api/health`、`/api/version`、`/metrics`、`/api/tweet`（quick/full）、`/api/card/{id}`（GET/HEAD）、`/api/img`、`/api/video`（Range/206）、`/api/hls`、机器人 OG 页、`/tg/webhook`；可选 AI Provider 独立管理页 `/admin/providers` 与认证 JSON API `/admin/api/*`。
 - AI Provider 管理页：独立页面（不挂首页/解析页导航，`noindex,nofollow`，only-dark 语义 token、PC 双栏/手机单列），编辑区按基本信息/连接/模型/高级/测试分区，可管理 Provider/分组与回退顺序、只写 API Key、执行单 Provider 测试（含连接区行内反馈）与整链测试。设置管理员环境变量 `ADMIN_PASSWORD`、`PROVIDER_CONFIG_KEY` 与持久卷 `PROVIDER_STORE_PATH` 后登录使用；未配置管理员口令时页面可加载登录壳并提示未启用，`/admin/api/*` 返回 404。整链测试使用当前 Provider 快照和真实回退引擎（隔离临时引擎，不写生产缓存/冷却），返回逐 attempt 的延迟、category 与 errorClass。
 - 模型拉取 UI/API：模型字段旁“拉取模型”按钮调用 `POST /admin/api/providers/{id}/models`，可直接使用表单当前填写的 BaseURL、未保存 API Key 与超时（缺省字段回退已保存值；新增 Provider 未保存也可拉取），在服务端请求 OpenAI-compatible `<base_url>/models`，返回规范化、去重、保序的模型 ID 列表（空列表也返回 200）；单 Provider 测试同样可使用表单当前草稿值，用户可先拉取/测试再保存。UI 覆盖 idle/loading/error+重试/empty/success 可搜索列表选择与手动输入，切换 Provider/重载/退出/连接字段变更丢弃旧响应，本地 429 按 `Retry-After` 提示。草稿 BaseURL 走同一 SSRF 校验，超时取草稿/Provider `timeout_ms` 与 8s 较小值，响应上限 1 MiB，密钥不出服务端；不写 ProviderStore/revision/翻译缓存，与 Admin 测试共享 10/IP/分钟、30 全局/分钟限流。
 - 媒体代理仅允许配置的 HTTPS 主机（`IMAGE_PROXY_HOSTS`），重定向受限且必须保持 HTTPS/白名单主机；图片类型白名单、单图上限 8MB；图片失败返回 502/504 且不缓存，不再返回暗色占位图；无图片代理内存缓存。
 
 ## 部署
 
-```bash
-CLOADY_TOKEN=$(cat .cloady-token) \
-CLOADY_APP=xpost CLOADY_PORT=3000 CLOADY_REGION=usw1 \
-node scripts/deploy.mjs --replace
-```
-
-- 部署脚本首次使用前需在仓库根执行 `npm install`（用于 `fflate` 等 Node 依赖；Node 仅用于部署脚本、部署脚本单测与浏览器 E2E，生产运行时是 Go）；`CHANGELOG.md` 顶部 `## Unreleased` 段只写**本次**部署的更新、修复和移除项，部署脚本读取该段条目作为 `DEPLOY_NOTES` 注入应用并用于 Telegram 部署日志（超长时按完整条目截断并提示），已发布版本归入 `## go-<build> - <date>` 段，因此更新日志不会跨版本重复；空段回退 `CLOADY_CHANGELOG`。应用启动后向 UID `946019147` 发送一次本次更新与部署信息（地址、AI Provider 管理页完整地址、build），并通过 `/api/health` 的 `deployLog` 暴露发送状态。
-- AI Provider 独立管理页：`<PUBLIC_BASE>/admin/providers`（不挂公开入口、`noindex,nofollow`、暗色 PC 双栏/手机单列）；需要设置管理员环境变量 `ADMIN_PASSWORD`、`PROVIDER_CONFIG_KEY` 与持久卷内的 `PROVIDER_STORE_PATH`。未配置管理员口令时页面只显示未启用登录壳，`/admin/api/*` 返回 404。部署完成消息中的管理页地址始终使用完整 URL，未配置口令时注明返回 404。
-- 部署脚本修复了旧 `BUILD` 变量覆盖新构建号的问题，并注入 `PORT`、`BUILD`、`PUBLIC_DIR`、`FONT_FILE`、`FONT_FILE_SEMIBOLD`、`FONT_FILE_EMOJI`、`FONT_FILE_FALLBACKS`、`DEPLOY_LOG_CHAT`、`DEPLOY_NOTES`，不恢复已废弃的 Telegraph 变量或 `HOST`/`NODE_ENV`。
-- `--replace` 会删除并重建同名应用，保留 Bot token、自定义域名、管理员密码等既有变量和加密 provider 配置，但不重新申请证书；新端点先作为 `PUBLIC_ASSET_BASE`/`TELEGRAM_PUBLIC_BASE`，重启后生效。
-- 部署脚本当前始终将 `guest_message` 放入 `allowed_updates`；Go 应用启动的 `SetWebhook` 默认包含 `guest_message`，`TELEGRAM_GUEST_QUERIES=0/false/off/no` 时省略（部署脚本在 app 重启后也会 `setWebhook`，最终订阅以 `getWebhookInfo` 为准；opt-out 时 `Handle` 忽略 guest 更新）。应用启动在 `SetWebhook` 成功后先以独立 `getMe` 预检 `supports_guest_queries`（true 则直接 `enabled`，不调用 `setMySettings`）；否则调用 `setMySettings` 并在成功后再次 `getMe` 核对。Guest Mode 需 Bot 绑定 active 且未封禁的 Fragment 用户名（fragment.com 获取/分配给 Bot，可能一次性费用；未绑定时 setMySettings/BotFather 会返回错误，绑定后需重启/重新部署触发启动检测，或手动开启后重启）；启用失败只记告警（日志带脱敏 API `status`/`description` 或 outcome）并让 `/api/health` 的 `telegramGuest` 为 `failed`、`degradedReasons` 含 `telegram_guest_failed`，不阻塞 webhook/inline/member 且不改变 `ready`。
-- Go 部署包包含 `docker-compose.yml`，创建应用时声明持久卷 `xpost-provider-data:/data`（Cloady 的卷只在创建时固定，删除应用会永久删除卷/数据）。`PROVIDER_STORE_PATH` 默认 `/data/providers.json`；已有自定义值时保留，但必须位于 `/data/` 下，否则脚本在删除旧应用前中止。
-- `--replace` 在删除旧应用前通过 Cloady 卷凭据（S3）读取旧应用实际路径（已有变量优先，否则默认 `/data/providers.json`，不受本地新路径覆盖影响）下的加密 `providers.json`/`.bak`，保存到本地 `data/provider-backups/<app>/`（已忽略、0600）；创建新应用和持久卷后恢复到新应用的 `PROVIDER_STORE_PATH`，重启并校验对象可读且摘要一致（不打印内容）。旧卷找不到任何 provider 文件时默认 fail closed、不删除旧应用；确认首次迁移需显式设置 `CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP=1`（或提供 `CLOADY_PROVIDER_BACKUP_FILE`）。若删除后创建/恢复失败，本地加密备份会保留，可使用 `CLOADY_PROVIDER_BACKUP_FILE=<providers.json>` 重新执行恢复。
-- 只读演练：`node scripts/deploy.mjs --replace --dry-run`（仅查询 workspace/卷，不上传、不删除、不创建）。
-- 部署脚本设置 webhook 时默认 `drop_pending_updates: false`，不会丢弃待处理的 Telegram 更新；仅在显式设置 `CLOADY_DROP_PENDING_UPDATES=1` 或 `true`（忽略大小写/空白）时才清空，无需再手工包装 `fetch`。
-- Go 部署的 `build` 是打包内容（`go/`、`public/`、字体等）的稳定 sha256 前 12 位（`go-...`），可用 `BUILD_ID` 覆盖。
-- 部署后校验 `/api/version` 的 `build`；`fixx.cc.cd` 的 TLS 证书仍需单独恢复。
+生产运行 Go；Node 仅用于部署、验证工具和浏览器测试。仓库根安装依赖 `npm ci`。标准发布从已审核合并的 `origin/main` 提交执行，显式设置 `CLOADY_REVIEWED_COMMIT`，先用 `node scripts/deploy.mjs --dry-run` 检查，再执行 `node scripts/deploy.mjs`。upload 默认原地更新；不要把重建当作常规发布。备份、回退、验收和私信续跑见[运维手册](docs/operations.md)。
 
 ## 文档与验证
 

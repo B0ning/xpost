@@ -64,7 +64,7 @@ func TestMediaRoutesAreNotRateLimited(t *testing.T) {
 			t.Fatal("empty route")
 		}
 	}
-	handler := New(Config{})
+	handler := New(Config{Tweets: fastTweets(t)})
 	probe := func(path string) int {
 		request := httptest.NewRequest("GET", path, nil)
 		request.RemoteAddr = "1.2.3.4:1"

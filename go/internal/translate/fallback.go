@@ -144,15 +144,17 @@ type TranslationMetrics struct {
 	Failures       uint64
 	Fallbacks      uint64
 	CooldownSkips  uint64
+	RecoveryProbes uint64
 	FailureClasses map[string]uint64
 }
 
 type translateMetrics struct {
-	attempts      atomic.Uint64
-	successes     atomic.Uint64
-	failures      atomic.Uint64
-	fallbacks     atomic.Uint64
-	cooldownSkips atomic.Uint64
+	attempts       atomic.Uint64
+	successes      atomic.Uint64
+	failures       atomic.Uint64
+	fallbacks      atomic.Uint64
+	cooldownSkips  atomic.Uint64
+	recoveryProbes atomic.Uint64
 
 	mu             sync.Mutex
 	failureByClass map[string]uint64
@@ -183,6 +185,7 @@ func (m *translateMetrics) snapshot() TranslationMetrics {
 		Failures:       m.failures.Load(),
 		Fallbacks:      m.fallbacks.Load(),
 		CooldownSkips:  m.cooldownSkips.Load(),
+		RecoveryProbes: m.recoveryProbes.Load(),
 		FailureClasses: classes,
 	}
 }
@@ -216,11 +219,12 @@ type cooldownEntry struct {
 }
 
 type providerEngine struct {
-	t         *Translator
-	mu        sync.Mutex
-	revision  uint64
-	cooldowns map[string]cooldownEntry
-	metrics   translateMetrics
+	t          *Translator
+	mu         sync.Mutex
+	revision   uint64
+	cooldowns  map[string]cooldownEntry
+	allCooling bool
+	metrics    translateMetrics
 
 	now     func() time.Time
 	sleep   func(context.Context, time.Duration) error
@@ -262,7 +266,7 @@ func defaultJitter(max time.Duration) time.Duration {
 
 func (e *providerEngine) syncRevision(revision uint64) {
 	e.mu.Lock()
-	if revision != e.revision {
+	if revision > e.revision {
 		e.revision = revision
 		e.cooldowns = make(map[string]cooldownEntry)
 	}
@@ -288,27 +292,43 @@ func (e *providerEngine) order(entries []chainCandidate) []chainCandidate {
 		}
 	}
 	if len(healthy) == 0 {
-		// Every provider is cooling: still try the original order once so a
-		// recovered provider can serve traffic immediately.
+		// Every provider is cooling: make one bounded recovery probe in chain
+		// order, avoiding a synchronized burst across the cooling set.
+		e.allCooling = len(entries) > 0
+		if len(entries) > 1 {
+			return entries[:1]
+		}
 		return entries
 	}
+	e.allCooling = false
 	if len(cooling) > 0 {
 		e.metrics.cooldownSkips.Add(uint64(len(cooling)))
 	}
 	return append(healthy, cooling...)
 }
 
-func (e *providerEngine) recordSuccess(providerID string) {
+func (e *providerEngine) recordSuccess(entry chainCandidate) {
 	e.mu.Lock()
-	delete(e.cooldowns, providerID)
+	if entry.providerRevision == e.revision {
+		delete(e.cooldowns, entry.provider.ID)
+	}
 	e.mu.Unlock()
 }
 
-func (e *providerEngine) recordFailure(providerID, class string, retryAfter time.Duration, hasRetryAfter bool) {
+func (e *providerEngine) allProvidersCooling() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.allCooling
+}
+
+func (e *providerEngine) recordFailure(entry chainCandidate, class string, retryAfter time.Duration, hasRetryAfter bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if entry.providerRevision != e.revision {
+		return
+	}
 	now := e.now()
-	state := e.cooldowns[providerID]
+	state := e.cooldowns[entry.provider.ID]
 	state.failures++
 	cooldown := defaultCooldown
 	switch class {
@@ -322,7 +342,7 @@ func (e *providerEngine) recordFailure(providerID, class string, retryAfter time
 		cooldown = defaultCooldown
 	}
 	state.until = now.Add(cooldown)
-	e.cooldowns[providerID] = state
+	e.cooldowns[entry.provider.ID] = state
 }
 
 func (e *providerEngine) cooldownUntil(providerID string) (time.Time, bool) {
@@ -481,9 +501,13 @@ func providerMaxAttempts(p provider.Provider) int {
 func (e *providerEngine) traceAttempt(ctx context.Context, entry chainCandidate, attempt, maxAttempts int,
 	class, errorDetail string, duration time.Duration, outcome string, fallback bool, sanitize func(string) string) {
 	selected := outcome == "success"
-	detail := fmt.Sprintf("group_id=%s group_name=%q provider_id=%s provider_name=%q provider_revision=%d chain_index=%d attempt=%d max_attempts=%d error_class=%s error_detail=%s duration_ms=%d outcome=%s fallback=%t selected=%t",
+	unit, unitIndex, ok := UnitInfo(ctx)
+	if !ok {
+		unit, unitIndex = UnitStandalone, 0
+	}
+	detail := fmt.Sprintf("group_id=%s group_name=%q provider_id=%s provider_name=%q provider_revision=%d chain_index=%d attempt=%d max_attempts=%d error_class=%s error_detail=%s duration_ms=%d outcome=%s fallback=%t selected=%t unit=%s unit_index=%d",
 		entry.groupID, entry.groupName, entry.provider.ID, entry.provider.Name,
-		entry.providerRevision, entry.chainIndex, attempt, maxAttempts, class, errorDetail, duration.Milliseconds(), outcome, fallback, selected)
+		entry.providerRevision, entry.chainIndex, attempt, maxAttempts, class, errorDetail, duration.Milliseconds(), outcome, fallback, selected, unit, unitIndex)
 	groupName := entry.groupName
 	providerName := entry.provider.Name
 	if sanitize != nil {
@@ -501,14 +525,16 @@ func (e *providerEngine) traceAttempt(ctx context.Context, entry chainCandidate,
 			"provider_id", entry.provider.ID, "provider_name", providerName, "provider_revision", entry.providerRevision,
 			"chain_index", entry.chainIndex, "attempt", attempt,
 			"error_class", class, "error_detail", errorDetail,
-			"duration_ms", duration.Milliseconds(), "outcome", outcome, "fallback", fallback, "selected", selected)
+			"duration_ms", duration.Milliseconds(), "outcome", outcome, "fallback", fallback, "selected", selected,
+			"unit", unit, "unit_index", unitIndex)
 		return
 	}
 	logging.Warn(ctx, "translate attempt failed", "group_id", entry.groupID, "group_name", groupName,
 		"provider_id", entry.provider.ID, "provider_name", providerName, "provider_revision", entry.providerRevision,
 		"chain_index", entry.chainIndex, "attempt", attempt,
 		"error_class", class, "error_detail", errorDetail,
-		"duration_ms", duration.Milliseconds(), "outcome", outcome, "fallback", fallback, "selected", selected)
+		"duration_ms", duration.Milliseconds(), "outcome", outcome, "fallback", fallback, "selected", selected,
+		"unit", unit, "unit_index", unitIndex)
 }
 
 func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, value string, fallback, hasNext bool,
@@ -544,7 +570,7 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 		cancel()
 		if err == nil {
 			e.metrics.successes.Add(1)
-			e.recordSuccess(entry.provider.ID)
+			e.recordSuccess(entry)
 			summary.lastClass = errClassNone
 			summary.lastDetail = ""
 			e.traceAttempt(ctx, entry, attempt, maxAttempts, errClassNone, "", elapsed, "success", fallback, sanitize)
@@ -574,7 +600,7 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 		if failure.class == errClassRateLimited {
 			// Record the rate-limit window immediately; a later successful
 			// retry clears it, while a terminal 429 keeps the cooldown.
-			e.recordFailure(entry.provider.ID, errClassRateLimited, retryAfter, hasRetryAfter)
+			e.recordFailure(entry, errClassRateLimited, retryAfter, hasRetryAfter)
 		}
 		retryable := failure.retryable
 		if entry.legacy && !failure.validation {
@@ -623,7 +649,7 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 		// problems: keep the provider eligible so the next request tries it
 		// immediately.
 		if failure.class != errClassRateLimited && failure.class != errClassInvalidOutput {
-			e.recordFailure(entry.provider.ID, failure.class, retryAfter, hasRetryAfter)
+			e.recordFailure(entry, failure.class, retryAfter, hasRetryAfter)
 		}
 		return "", summary, lastErr
 	}
@@ -667,6 +693,10 @@ func (e *providerEngine) translateSingle(ctx context.Context, value string) (str
 		return "", &AllProvidersFailedError{Summary: sanitize("no enabled providers configured")}
 	}
 	ordered := e.order(entries)
+	if e.allProvidersCooling() && len(ordered) > 0 {
+		e.metrics.recoveryProbes.Add(1)
+		logging.Debug(ctx, "translate recovery probe", "provider_id", ordered[0].provider.ID, "provider_revision", ordered[0].providerRevision, "recovery_probe", true)
+	}
 	runs := make([]providerRunSummary, 0, len(ordered))
 	for index, entry := range ordered {
 		if err := ctx.Err(); err != nil {
@@ -682,11 +712,16 @@ func (e *providerEngine) translateSingle(ctx context.Context, value string) (str
 			if sanitize != nil {
 				groupName, providerName = sanitize(groupName), sanitize(providerName)
 			}
-			trace.Log(ctx, "translate", "winner group_id=%s group_name=%q provider_id=%s provider_name=%q provider_revision=%d chain_index=%d attempts=%d selected=true",
-				summary.groupID, groupName, summary.providerID, providerName, entry.providerRevision, entry.chainIndex, summary.attempts)
+			unit, unitIndex, ok := UnitInfo(ctx)
+			if !ok {
+				unit, unitIndex = UnitStandalone, 0
+			}
+			trace.Log(ctx, "translate", "winner group_id=%s group_name=%q provider_id=%s provider_name=%q provider_revision=%d chain_index=%d attempts=%d selected=true unit=%s unit_index=%d",
+				summary.groupID, groupName, summary.providerID, providerName, entry.providerRevision, entry.chainIndex, summary.attempts, unit, unitIndex)
 			logging.Info(ctx, "translate winner", "group_id", summary.groupID, "group_name", groupName,
 				"provider_id", summary.providerID, "provider_name", providerName, "provider_revision", entry.providerRevision,
-				"chain_index", entry.chainIndex, "attempts", summary.attempts, "selected", true)
+				"chain_index", entry.chainIndex, "attempts", summary.attempts, "selected", true,
+				"unit", unit, "unit_index", unitIndex)
 			return text, nil
 		}
 		if ctx.Err() != nil {

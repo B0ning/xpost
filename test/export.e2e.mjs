@@ -1,95 +1,39 @@
 // 导出图 E2E：真实浏览器渲染、下载、二维码解码、JPEG 分页。
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { createCanvas } from '@napi-rs/canvas';
-import { startMockUpstream, getFreePort } from './mock-upstream.mjs';
+import { startMockUpstream } from './mock-upstream.mjs';
+import { browserExecutable, e2eBinary, qrDecoderScript, startE2EServer, tempWorkspace } from './e2e-harness.mjs';
 import { checkMobileExportTypography } from './export-typography.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-if (process.env.SKIP_E2E === '1') {
-  console.error('跳过 E2E：SKIP_E2E=1');
+const executablePath = browserExecutable();
+if (process.argv.includes('--public-only')) {
+  const { runPublicRegressions } = await import('./public-browser.e2e.mjs');
+  await runPublicRegressions('export', executablePath);
   process.exit(0);
 }
-const candidates = [
-  process.env.CHROME_PATH,
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  '/usr/bin/google-chrome',
-  '/usr/bin/chromium',
-].filter(Boolean);
-const executablePath = candidates.find((candidate) => fs.existsSync(candidate));
-if (!executablePath) {
-  console.error('E2E 失败：未找到 Chrome/Edge，可用 CHROME_PATH 指定；本地确需跳过时显式设置 SKIP_E2E=1');
-  process.exit(1);
-}
-
-const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xpost-e2e-'));
-const serverBin = path.join(tempDir, process.platform === 'win32' ? 'xpostd.exe' : 'xpostd');
-const build = spawnSync('go', ['build', '-o', serverBin, './cmd/xpostd'], {
-  cwd: path.join(repo, 'go'),
-  stdio: 'inherit',
-});
-if (build.error || build.status !== 0) {
-  fs.rmSync(tempDir, { recursive: true, force: true });
-  console.error(`E2E 失败：构建 Go xpostd 失败${build.error ? `：${build.error.message}` : ''}`);
-  process.exit(build.status || 1);
-}
-
+const tempDir = tempWorkspace(repo, 'export-e2e');
 let mock;
-try {
-  mock = await startMockUpstream();
-} catch (error) {
-  fs.rmSync(tempDir, { recursive: true, force: true });
-  throw error;
-}
-const port = await getFreePort();
-const base = `http://127.0.0.1:${port}`;
-const fontFile = (name) => path.join(repo, 'assets', 'fonts', name);
-let serverLog = '';
-const server = spawn(serverBin, [], {
-  cwd: repo,
-  env: {
-    ...process.env,
-    PORT: String(port),
-    BUILD: 'e2e',
-    PUBLIC_DIR: path.join(repo, 'public'),
-    FONT_FILE: fontFile('PingFangSC-Medium.ttf'),
-    FONT_FILE_SEMIBOLD: fontFile('PingFangSC-Semibold.ttf'),
-    FONT_FILE_EMOJI: fontFile('NotoEmoji-Regular.ttf'),
-    FONT_FILE_FALLBACKS: [
-      'NotoSansSC-Medium.ttf', 'NotoSansKR-Regular.ttf', 'NotoSansArabic-Regular.ttf',
-      'NotoSansThai-Regular.ttf', 'NotoSansDevanagari-Regular.ttf', 'NotoSansKannada-Regular.ttf',
-      'NotoEmoji-Regular.ttf',
-    ].map(fontFile).join(','),
-    FXTWITTER_BASE: mock.base,
-    VXTWITTER_BASE: mock.base,
-    FXTWITTER_FALLBACK_BASE: mock.base,
-    TRANSLATE_BASE: `${mock.base}/v1`,
-    ALLOW_PRIVATE_AI_BASE: '1', // The translation mock is loopback-only.
-    ARTICLE_MIRROR_BASE: mock.base,
-    LOG_LEVEL: 'warn',
-  },
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
-const collectLog = (chunk) => {
-  serverLog = `${serverLog}${chunk}`.slice(-8000);
-};
-server.stdout.on('data', collectLog);
-server.stderr.on('data', collectLog);
+let server;
+let base;
 
-async function waitForServer() {
-  for (let i = 0; i < 40; i++) {
-    try {
-      if ((await fetch(`${base}/api/health`)).ok) return;
-    } catch { /* retry */ }
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  throw new Error(`服务未启动${serverLog ? `\n${serverLog}` : ''}`);
+// Use the latest successful API response as fixture input, not a page global.
+function recordPostResponses(target) {
+  const posts = new Map();
+  target.on('response', (response) => {
+    if (!response.ok() || new URL(response.url()).pathname !== '/api/tweet') return;
+    const params = new URL(response.url()).searchParams;
+    if (!params.has('url')) return;
+    posts.set(params.get('url'), response.json());
+  });
+  return async () => {
+    const body = posts.get(new URL(target.url()).pathname);
+    if (!body) throw new Error('Missing post fixture response');
+    return body;
+  };
 }
 
 const LABEL_GAP = 12;
@@ -118,7 +62,8 @@ async function measureExportLabelGaps(page) {
       translation: 'Translation body text for spacing measurement.',
       media: [], parent: null, quote: null, poll: null, article: null, communityNote: null, linkCard: null,
     };
-    const blob = await window.renderImage(tweet, { scale: 3, mime: 'image/png' });
+    const { renderImage } = await import('/post-export.js');
+    const blob = await renderImage(tweet, { scale: 3, mime: 'image/png' });
     const bitmap = await createImageBitmap(blob);
     const canvas = document.createElement('canvas');
     canvas.width = bitmap.width; canvas.height = bitmap.height;
@@ -170,9 +115,15 @@ async function measureExportLabelGaps(page) {
 
 let browser;
 try {
-  await waitForServer();
+  mock = await startMockUpstream();
+  server = await startE2EServer({ repo, binary: e2eBinary(repo, tempDir), build: 'e2e', env: {
+    FXTWITTER_BASE: mock.base, VXTWITTER_BASE: mock.base, FXTWITTER_FALLBACK_BASE: mock.base,
+    TRANSLATE_BASE: `${mock.base}/v1`, ALLOW_PRIVATE_AI_BASE: '1', ARTICLE_MIRROR_BASE: mock.base,
+  }});
+  base = server.base;
   browser = await chromium.launch({ executablePath, headless: true });
   const page = await browser.newPage({ acceptDownloads: true, viewport: { width: 900, height: 1200 } });
+  const currentPost = recordPostResponses(page);
   const mediaRequests = [];
   page.on('request', (r) => {
     if (r.url().includes('/api/img?u=')) mediaRequests.push(decodeURIComponent(new URL(r.url()).searchParams.get('u') ?? ''));
@@ -218,7 +169,8 @@ try {
   await page.route(/\/api\/img\?u=/, mockImage);
   await page.goto(`${base}/alice/status/300`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('.fab');
-  await page.waitForFunction(() => window.tweet?.translation && window.tweet?.parent?.parent?.id === '98');
+  await page.locator('.card-main > .translation').waitFor();
+  await page.locator('.card-parent').nth(1).waitFor();
   await assertDomLabelGaps(page);
   const labelColors = await page.evaluate(() => {
     const original = document.querySelector('.original-label');
@@ -252,7 +204,10 @@ try {
   }
   await page.locator('.fab').first().click();
   await page.waitForSelector('.export-overlay');
-  const preview = await page.locator('.viewer-image').evaluate((img) => ({ complete: img.complete, width: img.naturalWidth, height: img.naturalHeight }));
+  const preview = await page.locator('.viewer-image[src]').evaluate(async (img) => {
+    await img.decode();
+    return { complete: img.complete, width: img.naturalWidth, height: img.naturalHeight };
+  });
   if (!preview.complete || preview.width < 600) throw new Error(`预览图未渲染：${JSON.stringify(preview)}`);
 
   await page.selectOption('.export-format', 'image/jpeg');
@@ -266,9 +221,10 @@ try {
   if (stat.size < 1000) throw new Error(`导出文件过小：${stat.size}`);
   console.log(`下载导出 OK：${download.suggestedFilename()}，${(stat.size / 1024).toFixed(1)} KB`);
 
-  await page.addScriptTag({ path: path.join(repo, 'node_modules/jsqr/dist/jsQR.js') });
-  const decoded = await page.evaluate(async () => {
-    const blob = await window.renderImage(window.tweet);
+  await page.addScriptTag({ path: qrDecoderScript });
+  const decoded = await page.evaluate(async (tweet) => {
+    const { renderImage } = await import('/post-export.js');
+    const blob = await renderImage(tweet);
     const bitmap = await createImageBitmap(blob);
     const canvas = document.createElement('canvas');
     canvas.width = bitmap.width;
@@ -287,15 +243,15 @@ try {
     const code = window.jsQR(pixels.data, pixels.width, pixels.height, { inversionAttempts: 'attemptBoth' });
     const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
     const hash = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
-    return { text: code?.data ?? null, width: bitmap.width, height: bitmap.height, type: blob.type, hash, traceId: window.tweet.traceId };
-  });
+    return { text: code?.data ?? null, width: bitmap.width, height: bitmap.height, type: blob.type, hash };
+  }, await currentPost());
   if (!decoded.text?.includes('/status/300')) throw new Error(`二维码解码失败：${JSON.stringify(decoded)}`);
   if (decoded.width < 1620) throw new Error(`导出图分辨率过低：${decoded.width}px`);
   console.log(`二维码解码 OK：${decoded.text}（${decoded.width}×${decoded.height} ${decoded.type}）`);
 
-  const grid = await page.evaluate(async () => {
+  const grid = await page.evaluate(async (baseTweet) => {
     const tweet = {
-      ...window.tweet,
+      ...baseTweet,
       id: 'grid',
       standalone: false,
       url: 'https://x.com/alice/status/grid',
@@ -311,10 +267,11 @@ try {
         height: 800,
       })),
     };
-    const blob = await window.renderImage(tweet);
+    const { renderImage } = await import('/post-export.js');
+    const blob = await renderImage(tweet);
     const bitmap = await createImageBitmap(blob);
     return { width: bitmap.width, height: bitmap.height };
-  });
+  }, await currentPost());
   if (grid.width !== 1620 || grid.height < 3000 || grid.height > 8000) throw new Error(`多图纵向卡片形状异常：${JSON.stringify(grid)}`);
   console.log(`多图纵向 OK（${grid.width}×${grid.height}）`);
 
@@ -348,11 +305,11 @@ try {
 
   mediaRequests.length = 0;
   await page.goto(`${base}/alice/status/900`, { waitUntil: 'domcontentloaded' });
-  await page.waitForFunction(() => window.tweet?.id === '900', null, { timeout: 30000 });
-  await page.evaluate(async () => {
-    const blob = await window.renderImage(window.tweet);
-    await createImageBitmap(blob);
-  });
+  await page.locator('.card-main[data-post-id="900"]').waitFor();
+  await page.evaluate(async (tweet) => {
+    const { renderImage } = await import('/post-export.js');
+    (await createImageBitmap(await renderImage(tweet))).close();
+  }, await currentPost());
   const seenImages = new Set(mediaRequests.filter((u) => u.includes('/media/mock-') && u.includes('name=large')));
   if (seenImages.size !== 3) throw new Error(`三图导出缺少图片：${seenImages.size} ${JSON.stringify([...seenImages])}`);
   const domPhotoState = await page.evaluate(() => [...document.querySelectorAll('.media-item img')].map((img) => img.getAttribute('src')));
@@ -361,6 +318,7 @@ try {
 
   let rowCase = 0;
   const readPhotoPng = (target, fixture) => target.evaluate(async (fixture) => {
+    const { renderImage } = await import('/post-export.js');
     const texts = [];
     const proto = CanvasRenderingContext2D.prototype;
     const originalFillText = proto.fillText;
@@ -370,7 +328,7 @@ try {
     };
     const render = async (source) => {
       texts.length = 0;
-      const bitmap = await createImageBitmap(await window.renderImage(source));
+      const bitmap = await createImageBitmap(await renderImage(source));
       const canvas = document.createElement('canvas');
       canvas.width = bitmap.width; canvas.height = bitmap.height;
       const context = canvas.getContext('2d');
@@ -390,15 +348,7 @@ try {
       return { width: bitmap.width, height: bitmap.height, bounds: bounds.map((box) => box.maxX < 0 ? null : box), texts: [...texts] };
     };
     try {
-      const source = fixture ?? window.tweet;
-      const first = await render(source);
-      const hasPhoto = (source?.media ?? []).some((item) => item?.type !== 'video' && item?.type !== 'gif');
-      if (hasPhoto && first.bounds.every((box) => !box)) {
-        // A fresh fixture object bypasses renderImage's WeakMap cache; the
-        // second pass draws from the now-decoded image cache under load.
-        return await render(structuredClone(source));
-      }
-      return first;
+      return await render(fixture);
     } finally {
       proto.fillText = originalFillText;
     }
@@ -563,9 +513,10 @@ try {
   }
   console.log('独立原图 PNG OK（0–4 张、正文、超长图未裁切、逐像素无接缝、旧版/线程/富内容布局、媒体省略与 GIF 规则）');
 
-  const paged = await page.evaluate(async () => {
+  const paged = await page.evaluate(async (tweet) => {
+    const { renderImage } = await import('/post-export.js');
     const longTweet = {
-      ...window.tweet,
+      ...tweet,
       id: '400',
       url: 'https://x.com/alice/status/400',
       text: 'Long post for pagination checks. '.repeat(400),
@@ -576,9 +527,9 @@ try {
       communityNote: null,
       media: [],
     };
-    const output = await window.renderImage(longTweet, { mime: 'image/jpeg', paginate: true });
+    const output = await renderImage(longTweet, { mime: 'image/jpeg', paginate: true });
     return (Array.isArray(output) ? output : [output]).map((blob) => ({ type: blob.type, size: blob.size }));
-  });
+  }, await currentPost());
   if (paged.length < 2 || paged.some((blob) => blob.type !== 'image/jpeg')) throw new Error(`分页失败：${JSON.stringify(paged)}`);
   console.log(`JPEG 分页 OK：${paged.length} 张`);
 
@@ -595,6 +546,7 @@ try {
   });
   try {
     const mobilePage = await mobile.newPage();
+    const mobilePost = recordPostResponses(mobilePage);
     const mobileMediaRequests = [];
     mobilePage.on('request', (r) => {
       if (r.url().includes('/api/img?u=')) mobileMediaRequests.push(decodeURIComponent(new URL(r.url()).searchParams.get('u') ?? ''));
@@ -605,7 +557,8 @@ try {
     await mobilePage.route(/\/api\/img\?u=/, mockImage);
     await mobilePage.goto(`${base}/alice/status/300`, { waitUntil: 'domcontentloaded' });
     await mobilePage.waitForSelector('.fab');
-    await mobilePage.waitForFunction(() => window.tweet?.translation);
+    await mobilePage.locator('.card-main > .translation').waitFor();
+    await mobilePage.locator('.card-parent').nth(1).waitFor();
     await assertDomLabelGaps(mobilePage);
     const overflow = await mobilePage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     if (overflow > 1) throw new Error(`移动端横向溢出：${overflow}px`);
@@ -619,7 +572,9 @@ try {
     }
     await mobilePage.locator('.fab').first().click();
     await mobilePage.waitForSelector('.export-overlay');
-    const box = await mobilePage.locator('.viewer-image').boundingBox();
+    const preview = mobilePage.locator('.viewer-image[src]');
+    await preview.waitFor();
+    const box = await preview.boundingBox();
     if (!box || box.width > 390 || box.height > 844) throw new Error(`移动端预览图超出视口：${JSON.stringify(box)}`);
     await mobilePage.locator('.viewer-image').click();
     if (!(await mobilePage.locator('.export-overlay').evaluate((el) => el.classList.contains('zoomed')))) {
@@ -627,15 +582,14 @@ try {
     }
     await mobilePage.locator('.viewer-image').click();
     if (await mobilePage.locator('.export-option').count() !== 2) throw new Error('移动端导出选项缺失');
-    // Separate parses have different trace IDs printed in the image. Compare the
-    // desktop and mobile renderers with the same trace; actual trace propagation
-    // through preview and download is covered by the mobile snapshot test.
-    const mobileRender = await mobilePage.evaluate(async (traceId) => {
-      const blob = await window.renderImage({ ...window.tweet, traceId });
+    // Response numbers stay in the side rail and do not affect export pixels.
+    const mobileRender = await mobilePage.evaluate(async (tweet) => {
+      const { renderImage } = await import('/post-export.js');
+      const blob = await renderImage(tweet);
       const bitmap = await createImageBitmap(blob);
       const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
       return { width: bitmap.width, height: bitmap.height, hash: [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('') };
-    }, decoded.traceId);
+    }, await mobilePost());
     if (mobileRender.width !== decoded.width || mobileRender.height !== decoded.height || mobileRender.hash !== decoded.hash) {
       throw new Error(`移动端导出与桌面端不一致：${JSON.stringify({ desktop: { width: decoded.width, height: decoded.height, hash: decoded.hash }, mobile: mobileRender })}`);
     }
@@ -645,11 +599,11 @@ try {
     await mobileDownload;
     mobileMediaRequests.length = 0;
     await mobilePage.goto(`${base}/alice/status/900`, { waitUntil: 'domcontentloaded' });
-    await mobilePage.waitForFunction(() => window.tweet?.id === '900', null, { timeout: 30000 });
-    await mobilePage.evaluate(async () => {
-      const blob = await window.renderImage(window.tweet);
-      await createImageBitmap(blob);
-    });
+    await mobilePage.locator('.card-main[data-post-id="900"]').waitFor();
+    await mobilePage.evaluate(async (tweet) => {
+      const { renderImage } = await import('/post-export.js');
+      (await createImageBitmap(await renderImage(tweet))).close();
+    }, await mobilePost());
     const mobileSeen = new Set(mobileMediaRequests.filter((u) => u.includes('/media/mock-') && u.includes('name=large')));
     if (mobileSeen.size !== 3) throw new Error(`移动端三图导出缺少图片：${mobileSeen.size}`);
     assertRow(await checkPhotoExport(mobilePage, mobileMediaRequests, photoFixture(3), 3), 3);
@@ -663,6 +617,7 @@ try {
     await mobile.close();
   }
   const nestedPage = await browser.newPage({ viewport: { width: 900, height: 1200 } });
+  const nestedPost = recordPostResponses(nestedPage);
   try {
     const nestedMediaRequests = [];
     nestedPage.on('request', (r) => {
@@ -670,8 +625,7 @@ try {
     });
     await nestedPage.route(/\/api\/img\?u=/, mockImage);
     await nestedPage.goto(`${base}/alice/status/1000`, { waitUntil: 'domcontentloaded' });
-    await nestedPage.waitForFunction(() => window.tweet?.quote?.quote?.quote?.id === '1003', null, { timeout: 30000 });
-    await nestedPage.waitForSelector('.quote-nested');
+    await nestedPage.locator('.quote-nested').nth(1).waitFor();
     const untranslated = await nestedPage.evaluate(() => {
       const labels = document.querySelectorAll('.translation-label').length;
       const text = document.querySelector('.text');
@@ -682,24 +636,24 @@ try {
     }
     const nestedBlocks = await nestedPage.locator('.quote-nested').count();
     if (nestedBlocks < 2) throw new Error(`嵌套引用未渲染：${nestedBlocks}`);
-    const nestedRender = await nestedPage.evaluate(async () => {
-      const blob = await window.renderImage(window.tweet);
-      const bitmap = await createImageBitmap(blob);
+    const nestedRender = await nestedPage.evaluate(async (tweet) => {
+      const { renderImage } = await import('/post-export.js');
+      const bitmap = await createImageBitmap(await renderImage(tweet));
       return { width: bitmap.width, height: bitmap.height };
-    });
+    }, await nestedPost());
     if (nestedRender.height < 900) throw new Error(`嵌套引用导出图高度异常：${nestedRender.height}`);
-    const nestedMediaRender = await nestedPage.evaluate(async () => {
-      const tweet = structuredClone(window.tweet);
+    const nestedMediaRender = await nestedPage.evaluate(async (tweet) => {
+      const { renderImage } = await import('/post-export.js');
       tweet.quote.quote.quote.media = [{
         type: 'photo',
         url: 'https://pbs.twimg.com/nested-e2e.jpg',
         width: 1200,
         height: 600,
       }];
-      const blob = await window.renderImage(tweet);
+      const blob = await renderImage(tweet);
       const bitmap = await createImageBitmap(blob);
       return { width: bitmap.width, height: bitmap.height };
-    });
+    }, await nestedPost());
     if (nestedMediaRender.height < nestedRender.height + 200) {
       throw new Error(`嵌套引用图片未进入导出图：${nestedRender.height} -> ${nestedMediaRender.height}`);
     }
@@ -721,7 +675,7 @@ try {
     });
     for (const [query, fixture] of [['', standalonePhotos], ['?s=1', prunedQuote]]) {
       await nestedPage.goto(`${base}/cam/status/200${query}`, { waitUntil: 'domcontentloaded' });
-      await nestedPage.waitForFunction(() => window.tweet?.id === '200');
+      await nestedPage.locator('.card-main[data-post-id="200"]').waitFor();
       const gallery = nestedPage.locator('.card-main .media-item');
       const domPhotos = await gallery.locator('img').evaluateAll((images) => images.map((img) => new URL(img.src).searchParams.get('u')));
       const expected = fixture.media.map(({ url }) => `${url}&name=large`);
@@ -729,16 +683,18 @@ try {
       if (await nestedPage.locator('.thread, .quote-card').count() || await nestedPage.getByText(/折叠回复|查看原帖中的完整图片|未显示，请查看原帖/).count()) {
         throw new Error('网页出现了不存在的回复/引用或导出提示');
       }
-      const png = await readPhotoPng(nestedPage);
+      const png = await readPhotoPng(nestedPage, fixture);
       if (query) {
         assertVertical(png, 4);
       } else if (png.bounds.some(Boolean)) {
         throw new Error('四张独立纯图在网页 PNG 中仍可见');
       }
+      const request = nestedPage.waitForRequest((request) => request.resourceType() === 'fetch' && new URL(request.url()).searchParams.get('u') === expected[3]);
       await gallery.nth(3).click();
-      const fourth = await nestedPage.locator('.viewer-image').getAttribute('src');
+      await request;
+      await nestedPage.getByRole('dialog', { name: '图片查看器' }).locator('.viewer-image[src]').evaluate((img) => img.decode());
       const index = await nestedPage.locator('.viewer-counter').textContent();
-      if (index !== '4 / 4' || new URL(fourth, base).searchParams.get('u') !== expected[3]) throw new Error('第四张照片无法在查看器中打开');
+      if (index !== '4 / 4') throw new Error('第四张照片无法在查看器中打开');
       await nestedPage.keyboard.press('Escape');
     }
     console.log('页面四图及查看器保留，-S 投影导出仍走旧布局，无虚假折叠回复');
@@ -748,11 +704,7 @@ try {
   console.log('E2E 全部通过 ✅');
 } finally {
   await browser?.close();
-  if (server && server.exitCode === null) {
-    const exited = new Promise((resolve) => server.once('exit', resolve));
-    server.kill();
-    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3000))]);
-  }
-  mock.server.close();
+  await server?.close();
+  mock?.server?.close();
   fs.rmSync(tempDir, { recursive: true, force: true });
 }

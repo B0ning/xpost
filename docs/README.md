@@ -4,13 +4,15 @@ XPost 把 x.com / twitter.com 的帖子转换成可分享的网页解析页、�
 
 ## 文档索引
 
+- [运维手册](operations.md)：授权诊断、正式发布、Provider 备份和回退。
+
 | 文档 | 内容 |
 | --- | --- |
 | [architecture.md](./architecture.md) | 模块职责、数据流、缓存、队列、媒体与导出卡管线 |
 | [http-api.md](./http-api.md) | HTTP 路由、参数、错误、限流、缓存头、Telegram webhook、Admin 管理页与 API |
 | [configuration.md](./configuration.md) | Go 环境变量、Provider 存储、部署、运维与故障排查 |
 | [testing.md](./testing.md) | Go 测试与部署脚本单测命令、E2E、mock 与测试约定 |
-| [../CHANGELOG.md](../CHANGELOG.md) | 按版本增量的更新日志（部署脚本读取顶部 `## Unreleased` 段） |
+| [../CHANGELOG.md](../CHANGELOG.md) | 更新历史；发布脚本比较待发布提交和上次成功提交的更新记录 |
 
 ### 当前功能设计（已实现）
 
@@ -58,7 +60,7 @@ docs/                     本套文档
 
 1. **基础数据优先**：`/api/tweet?quick=1` 只依赖基础抓取，翻译/引用/父帖由完整路径和后台 Full 补全（同 trace、独立预算）。
 2. **远端资源可降级**：上游失败按镜像/hedge/fallback 与重试处理；媒体代理失败返回 502/504 且不缓存、不返回占位图；卡片渲染失败有 5 分钟冷却；Telegram 发送失败按媒体/卡片/纯文本多档降级。
-3. **内存缓存 + 唯一持久配置**：推文、翻译、卡片、限流和 trace 都在进程内存，重启/部署清空，没有数据库也没有磁盘卡片缓存；唯一跨重启业务数据是 `/data` 持久卷中的加密 Provider 配置（`--replace` 前备份并恢复）。
+3. **内存缓存 + 唯一持久配置**：推文、翻译、卡片、限流和 trace 都在进程内存，重启/部署清空，没有数据库也没有磁盘卡片缓存；唯一跨重启业务数据是 `/data` 持久卷中的加密 Provider 配置（重建前须验证备份，原地发布保留卷）。
 4. **机器人不阻塞用户**：webhook 先校验并入有界队列后立即返回；inline 立即返回进度候选，chosen 自动解析；队列满返回 503 让 Telegram 重试；单条更新 240s 兜底并捕获 panic。
 5. **图片原尺寸**：媒体代理直接转发原始 HTTPS 字节并带 `Content-Length`；图片白名单与 8 MiB 上限；卡片/网页导出遵循各自媒体规则。
 

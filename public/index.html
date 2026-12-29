@@ -7,6 +7,7 @@
   <meta name="color-scheme" content="dark">
   <title>XPost · 推特解析</title>
   <link rel="stylesheet" href="/style.css?v=__BUILD__">
+  <script type="module" src="/home.js?v=__BUILD__"></script>
 </head>
 <body>
   <main class="home">
@@ -14,49 +15,13 @@
       <a class="brand" href="/">XPost</a>
     </header>
 
-    <form id="go-form" class="go-form" autocomplete="off">
-      <textarea id="go-input" rows="1" inputmode="url" dir="ltr" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://x.com/..." required aria-label="推文或长文章链接"></textarea>
-      <button class="btn btn-primary" type="submit">解析</button>
-    </form>
+    <div class="home-entry">
+      <form id="go-form" class="go-form" autocomplete="off">
+        <textarea id="go-input" rows="1" inputmode="url" dir="ltr" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://x.com/..." aria-label="推文或长文章链接"></textarea>
+        <button class="btn btn-primary" type="submit">解析</button>
+      </form>
+      <p id="go-error" class="input-error" role="alert"></p>
+    </div>
   </main>
-  <script>
-    const goForm = document.getElementById('go-form');
-    const goInput = document.getElementById('go-input');
-    const mobile = window.matchMedia('(max-width: 640px)');
-
-    function fitInput() {
-      goInput.style.height = 'auto';
-      goInput.style.removeProperty('overflow-y');
-      const required = mobile.matches
-        ? goInput.scrollHeight + goInput.offsetHeight - goInput.clientHeight
-        : Math.max(48, goInput.scrollHeight);
-      const cap = mobile.matches ? Math.max(goInput.offsetHeight, Math.round(window.innerHeight * 0.45)) : 180;
-      goInput.style.height = `${Math.min(required, cap)}px`;
-      if (required > cap) goInput.style.overflowY = 'auto';
-    }
-
-    goInput.addEventListener('input', fitInput);
-    window.addEventListener('resize', fitInput);
-    fitInput();
-
-    goInput.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
-        event.preventDefault();
-        goForm.requestSubmit();
-      }
-    });
-
-    goForm.addEventListener('submit', (event) => {
-      event.preventDefault();
-      const value = goInput.value.trim();
-      const status = /(?:x\.com|twitter\.com)\/([A-Za-z0-9_]{1,20})\/status\/(\d+)/.exec(value);
-      if (status) {
-        location.href = `/${status[1]}/status/${status[2]}`;
-        return;
-      }
-      const article = /(?:x\.com|twitter\.com)\/i\/article\/(\d+)/.exec(value);
-      if (article) location.href = `/i/article/${article[1]}`;
-    });
-  </script>
 </body>
 </html>

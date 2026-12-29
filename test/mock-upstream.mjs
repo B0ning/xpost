@@ -1,17 +1,5 @@
 // 本地 mock 上游：FxTwitter / vxTwitter / 翻译接口，测试不依赖外网。
 import http from 'node:http';
-import net from 'node:net';
-
-export function getFreePort() {
-  return new Promise((resolve, reject) => {
-    const probe = net.createServer();
-    probe.listen(0, '127.0.0.1', () => {
-      const { port } = probe.address();
-      probe.close(() => resolve(port));
-    });
-    probe.on('error', reject);
-  });
-}
 
 let MOCK_BASE = '';
 

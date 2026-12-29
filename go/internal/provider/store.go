@@ -163,6 +163,7 @@ func decodeKey(encoded string) ([]byte, error) {
 // bootstraps from opts.Legacy/empty when the file does not exist). A missing
 // or invalid key, wrong key, tampered file or invalid schema fails closed.
 func NewFileStore(opts StoreOptions) (*FileStore, error) {
+	started := time.Now()
 	key, err := decodeKey(opts.Key)
 	if err != nil {
 		return nil, err
@@ -207,6 +208,7 @@ func NewFileStore(opts StoreOptions) (*FileStore, error) {
 		}
 		store.current = newSnapshot(revision, SourceFile, cfg, opts.AllowPrivateBase)
 		registerSecrets(cfg)
+		storeEvent(context.Background(), "load", "activate", "ok", "", SourceFile, revision, started)
 		return store, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -228,6 +230,7 @@ func NewFileStore(opts StoreOptions) (*FileStore, error) {
 	}
 	store.current = newSnapshot(0, source, cfg, opts.AllowPrivateBase)
 	registerSecrets(cfg)
+	storeEvent(context.Background(), "load", "bootstrap", "ok", "", source, 0, started)
 	return store, nil
 }
 
@@ -356,6 +359,7 @@ func (s *FileStore) BackupPath() string { return s.path + ".bak" }
 // when ProviderInput.APIKey is nil; a pointer to "" clears; non-empty replaces.
 // expectedRevision must equal the current snapshot revision.
 func (s *FileStore) Save(ctx context.Context, input ConfigInput, expectedRevision uint64) (*Snapshot, error) {
+	started := time.Now()
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -369,7 +373,10 @@ func (s *FileStore) Save(ctx context.Context, input ConfigInput, expectedRevisio
 		return nil, fmt.Errorf("%w: current revision is %d", ErrRevisionConflict, current.revision)
 	}
 	now := s.now().UTC()
-	cfg := mergeInput(current.cfg, input, now)
+	cfg, err := mergeInput(current.cfg, input, now)
+	if err != nil {
+		return nil, err
+	}
 	NormalizeConfig(&cfg, now)
 	validateOpts := ValidateOptions{AllowPrivateBase: s.allowPrivate}
 	if err := ValidateConfig(cfg, validateOpts); err != nil {
@@ -394,16 +401,18 @@ func (s *FileStore) Save(ctx context.Context, input ConfigInput, expectedRevisio
 	snapshot := newSnapshot(nextRevision, SourceFile, cfg, s.allowPrivate)
 	s.current = snapshot
 	registerSecrets(cfg)
+	storeEvent(ctx, "save", "activate", "ok", "", SourceFile, nextRevision, started)
 	return snapshot, nil
 }
 
-func mergeInput(current Config, input ConfigInput, now time.Time) Config {
+func mergeInput(current Config, input ConfigInput, now time.Time) (Config, error) {
 	existing := make(map[string]Provider, len(current.Providers))
 	for _, p := range current.Providers {
 		existing[p.ID] = p
 	}
 	providers := make([]Provider, 0, len(input.Providers))
-	for _, in := range input.Providers {
+	var problems []string
+	for index, in := range input.Providers {
 		id := strings.TrimSpace(in.ID)
 		p := Provider{
 			ID:          id,
@@ -417,9 +426,11 @@ func mergeInput(current Config, input ConfigInput, now time.Time) Config {
 		}
 		if old, ok := existing[id]; ok {
 			p.CreatedAt = old.CreatedAt
-			p.APIKey = old.APIKey
-			if in.APIKey != nil {
-				p.APIKey = strings.TrimSpace(*in.APIKey)
+			key, err := ResolveAPIKey(old, p.BaseURL, in.APIKey)
+			if err != nil {
+				problems = append(problems, fmt.Sprintf("providers[%d].api_key: %s", index, err))
+			} else {
+				p.APIKey = key
 			}
 		} else {
 			p.CreatedAt = now
@@ -441,7 +452,10 @@ func mergeInput(current Config, input ConfigInput, now time.Time) Config {
 			ProviderIDs: ids,
 		}
 	}
-	return Config{SchemaVersion: SchemaVersion, Providers: providers, Groups: groups}
+	if len(problems) > 0 {
+		return Config{}, &ValidationError{Problems: problems}
+	}
+	return Config{SchemaVersion: SchemaVersion, Providers: providers, Groups: groups}, nil
 }
 
 func configToInput(cfg Config) ConfigInput {

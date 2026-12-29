@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -12,21 +13,18 @@ import (
 	"xpost/internal/metrics"
 	"xpost/internal/telegram"
 	"xpost/internal/translate"
+	"xpost/internal/workctx"
 )
 
 const (
-	updateWorkers      = 4
-	updateQueueLen     = 64
-	fastUpdateWorkers  = 4
-	fastUpdateQueueLen = 64
-	chosenWorkers      = 2
-	chosenQueueLen     = 32
-	// guestWorkers/QueueLen bound Telegram Guest Mode updates apart from
-	// member messages and inline/chosen traffic.
-	guestWorkers  = 2
-	guestQueueLen = 32
-	// fyTranslateWorkers/QueueLen bound explicit inline text translation apart
-	// from the X chosen lane; app.Config can override both.
+	updateWorkers       = 4
+	updateQueueLen      = 64
+	fastUpdateWorkers   = 4
+	fastUpdateQueueLen  = 64
+	chosenWorkers       = 2
+	chosenQueueLen      = 32
+	guestWorkers        = 2
+	guestQueueLen       = 32
 	fyTranslateWorkers  = 2
 	fyTranslateQueueLen = 32
 	updateDeadline      = 240 * time.Second
@@ -34,9 +32,6 @@ const (
 	cardSlotWait        = 25 * time.Second
 )
 
-// serverMetrics is the small, dependency-free counter set exposed at /metrics.
-// It avoids pulling in a metrics SDK while still making queue pressure and
-// failures visible to an operator.
 type serverMetrics struct {
 	updatesQueued     atomic.Int64
 	updatesDropped    atomic.Int64
@@ -48,23 +43,30 @@ type serverMetrics struct {
 	cardsActive       atomic.Int64
 	cardsDone         atomic.Int64
 	cardsFailed       atomic.Int64
+	shutdownAborts    atomic.Int64
 }
 
-// updateQueue is a bounded worker pool for Telegram updates. The webhook
-// enqueues and returns at once; when the queue is full the request is rejected
-// with 503 so Telegram retries instead of the process spawning unbounded
-// goroutines.
 type updateQueue struct {
 	ch      chan map[string]any
 	handler updateHandler
 	metrics *serverMetrics
+	life    *lifecycle
+	mu      sync.Mutex
+	stopped bool
 }
 
 func newUpdateQueue(handler updateHandler, metrics *serverMetrics, workers, size int) *updateQueue {
-	q := &updateQueue{
-		ch:      make(chan map[string]any, size),
-		handler: handler,
-		metrics: metrics,
+	return newQueue(nil, handler, metrics, workers, size)
+}
+
+func newLifecycleQueue(life *lifecycle, handler updateHandler, metrics *serverMetrics, workers, size int) *updateQueue {
+	return newQueue(life, handler, metrics, workers, size)
+}
+
+func newQueue(life *lifecycle, handler updateHandler, metrics *serverMetrics, workers, size int) *updateQueue {
+	q := &updateQueue{ch: make(chan map[string]any, size), handler: handler, metrics: metrics, life: life}
+	if life != nil {
+		life.work.Add(workers)
 	}
 	for range workers {
 		go q.work()
@@ -73,14 +75,48 @@ func newUpdateQueue(handler updateHandler, metrics *serverMetrics, workers, size
 }
 
 func (q *updateQueue) work() {
+	if q.life != nil {
+		defer q.life.work.Done()
+	}
+	workerCtx := context.Background()
+	if q.life != nil {
+		workerCtx = workctx.WithLifetime(workerCtx, q.life.ctx)
+	}
 	for update := range q.ch {
+		if q.life != nil && q.life.ctx.Err() != nil {
+			q.metrics.updatesDropped.Add(1)
+			continue
+		}
+		if workerCtx.Err() != nil {
+			q.metrics.updatesDropped.Add(1)
+			continue
+		}
 		q.metrics.updatesInFlight.Add(1)
-		handleUpdate(context.Background(), update, q.handler, updateDeadline, q.metrics)
+		handleUpdate(workerCtx, update, q.handler, updateDeadline, q.metrics)
 		q.metrics.updatesInFlight.Add(-1)
 	}
 }
 
+func (q *updateQueue) stop() {
+	if q == nil || q.life == nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.stopped {
+		return
+	}
+	q.stopped = true
+	close(q.ch)
+}
+
 func (q *updateQueue) submit(update map[string]any) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.stopped {
+		q.metrics.updatesDropped.Add(1)
+		return false
+	}
 	select {
 	case q.ch <- update:
 		q.metrics.updatesQueued.Add(1)
@@ -91,10 +127,13 @@ func (q *updateQueue) submit(update map[string]any) bool {
 	}
 }
 
-func (q *updateQueue) depth() int { return len(q.ch) }
+func (q *updateQueue) depth() int {
+	if q == nil {
+		return 0
+	}
+	return len(q.ch)
+}
 
-// handleUpdate runs one update with a deadline and panic guard. It is
-// synchronous so a bounded worker owns the whole job.
 func handleUpdate(ctx context.Context, update map[string]any, handler updateHandler, deadline time.Duration, metrics *serverMetrics) {
 	ctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
@@ -113,7 +152,6 @@ func handleUpdate(ctx context.Context, update map[string]any, handler updateHand
 		if metrics != nil {
 			metrics.updatesFailed.Add(1)
 		}
-		// Transport errors can contain the full Bot API URL or response text.
 		outcome := "handler_error"
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):
@@ -138,6 +176,8 @@ func (s *server) metricsHandler(w http.ResponseWriter, _ *http.Request) {
 	write := func(name, help, kind string, value int64) {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", name, help, name, kind, name, value)
 	}
+	write("xpost_log_write_failures_total", "Structured log records not fully written to their sink.", "counter", logging.WriteFailures())
+	write("xpost_http_rejection_logs_suppressed_total", "HTTP rejection summaries suppressed by the fixed log budget.", "counter", s.rejectionLogs.suppressed.Load())
 	write("xpost_updates_queued_total", "Telegram updates accepted into the worker queue.", "counter", m.updatesQueued.Load())
 	write("xpost_updates_dropped_total", "Telegram updates rejected because the queue was full.", "counter", m.updatesDropped.Load())
 	write("xpost_updates_done_total", "Telegram updates handled successfully.", "counter", m.updatesDone.Load())
@@ -174,8 +214,6 @@ func (s *server) metricsHandler(w http.ResponseWriter, _ *http.Request) {
 	metrics.WritePrometheus(w)
 }
 
-// acquireCardSlot bounds concurrent Canvas renders. Waiting requests are
-// cancelled by the caller's context or the slot timeout.
 func (s *server) acquireCardSlot(ctx context.Context) error {
 	s.metrics.cardsQueued.Add(1)
 	waitCtx, cancel := context.WithTimeout(ctx, cardSlotWait)
@@ -195,22 +233,14 @@ func (s *server) releaseCardSlot() {
 	s.metrics.cardsActive.Add(-1)
 }
 
-// queueFor keeps inline queries and callback taps off the slow parse lane so a
-// few long chosen/message jobs cannot delay the inline result popup.
 func (s *server) queueFor(update map[string]any) *updateQueue {
 	switch updateKind(update) {
 	case "inline_query", "callback_query":
 		return s.fastUpdates
 	case "chosen_inline_result":
-		// Explicit inline text translation has its own bounded lane. Route it
-		// before touching the X chosen queue so a slow Provider chain cannot
-		// starve X deliveries and vice versa.
-		if chosen, _ := update["chosen_inline_result"].(map[string]any); chosen != nil &&
-			telegram.IsTextTranslateChosen(chosen) {
+		if chosen, _ := update["chosen_inline_result"].(map[string]any); chosen != nil && telegram.IsTextTranslateChosen(chosen) {
 			return s.fyTranslate
 		}
-		// A chosen result is a user-visible delivery, not a background parse;
-		// keep it off the slow lane without letting it block inline popups.
 		return s.chosen
 	case "guest_message":
 		if s.guestUpdates != nil {

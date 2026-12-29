@@ -31,11 +31,17 @@ node test/admin-providers.e2e.mjs # AI Provider 管理页 E2E：Go 服务 + 临�
 - `test/web-review.e2e.mjs` 本地构建并启动 Go `xpostd`（临时目录 `xpost-web-review-*` 结束时清理），配置 `PUBLIC_DIR`、字体变量与 `test/mock-upstream.mjs` 假上游，并校验 `/api/version` 运行在 Go 构建 `web-review` 上。覆盖 only-dark 语义 token、焦点环、首页和解析页布局：桌面和手机的主帖右上角只有一个深底浅色二维码，按显示尺寸可解码，窄屏长用户名不与二维码重叠；桌面操作栏吸顶，手机底部操作栏固定且触控目标 ≥44px。另验证标签、媒体、父帖/引用、查看器、导出、复制和重试。截图输出到 `test-results/web-review/`。找不到 Chrome/Edge 时退出 0（跳过），与 export/admin-providers E2E 不同。
 - `test-results/` 已被 `.gitignore` 忽略；本地跑完 E2E 后可删除其中产物。
 
+## 发布与诊断契约验证
+
+- 解析：GET/HEAD 弱 ETag、304/无正文，HTTP 499/504/404/502；quick/Full 诊断关联，缺失或无效 continuation 正常回退；Base/Full 3 分钟、partial 30 秒、两个独立后台槽位与去重。
+- 媒体：精确主机/显式后缀、路径段边界、重定向逐跳校验、HLS 清单与资源分流；有效媒体关联应保留自己的 trace，失效/缺失不阻断媒体加载。
+- 发布：相同 preflight 的 dry-run 不写远端；原地更新与显式重建；托管 Go 启动和健康探针不写 Telegram 设置；验收精确产物身份、ProviderStore 就绪及私信恢复不重复发送已确认消息。发布实操检查见 [运维手册](operations.md#正式发布)。
+
 ## Go 测试文件
 
 | 包 | 覆盖范围 |
 | --- | --- |
-| `internal/app` | 路由、Admin 管理页静态壳/API 挂载（含 Provider 模型拉取路由挂载与无落盘）、自动注入 ProviderStore/Translator/ChainTester、部署日志含管理页完整地址、卡片缓存/单飞/超时/封面/链接面板、关闭 POST 上传（404）、有界准入（解析/单飞/图片/视频）、像素炸弹拦截、媒体代理（含 page 切片）、OG/静态页、webhook 与五队列（含 guest 独立 2/32、`fyTranslate` 隔离/满 503）、Guest Mode 启动启用/能力核对（先独立 `getMe` 预检 true 跳过 `setMySettings`，否则 `setMySettings` 成功·400 失败·跳过并在成功后复核、`getMe` 失败仍启用、`allowed_updates`、`TELEGRAM_GUEST_QUERIES` opt-out、health `telegramGuest`/`guestQueue` 与降级原因、失败告警脱敏 `status`/`description` 不含 token/URL）、`fy`/`TELEGRAM_BOT_USERNAME` 配置环境变量、限流、health/metrics、trace 注入、翻译回退指标、legacy 非 HTTPS 不发请求 |
+| `internal/app` | 路由、Admin 管理页静态壳/API 挂载（含 Provider 模型拉取路由挂载与无落盘）、自动注入 ProviderStore/Translator/ChainTester、HTTP 诊断号、关联和终态、卡片缓存/单飞/超时/封面/链接面板、关闭 POST 上传（404）、有界准入（解析/单飞/图片/视频）、像素炸弹拦截、媒体代理（含 page 切片）、OG/静态页、webhook 与五队列（含 guest 独立 2/32、`fyTranslate` 隔离/满 503）、自管 Guest Mode 启动启用/能力核对（先独立 `getMe` 预检 true 跳过 `setMySettings`，否则 `setMySettings` 成功·400 失败·跳过并在成功后复核、`getMe` 失败仍启用、`allowed_updates`、`TELEGRAM_GUEST_QUERIES` opt-out、health `telegramGuest`/`guestQueue` 与降级原因、失败告警脱敏 `status`/`description` 不含 token/URL）、`fy`/`TELEGRAM_BOT_USERNAME` 配置环境变量、限流、health/metrics、trace 注入、翻译回退指标、legacy 非 HTTPS 不发请求 |
 | `internal/admin` | 管理员开关（API 404）、会话/登录/登出、Cookie 属性与轮换、CSRF/Origin/Referer、登录/测试/模型拉取限流、Provider CRUD/ETag/revision/API key 只写与脱敏、Provider 单测分类、Provider 模型拉取（成功过滤/去重/空列表、认证/CSRF/Origin/JSON/405/404、上游/网络/超时/取消/重定向/畸形/超 1 MiB 分类、无 key/原文泄漏、revision 与文件无变化、存储错误、与测试共享限流）、ChainTester 注入/不可用/chain 结果 errorClass 脱敏、持久化错误分类、安全响应头 |
 | `internal/provider` | 加密文件存储、原子写与 `.bak`、revision 并发/冲突、key 保留/清除/替换、旧 `TRANSLATE_*` 引导、校验与 SSRF/重定向策略、ModelsURL、HTTP 客户端 |
 | `internal/service` | Base/Full 缓存与单飞、调用方取消分离、partial 缓存、引用链/父帖链、文章反查与翻译预算/并发、Provider revision 变化时旧翻译/Full flight 取消、文章翻译缓存失效、旧文章翻译结果丢弃与缓存隔离 |
@@ -45,7 +51,7 @@ node test/admin-providers.e2e.mjs # AI Provider 管理页 E2E：Go 服务 + 临�
 | `internal/card` | Canvas 导出卡、字体/emoji/回退链、嵌套引用、媒体规则、封面裁剪、6000px/PNG 上限缩放、媒体失败冷却 |
 | `internal/translate` | 翻译请求、超时/校验失败重试、缓存/单飞、回显/非中文检测、提示词注入边界、领域术语原文校验、取消语义、Provider 分组回退/冷却/重试/errorClass/revision 隔离、ChainTest 与 legacy `TRANSLATE_*` 兼容 |
 | `internal/textutil` | CJK/Latin 空格、UAX #14 断行、链接 URL 处理 |
-| `internal/trace` | 环形容量、事件顺序、Bot 调用摘要、私有事件公开脱敏 |
+| `internal/trace` | 环形容量、事件顺序、Bot 调用摘要、保留/淘汰边界与私有诊断脱敏 |
 | `internal/logging` | 日志级别/格式、`trace_id` 注入、token/Bearer/已注册 secret 脱敏 |
 | `internal/model` | 归一化、媒体/视图/引用/文章模型、图片页计算 |
 
@@ -87,6 +93,6 @@ Telegram Guest Mode 已实现并纳入常规测试：`cd go && go test -count=1 
 - 默认不访问外网；上游用 `httptest` 或注入 `HTTPClient`/transport，翻译用假服务器，Telegram 用假 `request`/Bot API 替身，不要调用真实 Bot API。
 - 需要临时文件/Store 的测试用 `t.TempDir()`，结束时由测试框架清理，不把临时产物写入仓库；admin-providers E2E 的临时目录、mock 服务同样自动清理，截图目录被 `.gitignore` 忽略。
 - Admin 测试注入可控时钟并直接使用 `httptest` harness；Provider 测试使用临时加密存储和假上游，断言响应/日志/页面不含 API key、管理员密码、上游原始正文；Go 回归同时覆盖管理页外壳在管理员未配置时的 200/API 404 行为以及部署日志中的完整管理页地址。
-- 新增行为要捕获用户可见回归：例如 quick/full 与后台补齐、卡片超时/单飞/取消分类、卡片 POST 关闭与共享缓存隔离、有界准入 503、像素炸弹拦截、媒体代理重试/超时/无占位、webhook 队列满 503、health `degradedReasons` 与错误脱敏、trace attempts 计数、Admin CSRF/Origin/限流与 key 脱敏、TRUSTED_PROXIES XFF 解析、管理页冲突重载/退出失效/移动端布局、模型拉取/测试的未保存草稿与连接字段失效/旧响应丢弃/无 key 泄漏、Provider 分组回退/冷却/重试/errorClass、revision 热更新隔离旧翻译/Full 结果、整链测试与脱敏、inline reassert 防闪回（不改卡片/媒体 URL、footer 开头不可见标记不污染追踪码、photo 不延迟 reassert）。
+- 新增行为要捕获用户可见回归：例如 quick/full 与后台补齐、卡片超时/单飞/取消分类、卡片 POST 关闭与共享缓存隔离、有界准入 503、像素炸弹拦截、媒体代理重试/超时/无占位、webhook 队列满 503、health `degradedReasons` 与错误脱敏、trace attempts 计数与授权诊断字段、Admin CSRF/Origin/限流与 key 脱敏、TRUSTED_PROXIES XFF 解析、管理页冲突重载/退出失效/移动端布局、模型拉取/测试的未保存草稿与连接字段失效/旧响应丢弃/无 key 泄漏、Provider 分组回退/冷却/重试/errorClass、revision 热更新隔离旧翻译/Full 结果、整链测试与脱敏、inline reassert 防闪回（不改卡片/媒体 URL、footer 开头不可见标记不污染追踪码、photo 不延迟 reassert）。
 - 队列/并发测试用容量 1 的通道、同步信号或假 handler 验证拒绝与计数，尽量避免依赖睡眠；涉及随机时序的测试用 channel 显式同步。
 - 卡片测试使用小型合成 PNG/JPEG 或 mock transport，避免下载真实媒体；浏览器 E2E 使用本地 mock 上游并清理临时目录。

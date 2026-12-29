@@ -7,9 +7,15 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
-const maxQuoteDepth = 3
+const (
+	MaxQuoteDepth        = 3
+	MaxArticleBlocks     = 256
+	MaxArticleBlockRunes = 4096
+	MaxArticleRunes      = 32768
+)
 
 type Author struct {
 	ID         string `json:"id"`
@@ -98,9 +104,21 @@ type Article struct {
 	// Translation and TranslatedTitle are the Chinese rendering of the article,
 	// filled in on demand. They are parallel to Body by index so a partially
 	// translated article still lines up.
-	Translation     []ArticleBlock `json:"translation,omitempty"`
-	TranslatedTitle string         `json:"translatedTitle,omitempty"`
+	Translation         []ArticleBlock          `json:"translation,omitempty"`
+	TranslatedTitle     string                  `json:"translatedTitle,omitempty"`
+	TranslatedPreview   string                  `json:"translatedPreview,omitempty"`
+	TranslationState    ArticleTranslationState `json:"translationState,omitempty"`
+	TranslationRevision uint64                  `json:"-"`
+	ContentLimited      bool                    `json:"contentLimited,omitempty"`
 }
+
+type ArticleTranslationState string
+
+const (
+	ArticleTranslationComplete    ArticleTranslationState = "complete"
+	ArticleTranslationPartial     ArticleTranslationState = "partial"
+	ArticleTranslationUnavailable ArticleTranslationState = "unavailable"
+)
 
 // TranslationUnavailable is the explicit stand-in for a post or article that
 // has no Chinese rendering. Translation-only views print it instead of quietly
@@ -198,7 +216,10 @@ type Tweet struct {
 	Quote              *Tweet       `json:"quote,omitempty"`
 	// QuoteOmitted counts quote levels below the third that normalize dropped.
 	// It is accumulated up the chain so the root can warn once.
-	QuoteOmitted int `json:"quoteOmitted,omitempty"`
+	QuoteOmitted     int  `json:"quoteOmitted,omitempty"`
+	QuoteUnavailable bool `json:"-"` // An upstream quote was reported without a usable ID.
+	HadQuote         bool `json:"-"` // Source context survives intentionally dropping a quote.
+	QuoteCycle       bool `json:"-"` // The inline quote chain terminated at a repeated status.
 	// Tombstone marks a post the upstream reports as deleted or restricted.
 	Tombstone         bool           `json:"tombstone,omitempty"`
 	CreatedAt         string         `json:"createdAt"`
@@ -219,7 +240,8 @@ type Tweet struct {
 
 // IsStandalone reports whether this source tweet has no thread context and is not a tombstone.
 func (t *Tweet) IsStandalone() bool {
-	return t != nil && !t.Tombstone && t.ReplyingTo == nil && t.Parent == nil && t.Quote == nil && t.QuoteOmitted == 0
+	return t != nil && !t.Tombstone && t.ReplyingTo == nil && t.Parent == nil &&
+		t.Quote == nil && !t.HadQuote && !t.QuoteUnavailable && t.QuoteOmitted == 0
 }
 
 // View selects which thread nodes and body text are presented.
@@ -257,16 +279,19 @@ func (t *Tweet) Prune(view View) *Tweet {
 	if view.NoSon {
 		copy.Quote = nil
 		copy.QuoteOmitted = 0
+		copy.QuoteUnavailable = false
+		copy.QuoteCycle = false
 	}
 	return &copy
 }
 
 // Normalize converts the three upstream payload shapes into the public model.
 func Normalize(raw map[string]any) *Tweet {
-	return normalize(raw, 0)
+	var path [MaxQuoteDepth + 1]string
+	return normalize(raw, path[:0])
 }
 
-func normalize(raw map[string]any, quoteDepth int) *Tweet {
+func normalize(raw map[string]any, path []string) *Tweet {
 	authorRaw := object(raw["author"])
 	mediaRaw := slice(object(raw["media"])["all"])
 	if len(mediaRaw) == 0 {
@@ -304,26 +329,39 @@ func normalize(raw map[string]any, quoteDepth int) *Tweet {
 		CommunityNote:     normalizeCommunityNote(first(raw["community_note"], raw["communityNote"])),
 		LinkCard:          normalizeLinkCard(raw["card"], text(raw["embed_card"])),
 		PossiblySensitive: boolean(raw["possibly_sensitive"]),
-		Tombstone:         isTombstone(raw),
+		Tombstone:         IsTombstone(raw),
 	}
-	if quoteRaw := object(raw["quote"]); len(quoteRaw) > 0 {
-		if isTombstone(quoteRaw) || text(quoteRaw["id"]) != "" {
-			if quoteDepth < maxQuoteDepth {
-				tweet.Quote = normalize(quoteRaw, quoteDepth+1)
-				tweet.QuoteOmitted = tweet.Quote.QuoteOmitted
-			} else {
-				tweet.QuoteOmitted = 1
+	if quoteRaw := object(raw["quote"]); len(quoteRaw) > 0 && !tweet.Tombstone {
+		tweet.HadQuote = true
+		id := text(quoteRaw["id"])
+		if IsTombstone(quoteRaw) || digitsOnly(id) {
+			path = append(path, tweet.ID)
+			if id != "" {
+				for _, visited := range path {
+					if visited == id {
+						tweet.QuoteCycle = true
+						break
+					}
+				}
 			}
+			if len(path) > MaxQuoteDepth || tweet.QuoteCycle {
+				tweet.QuoteOmitted = 1
+			} else {
+				tweet.Quote = normalize(quoteRaw, path)
+				tweet.QuoteOmitted = tweet.Quote.QuoteOmitted
+			}
+		} else {
+			tweet.QuoteUnavailable = true
 		}
 	}
 	return tweet
 }
 
-// isTombstone recognizes a deleted or restricted post in the FxTwitter shape:
+// IsTombstone recognizes a deleted or restricted post in the FxTwitter shape:
 // either an explicit type, or a reason such as "deleted". A tombstone has no
 // author or text, so it must survive normalization as a placeholder instead of
 // vanishing from the quote chain.
-func isTombstone(raw map[string]any) bool {
+func IsTombstone(raw map[string]any) bool {
 	if strings.EqualFold(strings.TrimSpace(text(raw["type"])), "tombstone") {
 		return true
 	}
@@ -466,12 +504,24 @@ func normalizePoll(value any) *Poll {
 	}
 }
 
-func normalizeArticle(value any) *Article {
-	if value == nil {
-		return nil
+// ArticleTextPrefix limits text by characters without splitting UTF-8.
+func ArticleTextPrefix(text string, limit int) (prefix string, count int, limited bool) {
+	if len(text) <= limit {
+		return text, utf8.RuneCountInString(text), false
 	}
+	for index := range text {
+		if count == limit {
+			return strings.Clone(text[:index]), count, true
+		}
+		count++
+	}
+	return text, count, false
+}
+
+func normalizeArticle(value any) *Article {
 	if plain, ok := value.(string); ok {
-		return &Article{Title: plain, Body: []ArticleBlock{}}
+		title, _, limited := ArticleTextPrefix(plain, MaxArticleBlockRunes)
+		return &Article{Title: title, Body: []ArticleBlock{}, ContentLimited: limited}
 	}
 	raw := object(value)
 	if len(raw) == 0 {
@@ -482,13 +532,33 @@ func normalizeArticle(value any) *Article {
 	if url == "" && id != "" {
 		url = "https://x.com/i/article/" + id
 	}
-	blocks := slice(object(raw["content"])["blocks"])
+	title, titleRunes, titleLimited := ArticleTextPrefix(text(raw["title"]), MaxArticleBlockRunes)
+	previewSource := firstText(raw["preview_text"], raw["previewText"], raw["description"])
+	preview, previewRunes, previewLimited := ArticleTextPrefix(previewSource, MaxArticleBlockRunes)
+	remaining := MaxArticleRunes - titleRunes - previewRunes
+	blocks, _ := object(raw["content"])["blocks"].([]any)
+	limited := titleLimited || previewLimited || len(blocks) > MaxArticleBlocks
+	blocks = blocks[:min(len(blocks), MaxArticleBlocks)]
 	body := make([]ArticleBlock, 0, len(blocks))
 	for _, blockRaw := range blocks {
 		block := object(blockRaw)
-		textValue := strings.TrimSpace(text(block["text"]))
-		if textValue == "" {
+		source := text(block["text"])
+		if len(source) == 0 {
 			continue
+		}
+		if remaining == 0 {
+			limited = true
+			break
+		}
+		textValue, count, trimmed := ArticleTextPrefix(source, min(remaining, MaxArticleBlockRunes))
+		limited = limited || trimmed
+		remaining -= count
+		trimmedText := strings.TrimSpace(textValue)
+		if trimmedText == "" {
+			continue
+		}
+		if len(trimmedText) != len(textValue) {
+			trimmedText = strings.Clone(trimmedText)
 		}
 		kind := text(block["type"])
 		switch {
@@ -501,12 +571,11 @@ func normalizeArticle(value any) *Article {
 		default:
 			kind = "p"
 		}
-		body = append(body, ArticleBlock{Type: kind, Text: textValue})
+		body = append(body, ArticleBlock{Type: kind, Text: trimmedText})
 	}
 	return &Article{
-		ID: id, Title: text(raw["title"]),
-		PreviewText: firstText(raw["preview_text"], raw["previewText"], raw["description"]),
-		Cover:       firstText(raw["cover_url"], raw["coverUrl"], raw["cover"]), URL: url, Body: body,
+		ID: id, Title: title, PreviewText: preview, ContentLimited: limited,
+		Cover: firstText(raw["cover_url"], raw["coverUrl"], raw["cover"]), URL: url, Body: body,
 	}
 }
 
@@ -537,16 +606,16 @@ func normalizeLinkCard(value any, embedKind string) *LinkCard {
 	if len(raw) == 0 {
 		return nil
 	}
-	link := strings.TrimSpace(text(raw["url"]))
+	link := firstText(raw["url"])
 	if !isHTTPURL(link) {
 		return nil
 	}
 	imageURL, imageWidth, imageHeight := "", int64(0), int64(0)
 	switch typed := raw["image"].(type) {
 	case string:
-		imageURL = strings.TrimSpace(typed)
+		imageURL = firstText(typed)
 	case map[string]any:
-		imageURL = strings.TrimSpace(text(typed["url"]))
+		imageURL = firstText(typed["url"])
 		imageWidth = integer(typed["width"])
 		imageHeight = integer(typed["height"])
 	}
@@ -555,9 +624,9 @@ func normalizeLinkCard(value any, embedKind string) *LinkCard {
 	}
 	card := &LinkCard{
 		URL:         link,
-		Title:       strings.TrimSpace(text(raw["title"])),
-		Description: strings.TrimSpace(text(raw["description"])),
-		Domain:      strings.TrimSpace(firstText(raw["domain"], raw["display_url"])),
+		Title:       firstText(raw["title"]),
+		Description: firstText(raw["description"]),
+		Domain:      firstText(raw["domain"], raw["display_url"]),
 		Image:       imageURL,
 		ImageWidth:  imageWidth,
 		ImageHeight: imageHeight,
@@ -578,9 +647,13 @@ func normalizeLinkCard(value any, embedKind string) *LinkCard {
 // are checked before falling back to the thumbnail aspect ratio.
 func linkCardKind(raw map[string]any, embedKind, link string, imageWidth, imageHeight int64) string {
 	for _, candidate := range []string{text(raw["card_name"]), text(raw["type"]), embedKind} {
-		switch name := strings.TrimSpace(candidate); name {
-		case "summary", "summary_large_image", "player":
-			return name
+		switch strings.TrimSpace(candidate) {
+		case "summary":
+			return "summary"
+		case "summary_large_image":
+			return "summary_large_image"
+		case "player":
+			return "player"
 		}
 	}
 	if isPlayerLink(link) {
@@ -748,8 +821,13 @@ func first(values ...any) any {
 
 func firstText(values ...any) string {
 	for _, value := range values {
-		if result := strings.TrimSpace(text(value)); result != "" {
-			return result
+		if source := text(value); source != "" {
+			if result := strings.TrimSpace(source); result != "" {
+				if len(result) != len(source) {
+					return strings.Clone(result)
+				}
+				return result
+			}
 		}
 	}
 	return ""

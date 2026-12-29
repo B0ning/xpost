@@ -59,6 +59,9 @@ func TestFetchStatusTraceIsSanitizedAndRecordsAttempts(t *testing.T) {
 	for _, want := range []string{
 		"upstream-request: ",
 		"mirror=fx endpoint=status attempts=2 status=200 outcome=ok",
+		"phase=finish mirror=fx endpoint=status route=fx-status attempt=1 retry=1 status=500 outcome=server_error",
+		"phase=finish mirror=fx endpoint=status route=fx-status attempt=2 retry=2 status=200 outcome=ok",
+		"outcome=winner mirror=fx result=hit",
 		"upstream-status: ",
 		"op=status outcome=hit mirror=fx attempts=2",
 		"duration_ms=",
@@ -199,6 +202,8 @@ func TestResolveArticleIDTraceOmitsQueryAndBody(t *testing.T) {
 	for _, want := range []string{
 		"mirror=article endpoint=article-search attempts=1 status=200 outcome=ok",
 		"upstream-article: op=article outcome=hit",
+		"outcome=verified source=article candidate=1",
+		"parent_operation_id=",
 	} {
 		if !strings.Contains(details, want) {
 			t.Fatalf("trace missing %q:\n%s", want, details)

@@ -180,10 +180,10 @@ func TestInvalidateProtectsReplacementBaseFlight(t *testing.T) {
 	oldDone := make(chan struct{})
 	oldCtx, cancelOld := context.WithCancel(context.Background())
 	oldCanceled := make(chan struct{})
-	old := &baseCall{done: oldDone, cancel: func() {
+	old := &baseCall{operation: operation{done: oldDone, cancel: func() {
 		cancelOld()
 		close(oldCanceled)
-	}}
+	}}}
 	svc.baseMu.Lock()
 	svc.baseFlight[id] = old
 	svc.baseMu.Unlock()
@@ -198,7 +198,7 @@ func TestInvalidateProtectsReplacementBaseFlight(t *testing.T) {
 		t.Fatal("Invalidate did not cancel the base operation context")
 	}
 
-	new := &baseCall{done: make(chan struct{})}
+	new := &baseCall{operation: operation{done: make(chan struct{})}}
 	svc.baseMu.Lock()
 	svc.baseFlight[id] = new
 	svc.baseMu.Unlock()
@@ -210,7 +210,7 @@ func TestInvalidateProtectsReplacementBaseFlight(t *testing.T) {
 		t.Fatal("removed base flight did not finish")
 	}
 	svc.baseMu.Lock()
-	_, cached := svc.base[id]
+	_, cached := svc.base.entries[id]
 	current := svc.baseFlight[id]
 	svc.baseMu.Unlock()
 	if cached || current != new {
@@ -228,15 +228,16 @@ func TestInvalidateProtectsReplacementBaseFlight(t *testing.T) {
 func TestInvalidateProtectsReplacementFullFlight(t *testing.T) {
 	svc := New(Config{})
 	id := "invalidate-full"
+	key := fullKey{id: id}
 	oldDone := make(chan struct{})
 	oldCtx, cancelOld := context.WithCancel(context.Background())
 	oldCanceled := make(chan struct{})
-	old := &fullCall{done: oldDone, revision: 0, cancel: func() {
+	old := &fullCall{operation: operation{done: oldDone, cancel: func() {
 		cancelOld()
 		close(oldCanceled)
-	}}
+	}}}
 	svc.fullMu.Lock()
-	svc.fullFlight[id] = old
+	svc.fullFlight[key] = old
 	svc.fullMu.Unlock()
 
 	svc.Invalidate(id)
@@ -249,27 +250,27 @@ func TestInvalidateProtectsReplacementFullFlight(t *testing.T) {
 		t.Fatal("Invalidate did not cancel the full operation context")
 	}
 
-	new := &fullCall{done: make(chan struct{}), revision: 0}
+	new := &fullCall{operation: operation{done: make(chan struct{})}}
 	svc.fullMu.Lock()
-	svc.fullFlight[id] = new
+	svc.fullFlight[key] = new
 	svc.fullMu.Unlock()
 	oldTweet := &model.Tweet{ID: id, Text: "old"}
-	svc.finishFull(id, old, oldTweet, false, nil)
+	svc.finishFull(key, old, oldTweet, false, nil)
 	select {
 	case <-old.done:
 	case <-time.After(time.Second):
 		t.Fatal("removed full flight did not finish")
 	}
 	svc.fullMu.Lock()
-	_, cached := svc.fullEntries[id]
-	current := svc.fullFlight[id]
+	_, cached := svc.fullEntries.entries[key]
+	current := svc.fullFlight[key]
 	svc.fullMu.Unlock()
 	if cached || current != new {
 		t.Fatalf("old full completion changed replacement state: cached=%t current=%p want=%p", cached, current, new)
 	}
 
 	newTweet := &model.Tweet{ID: id, Text: "new"}
-	svc.finishFull(id, new, newTweet, false, nil)
+	svc.finishFull(key, new, newTweet, false, nil)
 	got := svc.CachedFull(id)
 	if got == nil || got.Text != "new" {
 		t.Fatalf("replacement full cache = %#v", got)

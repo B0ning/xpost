@@ -1,22 +1,24 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
-	"xpost/internal/logging"
+	"xpost/internal/dependency"
 	"xpost/internal/metrics"
+	"xpost/internal/model"
 	"xpost/internal/trace"
 )
 
@@ -95,160 +97,125 @@ type fetchResult struct {
 	err    error
 }
 
+var errRaceLost = errors.New("mirror race lost")
+
 func (c *Client) FetchStatus(ctx context.Context, id string) (status map[string]any, err error) {
 	id = strings.TrimSpace(id)
-	if id == "" {
+	if !allDigits(id) {
 		return nil, ErrNotFound
 	}
 	started := time.Now()
 	opCtx, cancelOp := context.WithTimeout(ctx, c.cfg.Budget)
 	defer cancelOp()
-	var attempts atomic.Int64
-	var (
-		vxCh, fallbackCh chan fetchResult
-		vxStarted        bool
-		fallbackStarted  bool
-	)
+	opCtx, op := withAttempts(opCtx)
+	tasksCtx, cancelTasks := context.WithCancelCause(opCtx)
+	defer cancelTasks(nil)
+	var vxCh, fallbackCh chan fetchResult
+	var vxStarted, fallbackStarted bool
 	chosenMirror := "none"
-	// Registered after cancelOp so it runs before the context is canceled and
-	// can still tell a real budget timeout from an explicit cancellation.
 	defer func() {
-		outcome := "hit"
-		switch {
-		case err == nil:
-		case errors.Is(err, ErrNotFound):
-			outcome = "not_found"
-		case errors.Is(err, context.DeadlineExceeded), errors.Is(opCtx.Err(), context.DeadlineExceeded):
-			outcome = "timeout"
-		case errors.Is(err, context.Canceled), errors.Is(opCtx.Err(), context.Canceled):
-			outcome = "canceled"
-		default:
-			outcome = "error"
-		}
-		trace.Log(ctx, "upstream-status",
-			"op=status outcome=%s mirror=%s attempts=%d hedged=%t fallback=%t duration_ms=%d",
-			outcome, chosenMirror, attempts.Load(), vxStarted, fallbackStarted,
-			time.Since(started).Milliseconds())
-		if err != nil {
-			recordUpstreamFailure(metrics.UpstreamStatus, opCtx, err)
-		}
+		trace.Log(opCtx, "upstream-status",
+			"op=status outcome=%s mirror=%s attempts=%d hedged=%t fallback=%t duration_ms=%d operation_id=%d parent_operation_id=%d",
+			upstreamOutcome(err), chosenMirror, op.attempts.Load(), vxStarted, fallbackStarted,
+			time.Since(started).Milliseconds(), op.id, op.parent)
+		recordUpstreamFailure(metrics.UpstreamStatus, err)
 	}()
-	tasksCtx, cancelTasks := context.WithCancel(opCtx)
-	defer cancelTasks()
+	if err := opCtx.Err(); err != nil {
+		return nil, err
+	}
 
-	primaryCh := make(chan fetchResult, 1)
-	go func() {
-		status, err := c.fetchFx(tasksCtx, c.cfg.FXBase, "fx", id, &attempts)
-		primaryCh <- fetchResult{status: status, err: err}
-	}()
-
-	var (
-		primaryDone  bool
-		vxDone       bool
-		fallbackDone bool
-		primaryErr   error
-	)
+	start := func(fetch func() (map[string]any, error)) chan fetchResult {
+		ch := make(chan fetchResult, 1)
+		go func() {
+			status, err := fetch()
+			ch <- fetchResult{status: status, err: err}
+		}()
+		return ch
+	}
+	primaryCh := start(func() (map[string]any, error) { return c.fetchFx(tasksCtx, c.cfg.FXBase, "fx", id) })
+	hedge := time.NewTimer(c.cfg.VXFallback)
+	defer hedge.Stop()
+	hedgeC := hedge.C
+	var fallbackError error
 	startVX := func(reason string) {
 		if vxStarted {
 			return
 		}
 		vxStarted = true
-		trace.Log(ctx, "upstream-hedge", "mirror=vx reason=%s elapsed_ms=%d",
-			reason, time.Since(started).Milliseconds())
-		vxCh = make(chan fetchResult, 1)
-		go func() {
-			status, err := c.fetchVX(tasksCtx, id, &attempts)
-			vxCh <- fetchResult{status: status, err: err}
-		}()
+		trace.Log(opCtx, "upstream-hedge", "mirror=vx reason=%s elapsed_ms=%d operation_id=%d",
+			reason, time.Since(started).Milliseconds(), op.id)
+		vxCh = start(func() (map[string]any, error) { return c.fetchVX(tasksCtx, id) })
 	}
-	startFallback := func(reason string) {
-		if fallbackStarted {
-			return
+	choose := func(mirror string, result fetchResult) (map[string]any, error) {
+		if err := opCtx.Err(); err != nil {
+			return nil, err
 		}
-		fallbackStarted = true
-		trace.Log(ctx, "upstream-fallback", "mirror=fx-fallback reason=%s elapsed_ms=%d",
-			reason, time.Since(started).Milliseconds())
-		fallbackCh = make(chan fetchResult, 1)
-		go func() {
-			status, err := c.fetchFx(tasksCtx, c.cfg.FXFallback, "fx-fallback", id, &attempts)
-			fallbackCh <- fetchResult{status: status, err: err}
-		}()
+		chosenMirror = mirror
+		cancelTasks(errRaceLost)
+		trace.Log(opCtx, "upstream-choice", "outcome=winner mirror=%s result=%s operation_id=%d",
+			mirror, upstreamOutcome(result.err), op.id)
+		return result.status, result.err
 	}
-	fail := func() (map[string]any, error) {
-		cancelTasks()
-		err := primaryErr
-		if err == nil {
-			err = opCtx.Err()
-		}
-		if err == nil {
-			err = ErrFetch
-		}
-		logging.Warn(opCtx, "upstream failed", "id", id, "err", err,
-			"duration_ms", time.Since(started).Milliseconds())
-		return nil, ErrFetch
-	}
-	hedge := time.NewTimer(c.cfg.VXFallback)
-	defer hedge.Stop()
 
 	for {
-		var hedgeC <-chan time.Time
-		if !primaryDone && !vxStarted {
-			hedgeC = hedge.C
-		}
 		select {
 		case <-opCtx.Done():
-			return fail()
+			return nil, opCtx.Err()
 		case <-hedgeC:
+			hedgeC = nil
 			startVX("slow_primary")
 		case result := <-primaryCh:
-			primaryDone = true
-			primaryErr = result.err
-			if result.err == nil {
-				cancelTasks()
-				chosenMirror = "fx"
-				if quoteNeedsEnrichment(result.status) {
-					if vx, err := c.fetchVX(opCtx, id, &attempts); err == nil && hasQuote(vx) {
-						result.status["quote"] = vx["quote"]
-					}
-				}
-				logging.Debug(opCtx, "upstream hit", "id", id, "mirror", "fx",
-					"duration_ms", time.Since(started).Milliseconds())
-				return result.status, nil
+			primaryCh, hedgeC = nil, nil
+			if result.err == nil || errors.Is(result.err, ErrNotFound) {
+				return choose("fx", result)
 			}
-			if errors.Is(result.err, ErrNotFound) {
-				cancelTasks()
-				chosenMirror = "fx"
-				logging.Debug(opCtx, "upstream not found", "id", id, "mirror", "fx",
-					"duration_ms", time.Since(started).Milliseconds())
-				return nil, ErrNotFound
+			if err := opCtx.Err(); err != nil {
+				return nil, err
 			}
-			// A non-404 failure races both backups immediately instead of
-			// waiting for the hedge timer or trying them serially.
-			startFallback("primary_error")
+			fallbackError = mergeFailure(fallbackError, result.err)
+			fallbackStarted = true
+			trace.Log(opCtx, "upstream-fallback", "mirror=fx-fallback reason=primary_error elapsed_ms=%d operation_id=%d",
+				time.Since(started).Milliseconds(), op.id)
+			fallbackCh = start(func() (map[string]any, error) { return c.fetchFx(tasksCtx, c.cfg.FXFallback, "fx-fallback", id) })
 			startVX("primary_error")
 		case result := <-vxCh:
-			vxDone = true
+			vxCh = nil
 			if result.err == nil {
-				cancelTasks()
-				chosenMirror = "vx"
-				logging.Info(opCtx, "upstream fallback hit", "id", id, "mirror", "vx",
-					"duration_ms", time.Since(started).Milliseconds())
-				return result.status, nil
+				return choose("vx", result)
 			}
+			fallbackError = mergeFailure(fallbackError, result.err)
 		case result := <-fallbackCh:
-			fallbackDone = true
+			fallbackCh = nil
 			if result.err == nil {
-				cancelTasks()
-				chosenMirror = "fx-fallback"
-				logging.Info(opCtx, "upstream fallback hit", "id", id, "mirror", "fx-fallback",
-					"duration_ms", time.Since(started).Milliseconds())
-				return result.status, nil
+				return choose("fx-fallback", result)
 			}
+			fallbackError = mergeFailure(fallbackError, result.err)
 		}
-		if primaryDone && vxStarted && fallbackStarted && vxDone && fallbackDone {
-			return fail()
+		if primaryCh == nil && vxCh == nil && fallbackCh == nil {
+			if err := opCtx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, fallbackError
 		}
 	}
+}
+
+// FetchQuote recovers a quote that Fx reported without a usable id. It is
+// separate from FetchStatus so a Base lookup never triggers hidden-quote work.
+func (c *Client) FetchQuote(ctx context.Context, id string) (map[string]any, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.Budget)
+	defer cancel()
+	ctx, op := withAttempts(ctx)
+	status, err := c.fetchVX(ctx, id)
+	if err == nil {
+		if quote, ok := status["quote"].(map[string]any); ok {
+			trace.Log(ctx, "upstream-choice", "outcome=winner mirror=vx result=quote operation_id=%d", op.id)
+			return quote, nil
+		}
+		err = ErrNotFound
+	}
+	trace.Log(ctx, "upstream-quote", "outcome=%s operation_id=%d", upstreamOutcome(err), op.id)
+	return nil, err
 }
 
 func (c *Client) ResolveArticleID(ctx context.Context, articleID string) (resolved string, err error) {
@@ -259,67 +226,117 @@ func (c *Client) ResolveArticleID(ctx context.Context, articleID string) (resolv
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.ArticleBudget)
 	defer cancel()
+	ctx, op := withAttempts(ctx)
+	winner := "none"
+	checked := make(map[string]bool, maxArticleCandidates)
 	defer func() {
-		outcome := "hit"
-		switch {
-		case err == nil:
-		case errors.Is(err, ErrNotFound):
-			outcome = "not_found"
-		case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded):
-			outcome = "timeout"
-		case errors.Is(err, context.Canceled), errors.Is(ctx.Err(), context.Canceled):
-			outcome = "canceled"
-		default:
-			outcome = "error"
-		}
-		trace.Log(ctx, "upstream-article", "op=article outcome=%s duration_ms=%d",
-			outcome, time.Since(started).Milliseconds())
-		if err != nil {
-			recordUpstreamFailure(metrics.UpstreamArticle, ctx, err)
-		}
+		trace.Log(ctx, "upstream-article", "op=article outcome=%s mirror=%s candidates=%d duration_ms=%d operation_id=%d",
+			upstreamOutcome(err), winner, len(checked), time.Since(started).Milliseconds(), op.id)
+		recordUpstreamFailure(metrics.UpstreamArticle, err)
 	}()
-	if ctx.Err() != nil {
-		return "", ErrFetch
+	var failure error
+	verify := func(source, postID string) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if checked[postID] {
+			trace.Log(ctx, "article-candidate", "outcome=skipped reason=duplicate source=%s operation_id=%d", source, op.id)
+			return false
+		}
+		if len(checked) == maxArticleCandidates {
+			failure = mergeFailure(failure, ErrFetch)
+			trace.Log(ctx, "article-candidate", "outcome=skipped reason=candidate_limit source=%s operation_id=%d", source, op.id)
+			return false
+		}
+		checked[postID] = true
+		ordinal := len(checked)
+		trace.Log(ctx, "article-candidate", "outcome=start source=%s candidate=%d operation_id=%d remaining_ms=%d",
+			source, ordinal, op.id, remainingMS(ctx))
+		status, err := c.FetchStatus(ctx, postID)
+		outcome := upstreamOutcome(err)
+		if err == nil {
+			if !model.IsTombstone(status) && articleIDOf(status) == articleID {
+				outcome, winner = "verified", source
+			} else {
+				outcome = "not_carrier"
+			}
+		} else {
+			failure = mergeFailure(failure, err)
+		}
+		trace.Log(ctx, "article-candidate", "outcome=%s source=%s candidate=%d operation_id=%d remaining_ms=%d",
+			outcome, source, ordinal, op.id, remainingMS(ctx))
+		return outcome == "verified"
 	}
-	transient := false
 	for _, source := range []struct{ base, mirror string }{
 		{c.cfg.FXBase, "fx"}, {c.cfg.FXFallback, "fx-fallback"},
 	} {
-		if ctx.Err() != nil {
-			transient = true
-			break
+		if err := ctx.Err(); err != nil {
+			return "", err
 		}
 		query := fmt.Sprintf("%s/2/search?q=%s&count=10", strings.TrimRight(source.base, "/"), url.QueryEscape(articleID))
 		var payload map[string]any
-		if err := c.getJSON(ctx, query, source.mirror, "search", &payload, nil); err != nil {
-			if !errors.Is(err, ErrNotFound) {
-				transient = true
-			}
+		if err := c.getJSON(ctx, query, source.mirror, "search", "search", &payload); err != nil {
+			failure = mergeFailure(failure, err)
 			continue
 		}
-		results, _ := payload["results"].([]any)
-		for _, raw := range results {
+		results, ok := payload["results"].([]any)
+		if !ok {
+			failure = mergeFailure(failure, ErrFetch)
+			trace.Log(ctx, "upstream-validation", "mirror=%s endpoint=search outcome=invalid_shape operation_id=%d", source.mirror, op.id)
+			continue
+		}
+		if len(results) > 10 {
+			failure = mergeFailure(failure, ErrFetch)
+		}
+		for _, raw := range results[:min(len(results), 10)] {
 			item, _ := raw.(map[string]any)
-			if item == nil || !strings.Contains(asText(item["text"]), articleID) {
+			postID := asText(item["id"])
+			// Search metadata and snippets only nominate candidates. The
+			// fetched status must itself carry the requested article.
+			if !allDigits(postID) || (articleIDOf(item) != articleID && !strings.Contains(asText(item["text"]), articleID)) {
+				trace.Log(ctx, "article-candidate", "outcome=skipped reason=not_candidate source=%s operation_id=%d", source.mirror, op.id)
 				continue
 			}
-			if id := asText(item["id"]); id != "" {
-				logging.Debug(ctx, "article resolved", "article", articleID, "id", id)
-				return id, nil
+			if verify(source.mirror, postID) {
+				return postID, nil
 			}
 		}
 	}
-	id, err := c.resolveArticleViaMirror(ctx, articleID)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	page, err := c.fetchArticleMirror(ctx, articleID)
 	if err == nil {
-		return id, nil
+		for _, postID := range articlePostIDs(page) {
+			if verify("article", postID) {
+				return postID, nil
+			}
+		}
+	} else {
+		failure = mergeFailure(failure, err)
 	}
-	if !errors.Is(err, ErrNotFound) || ctx.Err() != nil {
-		transient = true
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	if transient {
-		return "", ErrFetch
+	if failure != nil {
+		return "", failure
 	}
 	return "", ErrNotFound
+}
+
+// mergeFailure prefers a known timeout to an unspecified failure. A 404 from
+// a secondary source does not erase a failure from another source.
+func mergeFailure(previous, err error) error {
+	switch {
+	case err == nil || errors.Is(err, ErrNotFound):
+		return previous
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return err
+	case previous == nil:
+		return ErrFetch
+	default:
+		return previous
+	}
 }
 
 var articleStatusPattern = regexp.MustCompile(`(?i)(?:x|twitter)\.com/(?:i/)?(?:[A-Za-z0-9_]+/)?status/(\d{5,})`)
@@ -334,57 +351,6 @@ const (
 	articleMirrorAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 
-// resolveArticleViaMirror finds the post that embeds an article. X exposes no
-// public mapping and the FxTwitter search endpoint is unavailable, so the
-// mirror page is the only keyless route. Every candidate is verified through
-// FetchStatus: a search page also links posts that merely mention the article,
-// and a wrong link would render someone else's post.
-func (c *Client) resolveArticleViaMirror(ctx context.Context, articleID string) (string, error) {
-	started := time.Now()
-	page, err := c.fetchArticleMirror(ctx, articleID)
-	if err != nil {
-		logging.Debug(ctx, "article mirror failed", "article", articleID, "err", err,
-			"duration_ms", time.Since(started).Milliseconds())
-		return "", err
-	}
-	transient := false
-	candidates := articlePostIDs(page)
-	if len(candidates) > maxArticleCandidates {
-		logging.Debug(ctx, "article candidates capped", "article", articleID,
-			"found", len(candidates), "limit", maxArticleCandidates)
-		candidates = candidates[:maxArticleCandidates]
-	}
-	for _, postID := range candidates {
-		if ctx.Err() != nil {
-			transient = true
-			break
-		}
-		status, err := c.FetchStatus(ctx, postID)
-		if err != nil {
-			if !errors.Is(err, ErrNotFound) {
-				transient = true
-			}
-			if ctx.Err() != nil {
-				break
-			}
-			continue
-		}
-		if articleIDOf(status) != articleID {
-			continue
-		}
-		logging.Info(ctx, "article mirror resolved", "article", articleID, "id", postID,
-			"duration_ms", time.Since(started).Milliseconds())
-		return postID, nil
-	}
-	if ctx.Err() != nil {
-		transient = true
-	}
-	if transient {
-		return "", ErrFetch
-	}
-	return "", ErrNotFound
-}
-
 // fetchArticleMirror reads the search page for one article id. Only the
 // configured origin is fetched: the id is data, never a URL the caller controls.
 // Redirects must stay on that exact origin (scheme, host and port), so a
@@ -396,8 +362,8 @@ func (c *Client) fetchArticleMirror(ctx context.Context, articleID string) (stri
 	attempts := 0
 	defer func() {
 		trace.Log(ctx, "upstream-request",
-			"mirror=article endpoint=article-search attempts=%d status=%d outcome=%s duration_ms=%d",
-			attempts, status, outcome, time.Since(started).Milliseconds())
+			"mirror=article endpoint=article-search attempts=%d status=%d outcome=%s duration_ms=%d operation_id=%d",
+			attempts, status, outcome, time.Since(started).Milliseconds(), attemptScope(ctx).id)
 	}()
 	base := strings.TrimSpace(c.cfg.ArticleMirror)
 	if base == "" {
@@ -407,7 +373,7 @@ func (c *Client) fetchArticleMirror(ctx context.Context, articleID string) (stri
 	parsedBase, err := url.Parse(base)
 	if err != nil || parsedBase.Hostname() == "" {
 		outcome = "invalid_config"
-		return "", ErrNotFound
+		return "", ErrFetch
 	}
 	origin := strings.ToLower(parsedBase.Scheme + "://" + parsedBase.Host)
 	sameOrigin := func(candidate *url.URL) bool {
@@ -432,14 +398,24 @@ func (c *Client) fetchArticleMirror(ctx context.Context, articleID string) (stri
 		}
 		return nil
 	}
+	release, err := dependency.Mirror.Acquire(requestCtx)
+	if err != nil {
+		outcome = attemptOutcome(requestCtx, err)
+		return "", err
+	}
+	defer func() { release(status) }()
 	attempts = 1
+	attempt := beginAttempt(requestCtx, "article", "article-search", "mirror", 1)
 	resp, err := client.Do(req)
 	if err != nil {
-		outcome = contextOutcome(requestCtx)
-		return "", ErrFetch
+		err = requestError(requestCtx, err)
+		outcome = attemptOutcome(requestCtx, err)
+		attempt.finish(requestCtx, 0, outcome)
+		return "", err
 	}
 	defer resp.Body.Close()
 	status = resp.StatusCode
+	attempt.finish(requestCtx, status, httpOutcome(status))
 	// Defence in depth: CheckRedirect already refused off-origin redirects, and
 	// nothing but the configured origin may answer.
 	if !sameOrigin(resp.Request.URL) {
@@ -460,12 +436,13 @@ func (c *Client) fetchArticleMirror(ctx context.Context, articleID string) (stri
 		return "", ErrFetch
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, articleMirrorBytes+1))
-	if err != nil || len(body) > articleMirrorBytes {
-		if err == nil || contextOutcome(requestCtx) == "request_failed" {
-			outcome = "read_error"
-		} else {
-			outcome = contextOutcome(requestCtx)
-		}
+	if err != nil {
+		err = requestError(requestCtx, err)
+		outcome = readOutcome(requestCtx, err)
+		return "", err
+	}
+	if len(body) > articleMirrorBytes {
+		outcome = "too_large"
 		return "", ErrFetch
 	}
 	outcome = "ok"
@@ -476,14 +453,22 @@ func (c *Client) fetchArticleMirror(ctx context.Context, articleID string) (stri
 // without duplicates: the same post often appears several times.
 func articlePostIDs(page string) []string {
 	var ids []string
-	seen := map[string]bool{}
-	for _, match := range articleStatusPattern.FindAllStringSubmatch(page, -1) {
-		id := match[1]
-		if seen[id] {
-			continue
+	// Keep one extra unique candidate to distinguish exhaustion from a
+	// verified negative. The links are only hints, never trusted identities.
+	for len(ids) <= maxArticleCandidates {
+		match := articleStatusPattern.FindStringSubmatchIndex(page)
+		if match == nil {
+			break
 		}
-		seen[id] = true
-		ids = append(ids, id)
+		id := page[match[2]:match[3]]
+		page = page[match[1]:]
+		var duplicate bool
+		for _, seen := range ids {
+			duplicate = duplicate || id == seen
+		}
+		if !duplicate {
+			ids = append(ids, strings.Clone(id))
+		}
 	}
 	return ids
 }
@@ -497,84 +482,149 @@ func articleIDOf(status map[string]any) string {
 	return asText(article["id"])
 }
 
-func (c *Client) fetchFx(ctx context.Context, base, mirror, id string, attempts *atomic.Int64) (map[string]any, error) {
+func (c *Client) fetchFx(ctx context.Context, base, mirror, id string) (map[string]any, error) {
 	target := fmt.Sprintf("%s/2/status/%s", strings.TrimRight(base, "/"), url.PathEscape(id))
 	var payload map[string]any
-	if err := c.getJSON(ctx, target, mirror, "status", &payload, attempts); err != nil {
+	if err := c.getJSON(ctx, target, mirror, "status", "fx-status", &payload); err != nil {
 		return nil, err
 	}
 	status, _ := payload["status"].(map[string]any)
 	if status == nil {
 		status, _ = payload["tweet"].(map[string]any)
 	}
-	if status == nil {
-		return nil, ErrNotFound
+	outcome := validateFX(status, id)
+	trace.Log(ctx, "upstream-validation", "mirror=%s endpoint=status route=fx-status outcome=%s operation_id=%d",
+		mirror, outcome, attemptScope(ctx).id)
+	if outcome != "accepted" && outcome != "tombstone" {
+		return nil, ErrFetch
 	}
 	return status, nil
 }
 
-func (c *Client) fetchVX(ctx context.Context, id string, attempts *atomic.Int64) (map[string]any, error) {
-	var lastErr error
-	for _, path := range []string{"/i/status/", "/2/status/"} {
-		if ctx.Err() != nil {
-			return nil, ErrFetch
+func (c *Client) fetchVX(ctx context.Context, id string) (map[string]any, error) {
+	var failure error
+	for _, route := range []struct{ path, label string }{{"/i/status/", "vx-i"}, {"/2/status/", "vx-2"}} {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		target := strings.TrimRight(c.cfg.VXBase, "/") + path + url.PathEscape(id)
+		target := strings.TrimRight(c.cfg.VXBase, "/") + route.path + url.PathEscape(id)
 		var payload map[string]any
-		if err := c.getJSON(ctx, target, "vx", "status", &payload, attempts); err != nil {
-			lastErr = err
+		if err := c.getJSON(ctx, target, "vx", "status", route.label, &payload); err != nil {
+			failure = mergeFailure(failure, err)
 			continue
 		}
-		return vxToStatus(payload), nil
+		outcome := validateVX(payload, id)
+		trace.Log(ctx, "upstream-validation", "mirror=vx endpoint=status route=%s outcome=%s operation_id=%d",
+			route.label, outcome, attemptScope(ctx).id)
+		if outcome == "accepted" || outcome == "tombstone" {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return vxToStatus(payload), nil
+		}
+		failure = mergeFailure(failure, ErrFetch)
 	}
-	if lastErr == nil {
-		lastErr = ErrFetch
+	if failure != nil {
+		return nil, failure
 	}
-	return nil, lastErr
+	return nil, ErrNotFound
 }
 
-func (c *Client) getJSON(ctx context.Context, target, mirror, endpoint string, result *map[string]any, attempts *atomic.Int64) (err error) {
+func validateFX(status map[string]any, id string) string {
+	if len(status) == 0 {
+		return "invalid_shape"
+	}
+	if asText(status["id"]) != id {
+		return "identity_mismatch"
+	}
+	if model.IsTombstone(status) {
+		return "tombstone"
+	}
+	author, _ := status["author"].(map[string]any)
+	media, _ := status["media"].(map[string]any)
+	article, _ := status["article"].(map[string]any)
+	content, _ := article["content"].(map[string]any)
+	blocks, _ := content["blocks"].([]any)
+	quote, _ := status["quote"].(map[string]any)
+	card, _ := status["card"].(map[string]any)
+	if hasText(status["text"]) || hasText(author["screen_name"]) || hasText(author["name"]) || hasText(card["url"]) ||
+		allDigits(asText(article["id"])) || hasText(article["title"]) || hasText(article["preview_text"]) ||
+		hasText(article["previewText"]) || hasText(article["description"]) || len(blocks) > 0 || hasText(status["article"]) ||
+		hasMedia(media["all"]) || hasMedia(media["photos"]) || hasMedia(media["videos"]) ||
+		model.IsTombstone(quote) || allDigits(asText(quote["id"])) {
+		return "accepted"
+	}
+	return "invalid_shape"
+}
+
+func validateVX(status map[string]any, id string) string {
+	if len(status) == 0 {
+		return "invalid_shape"
+	}
+	if asText(status["tweetID"]) != id {
+		return "identity_mismatch"
+	}
+	if model.IsTombstone(status) {
+		return "tombstone"
+	}
+	quote, _ := status["qrt"].(map[string]any)
+	if hasText(status["text"]) || hasText(status["user_screen_name"]) || hasText(status["user_name"]) ||
+		hasMedia(status["media_extended"]) || model.IsTombstone(quote) || allDigits(asText(quote["tweetID"])) {
+		return "accepted"
+	}
+	return "invalid_shape"
+}
+
+func hasText(value any) bool {
+	text, _ := value.(string)
+	return strings.TrimSpace(text) != ""
+}
+
+func hasMedia(value any) bool {
+	list, _ := value.([]any)
+	for _, raw := range list {
+		if item, _ := raw.(map[string]any); hasText(item["url"]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) getJSON(ctx context.Context, target, mirror, endpoint, route string, result *map[string]any) error {
 	started := time.Now()
 	outcome := "error"
-	status := 0
-	madeAttempts := 0
+	status, attempts := 0, 0
 	defer func() {
 		trace.Log(ctx, "upstream-request",
-			"mirror=%s endpoint=%s attempts=%d status=%d outcome=%s duration_ms=%d",
-			mirror, endpoint, madeAttempts, status, outcome, time.Since(started).Milliseconds())
+			"mirror=%s endpoint=%s attempts=%d status=%d outcome=%s duration_ms=%d route=%s operation_id=%d remaining_ms=%d",
+			mirror, endpoint, attempts, status, outcome, time.Since(started).Milliseconds(), route, attemptScope(ctx).id, remainingMS(ctx))
 	}()
-	if ctx.Err() != nil {
-		outcome = contextOutcome(ctx)
-		return ErrFetch
+	if err := ctx.Err(); err != nil {
+		outcome = attemptOutcome(ctx, err)
+		return err
 	}
-	host := hostOf(target)
 	requestCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, target, nil)
 	if err != nil {
 		outcome = "invalid_request"
-		logging.Debug(ctx, "upstream request invalid", "host", host, "err", err)
 		return ErrFetch
 	}
 	req.Header.Set("user-agent", "XPost-Go/0.1")
 	req.Header.Set("accept", "application/json")
-	resp, retries, err := c.doWithRetry(requestCtx, req, attempts)
-	madeAttempts = retries
+	resp, count, err := c.doWithRetry(requestCtx, req, mirror, endpoint, route)
+	attempts = count
 	if err != nil {
-		outcome = contextOutcome(requestCtx)
-		logging.Debug(ctx, "upstream request failed", "host", host, "attempts", retries,
-			"duration_ms", time.Since(started).Milliseconds(), "err", err)
+		outcome = attemptOutcome(requestCtx, err)
 		return err
 	}
 	defer resp.Body.Close()
 	status = resp.StatusCode
-	logging.Debug(ctx, "upstream response", "host", host, "status", resp.StatusCode,
-		"attempts", retries, "duration_ms", time.Since(started).Milliseconds())
-	if resp.StatusCode == http.StatusNotFound {
+	if status == http.StatusNotFound {
 		outcome = "not_found"
 		return ErrNotFound
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if status < 200 || status >= 300 {
 		outcome = "http_error"
 		return ErrFetch
 	}
@@ -589,98 +639,122 @@ func (c *Client) getJSON(ctx context.Context, target, mirror, endpoint string, r
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMirrorJSONBytes+1))
 	if err != nil {
-		outcome = contextOutcome(requestCtx)
-		if outcome == "request_failed" {
-			outcome = "read_error"
-		}
-		logging.Debug(ctx, "upstream read failed", "host", host, "err", err)
-		return ErrFetch
+		err = requestError(requestCtx, err)
+		outcome = readOutcome(requestCtx, err)
+		return err
 	}
 	if len(body) > maxMirrorJSONBytes {
 		outcome = "too_large"
 		return ErrFetch
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(body)))
+	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
-	if err := decoder.Decode(result); err != nil {
+	if err := decoder.Decode(result); err != nil || decoder.Decode(new(any)) != io.EOF {
 		outcome = "decode_error"
-		logging.Debug(ctx, "upstream decode failed", "host", host, "err", err)
 		return ErrFetch
 	}
 	outcome = "ok"
 	return nil
 }
 
-func contextOutcome(ctx context.Context) string {
+func requestError(ctx context.Context, err error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return context.DeadlineExceeded
+	}
+	return ErrFetch
+}
+
+func upstreamOutcome(err error) string {
 	switch {
-	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+	case err == nil:
+		return "hit"
+	case errors.Is(err, ErrNotFound):
+		return "not_found"
+	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
-	case errors.Is(ctx.Err(), context.Canceled):
+	case errors.Is(err, context.Canceled):
 		return "canceled"
 	default:
-		return "request_failed"
+		return "error"
 	}
 }
 
-func recordUpstreamFailure(op metrics.UpstreamOp, ctx context.Context, err error) {
-	reason := metrics.ReasonForError(ctx, err)
+func recordUpstreamFailure(op metrics.UpstreamOp, err error) {
+	if err == nil {
+		return
+	}
+	reason := metrics.ReasonForError(nil, err)
 	if errors.Is(err, ErrNotFound) {
 		reason = metrics.ReasonNotFound
 	}
 	metrics.IncUpstreamFailure(op, reason)
 }
 
-// doWithRetry retries transient failures once. Upstream mirrors return 5xx under
-// load, and a single immediate retry turns most of those into successes; a 404
-// or a 4xx is a real answer and is returned as-is. attempts counts the requests
-// actually made, so the log shows whether the retry ran.
-func (c *Client) doWithRetry(ctx context.Context, req *http.Request, counter *atomic.Int64) (*http.Response, int, error) {
-	// Clone the configured client per request so every mirror call gets the
-	// same-origin redirect cap regardless of what the base client configured.
+// doWithRetry retries a transport error or 5xx once. Per-attempt events keep
+// the actual retry ordinal rather than folding the first response into a count.
+func (c *Client) doWithRetry(ctx context.Context, req *http.Request, mirror, endpoint, route string) (*http.Response, int, error) {
 	client := *c.cfg.HTTPClient
 	client.CheckRedirect = mirrorRedirectPolicy
 	var lastErr error
-	attempts := 0
-	for attempt := range 2 {
-		if attempt > 0 {
+	for index := range 2 {
+		if index > 0 {
 			select {
 			case <-time.After(200 * time.Millisecond):
 			case <-ctx.Done():
-				return nil, attempts, ErrFetch
+				return nil, index, ctx.Err()
 			}
 		}
-		current := req
-		if attempt > 0 {
-			current = req.Clone(ctx)
-			if req.GetBody != nil {
-				if body, err := req.GetBody(); err == nil {
-					current.Body = body
-				}
-			}
+		if err := ctx.Err(); err != nil {
+			return nil, index, err
 		}
-		attempts++
-		if counter != nil {
-			counter.Add(1)
-		}
-		resp, err := client.Do(current)
+		release, err := dependency.Mirror.Acquire(ctx)
 		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil {
-				return nil, attempts, ErrFetch
+			return nil, index, err
+		}
+		attempt := beginAttempt(ctx, mirror, endpoint, route, index+1)
+		resp, err := client.Do(req)
+		if err != nil {
+			release(0)
+			err = requestError(ctx, err)
+			lastErr = mergeFailure(lastErr, err)
+			attempt.finish(ctx, 0, attemptOutcome(ctx, err))
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				return nil, index + 1, err
 			}
 			continue
 		}
-		if resp.StatusCode < 500 {
-			return resp, attempts, nil
+		attempt.finish(ctx, resp.StatusCode, httpOutcome(resp.StatusCode))
+		if resp.StatusCode < 500 || index == 1 {
+			status := resp.StatusCode
+			resp.Body = &mirrorBody{ReadCloser: resp.Body, release: func() { release(status) }}
+			return resp, index + 1, nil
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
-		lastErr = ErrFetch
+		release(resp.StatusCode)
 	}
-	if lastErr != nil {
-		return nil, attempts, ErrFetch
+	if err := ctx.Err(); err != nil {
+		return nil, 2, err
 	}
-	return nil, attempts, ErrFetch
+	return nil, 2, lastErr
+}
+
+type mirrorBody struct {
+	io.ReadCloser
+	release func()
+}
+
+func (b *mirrorBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.release()
+	return err
 }
 
 // mirrorRedirectPolicy allows bounded redirects within the same origin as the
@@ -706,20 +780,18 @@ func sameMirrorOrigin(a, b *url.URL) bool {
 	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
 }
 
-// hostOf names the mirror without logging the full URL: paths carry tweet and
-// article ids and grow long.
-func hostOf(target string) string {
-	parsed, err := url.Parse(target)
-	if err != nil {
-		return ""
-	}
-	return parsed.Host
+func vxToStatus(v map[string]any) map[string]any {
+	return vxStatus(v, model.MaxQuoteDepth+1)
 }
 
-func vxToStatus(v map[string]any) map[string]any {
+func vxStatus(v map[string]any, depth int) map[string]any {
+	if model.IsTombstone(v) {
+		return map[string]any{"id": asText(v["tweetID"]), "type": "tombstone"}
+	}
 	var quote map[string]any
-	if qrt, _ := v["qrt"].(map[string]any); qrt != nil && asText(qrt["tweetID"]) != "" {
-		quote = vxToStatus(qrt)
+	if qrt, _ := v["qrt"].(map[string]any); depth > 0 &&
+		(model.IsTombstone(qrt) || allDigits(asText(qrt["tweetID"]))) {
+		quote = vxStatus(qrt, depth-1)
 	}
 	media := make([]any, 0)
 	if items, _ := v["media_extended"].([]any); items != nil {
@@ -780,23 +852,6 @@ func vxToStatus(v map[string]any) map[string]any {
 		status["quote"] = quote
 	}
 	return status
-}
-
-func quoteNeedsEnrichment(tweet map[string]any) bool {
-	quote, _ := tweet["quote"].(map[string]any)
-	if quote == nil {
-		return false
-	}
-	if asText(quote["id"]) == "" {
-		return true
-	}
-	author, _ := quote["author"].(map[string]any)
-	return author == nil || asText(author["screen_name"]) == ""
-}
-
-func hasQuote(tweet map[string]any) bool {
-	quote, _ := tweet["quote"].(map[string]any)
-	return quote != nil && asText(quote["id"]) != ""
 }
 
 func asText(value any) string {

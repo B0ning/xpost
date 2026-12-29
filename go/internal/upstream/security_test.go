@@ -37,10 +37,10 @@ func TestMirrorRejectsOversizedAndNonJSONResponses(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		switch r.URL.Path {
-		case "/2/status/oversized":
+		case "/2/status/10001":
 			w.Header().Set("content-type", "application/json")
 			_, _ = io.WriteString(w, strings.Repeat(" ", maxMirrorJSONBytes+1))
-		case "/2/status/html":
+		case "/2/status/10002":
 			w.Header().Set("content-type", "text/html")
 			_, _ = io.WriteString(w, "<html>not json</html>")
 		default:
@@ -52,10 +52,10 @@ func TestMirrorRejectsOversizedAndNonJSONResponses(t *testing.T) {
 		FXBase: server.URL, VXBase: server.URL, FXFallback: server.URL,
 		Timeout: 2 * time.Second, Budget: 3 * time.Second, HTTPClient: server.Client(),
 	})
-	if _, err := client.FetchStatus(context.Background(), "oversized"); err == nil {
+	if _, err := client.FetchStatus(context.Background(), "10001"); err == nil {
 		t.Fatal("oversized mirror response was accepted")
 	}
-	if _, err := client.FetchStatus(context.Background(), "html"); err == nil {
+	if _, err := client.FetchStatus(context.Background(), "10002"); err == nil {
 		t.Fatal("non-JSON mirror response was accepted")
 	}
 	if calls.Load() == 0 {

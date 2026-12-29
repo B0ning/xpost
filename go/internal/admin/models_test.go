@@ -371,22 +371,24 @@ func TestProviderModelsDraftFieldsForUnsavedAndSavedProviders(t *testing.T) {
 		assertModelsStoreUnchanged(t, store, before)
 	})
 
-	t.Run("omitted api_key falls back to saved key", func(t *testing.T) {
+	t.Run("origin change without api_key is rejected", func(t *testing.T) {
 		savedKey := "sk-models-saved-fallback-44444"
 		upstream := newModelsUpstream(t)
 		upstream.configure(http.StatusOK, `{"data":[{"id":"saved-model"}]}`)
+		other := newModelsUpstream(t)
+		other.configure(http.StatusOK, `{"data":[{"id":"other-model"}]}`)
 		store := newTestStore(t, true)
 		saveTestProvider(t, store, upstream.server.URL, "test-model", savedKey)
 		server, client, csrf, _ := setupModelsServer(t, store, Config{})
 
-		body := jsonBody(t, map[string]any{"base_url": upstream.server.URL + "/v2"})
+		body := jsonBody(t, map[string]any{"base_url": other.server.URL + "/v2"})
 		response := doRequest(t, client, http.MethodPost, modelsEndpoint(server.URL, "p1"), body, adminHeaders(server.URL, csrf))
-		if response.Status != http.StatusOK {
-			t.Fatalf("fallback key models = %d body=%s", response.Status, response.Body)
+		assertAPIError(t, response, http.StatusBadRequest, "INVALID_CONFIG", "validation")
+		if !strings.Contains(string(response.Body), "origin changed") {
+			t.Fatalf("origin change problem missing: %s", response.Body)
 		}
-		stats := upstream.stats()
-		if stats.hits != 1 || stats.path != "/v2/models" || stats.auth != "Bearer "+savedKey {
-			t.Fatalf("fallback key upstream request = %+v", stats)
+		if stats := upstream.stats(); stats.hits != 0 {
+			t.Fatalf("origin-change rejection contacted upstream: %+v", stats)
 		}
 	})
 

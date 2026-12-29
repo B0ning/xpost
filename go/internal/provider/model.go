@@ -8,7 +8,9 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -112,6 +114,41 @@ type ProviderInput struct {
 	TimeoutMS   int     `json:"timeout_ms"`
 	MaxAttempts int     `json:"max_attempts"`
 	Temperature float64 `json:"temperature"`
+}
+
+// ResolveAPIKey applies the write-only credential rule consistently to saves
+// and draft probes. A key is scoped to scheme, host and effective port; paths
+// may change without forcing re-entry. Origin changes require explicit input,
+// including an explicit empty string to clear the old key.
+func ResolveAPIKey(previous Provider, baseURL string, input *string) (string, error) {
+	if input != nil {
+		return strings.TrimSpace(*input), nil
+	}
+	if previous.APIKey == "" || previous.BaseURL == "" || sameProviderOrigin(previous.BaseURL, baseURL) {
+		return previous.APIKey, nil
+	}
+	return "", errors.New("origin changed; set a new api key or explicitly clear it")
+}
+
+func sameProviderOrigin(previous, next string) bool {
+	oldURL, oldErr := url.Parse(strings.TrimSpace(previous))
+	newURL, newErr := url.Parse(strings.TrimSpace(next))
+	if oldErr != nil || newErr != nil || oldURL == nil || newURL == nil {
+		return false
+	}
+	if !strings.EqualFold(oldURL.Scheme, newURL.Scheme) || !strings.EqualFold(oldURL.Hostname(), newURL.Hostname()) {
+		return false
+	}
+	port := func(value *url.URL) string {
+		if explicit := value.Port(); explicit != "" {
+			return explicit
+		}
+		if strings.EqualFold(value.Scheme, "https") {
+			return "443"
+		}
+		return "80"
+	}
+	return port(oldURL) == port(newURL)
 }
 
 // ConfigInput is the write DTO accepted by Store.Save.

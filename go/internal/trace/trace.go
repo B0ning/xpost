@@ -11,7 +11,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,8 +23,7 @@ import (
 // often confused when a user copies an id by eye or by voice.
 const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
-// idLength keeps ids short enough to paste in chat yet wide enough (40 bits) that
-// two parses never collide in practice.
+// Preserve the eight-character reference already shown to users.
 const idLength = 8
 
 // Store keeps the most recent traces. Bounds are deliberate: this is a debugging
@@ -31,6 +32,7 @@ const idLength = 8
 type Store struct {
 	mu      sync.Mutex
 	order   []string
+	next    int
 	entries map[string]*traceEntry
 
 	maxTraces int
@@ -40,15 +42,23 @@ type Store struct {
 }
 
 type traceEntry struct {
-	seq     uint64
-	events  []Event
-	summary botSummary
+	sequence *sequence
+	events   []Event
+	summary  botSummary
+}
+
+// In-flight contexts share the cursor, not the ring, so eviction releases the
+// records and late calls still have a distinct, monotonically increasing seq.
+type sequence struct {
+	last    uint64 // guarded by Store.mu
+	evicted atomic.Bool
 }
 
 // BotEvent contains only normalized, non-content metadata. Call is the start
 // event's sequence number, even when other calls finish in between.
 type BotEvent struct {
 	Call       uint64 `json:"call"`
+	CallID     uint64 `json:"call_id"`
 	Method     string `json:"method"`
 	Action     string `json:"action"`
 	Kind       string `json:"kind"`
@@ -64,6 +74,7 @@ type botCounts struct {
 	Success     uint64 `json:"success"`
 	Failed      uint64 `json:"failed"`
 	NotModified uint64 `json:"not_modified"`
+	Unconfirmed uint64 `json:"unconfirmed"`
 }
 
 type botSummary struct {
@@ -86,9 +97,17 @@ func (s *botSummary) record(bot BotEvent) {
 	case "ack":
 		counts = &s.Ack
 	}
-	switch bot.Outcome {
-	case "":
+	if bot.Outcome == "" {
 		counts.Attempts++
+		counts.Unconfirmed++
+		return
+	}
+	// The call handle is finished once by the Bot API caller. Missing ends
+	// mean unconfirmed, not that the API did not execute the call.
+	if counts.Unconfirmed > 0 {
+		counts.Unconfirmed--
+	}
+	switch bot.Outcome {
 	case "ok":
 		counts.Success++
 	case "not_modified":
@@ -129,43 +148,86 @@ func (s *Store) Start() string {
 	if s == nil {
 		return ""
 	}
-	id := newID()
+	for {
+		id := NewID()
+		if s.start(id) != nil {
+			return id
+		}
+	}
+}
+
+func (s *Store) start(id string) *sequence {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.order) >= s.maxTraces {
-		oldest := s.order[0]
-		s.order = s.order[1:]
-		delete(s.entries, oldest)
+	if s.entries[id] != nil {
+		return nil
 	}
-	s.order = append(s.order, id)
-	s.entries[id] = &traceEntry{}
-	return id
+	if len(s.order) < s.maxTraces {
+		s.order = append(s.order, id)
+	} else {
+		oldest := s.order[s.next]
+		s.entries[oldest].sequence.evicted.Store(true)
+		delete(s.entries, oldest)
+		s.order[s.next] = id
+		s.next = (s.next + 1) % s.maxTraces
+	}
+	seq := &sequence{}
+	s.entries[id] = &traceEntry{sequence: seq}
+	return seq
+}
+
+// Track starts retaining events for a server-issued ID already in ctx. Use it
+// after input validation/admission, not for every request carrying a reference.
+func (s *Store) Track(ctx context.Context) context.Context {
+	id := ID(ctx)
+	if s == nil || id == "" {
+		return ctx
+	}
+	seq := s.start(id)
+	if seq == nil {
+		return ctx // never attach to a different operation's ID on a collision
+	}
+	return context.WithValue(ctx, recorderKey{}, recorder{store: s, id: id, sequence: seq})
 }
 
 // Add appends one event. Unknown ids are ignored: a trace may have been evicted.
 func (s *Store) Add(id, stage, detail string) {
-	s.appendEvent(id, Event{Stage: stage, Detail: detail})
+	s.appendEvent(id, nil, Event{Stage: stage, Detail: detail})
 }
 
-func (s *Store) appendEvent(id string, event Event) uint64 {
+func (s *Store) appendEvent(id string, seq *sequence, event Event) uint64 {
 	if s == nil || id == "" {
 		return 0
-	}
-	if len(event.Detail) > s.maxDetail && len([]rune(event.Detail)) > s.maxDetail {
-		event.Detail = string([]rune(event.Detail)[:s.maxDetail]) + "…"
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry := s.entries[id]
-	if entry == nil {
-		return 0
+	if seq == nil {
+		if entry == nil {
+			return 0
+		}
+		seq = entry.sequence
 	}
-	entry.seq++
-	event.Seq, event.At = entry.seq, s.now()
+	seq.last++
+	if entry == nil || entry.sequence != seq {
+		return seq.last
+	}
+	event.Seq, event.At = seq.last, s.now()
+	if len(event.Detail) > s.maxDetail {
+		i := 0
+		for pos := range event.Detail {
+			if i == s.maxDetail {
+				event.Detail = event.Detail[:pos] + "…"
+				break
+			}
+			i++
+		}
+	}
 	if bot := event.Bot; bot != nil {
 		if bot.Outcome == "" {
 			bot.Call = event.Seq
 		}
+		bot.CallID = bot.Call
 		entry.summary.record(*bot)
 	}
 	if len(entry.events) == s.maxEvents {
@@ -178,6 +240,10 @@ func (s *Store) appendEvent(id string, event Event) uint64 {
 
 var untracedSeq atomic.Uint64
 
+// Unscoped events occupy a separate range (still exactly representable in JSON
+// number consumers) so they cannot masquerade as retained trace calls.
+const unscopedBase = 1 << 52
+
 // RecordBot updates counters and the event ring under the same lock. The caller
 // logs structured fields directly, including calls without a stored trace.
 func RecordBot(ctx context.Context, bot BotEvent) uint64 {
@@ -185,77 +251,88 @@ func RecordBot(ctx context.Context, bot BotEvent) uint64 {
 	if bot.Outcome != "" {
 		stage = "bot_finish"
 	}
-	if rec, ok := ctx.Value(recorderKey{}).(recorder); ok {
-		seq := rec.store.appendEvent(rec.id, Event{Stage: stage, Detail: bot.Method, Bot: &bot})
-		if seq != 0 {
-			return seq
-		}
+	if rec, ok := ctx.Value(recorderKey{}).(recorder); ok && rec.sequence != nil {
+		return rec.store.appendEvent(rec.id, rec.sequence, Event{Stage: stage, Detail: bot.Method, Bot: &bot})
 	}
-	return untracedSeq.Add(1)
+	return unscopedBase + untracedSeq.Add(1)
+}
+
+// Window describes retention, not execution. Zero sequences mean no records
+// have been captured in this trace; each bot summary tracks unconfirmed ends
+// independent of the record window.
+type Window struct {
+	Truncated   bool   `json:"truncated"`
+	FirstSeq    uint64 `json:"first_seq"`
+	LastSeq     uint64 `json:"last_seq"`
+	Overwritten uint64 `json:"overwritten"`
+}
+
+type snapshot struct {
+	ID      string     `json:"id"`
+	Events  []Event    `json:"events"`
+	Summary botSummary `json:"summary"`
+	Window  Window     `json:"window"`
 }
 
 // Snapshot returns the events of one trace, oldest first.
 func (s *Store) Snapshot(id string) ([]Event, bool) {
-	events, _, ok := s.snapshot(id, false)
-	return events, ok
+	view, ok := s.snapshot(id, true)
+	return view.Events, ok
 }
 
-func (s *Store) snapshot(id string, public bool) ([]Event, botSummary, bool) {
+func (s *Store) snapshot(id string, includePrivate bool) (snapshot, bool) {
 	if s == nil {
-		return nil, botSummary{}, false
+		return snapshot{}, false
 	}
 	s.mu.Lock()
 	entry := s.entries[id]
 	if entry == nil {
 		s.mu.Unlock()
-		return nil, botSummary{}, false
+		return snapshot{}, false
 	}
-	summary := entry.summary
+	view := snapshot{ID: id, Summary: entry.summary}
 	start := 0
-	if entry.seq > uint64(s.maxEvents) {
-		start = int(entry.seq % uint64(s.maxEvents))
+	if last := entry.sequence.last; last != 0 {
+		overwritten := last - uint64(len(entry.events))
+		view.Window = Window{Truncated: overwritten != 0, FirstSeq: overwritten + 1, LastSeq: last, Overwritten: overwritten}
+		start = int(overwritten % uint64(s.maxEvents))
 	}
-	events := make([]Event, len(entry.events))
-	n := copy(events, entry.events[start:])
-	copy(events[n:], entry.events[:start])
+	view.Events = make([]Event, len(entry.events))
+	n := copy(view.Events, entry.events[start:])
+	copy(view.Events[n:], entry.events[:start])
 	s.mu.Unlock()
-	for i := range events {
-		if public && events[i].private {
-			events[i].Detail = ""
+	for i := range view.Events {
+		event := &view.Events[i]
+		if !includePrivate && event.private {
+			event.Detail = ""
 		}
-		if !public && events[i].Bot != nil {
-			bot := *events[i].Bot
-			events[i].Bot = &bot
+		if includePrivate && event.Bot != nil {
+			bot := *event.Bot
+			event.Bot = &bot
 		}
 	}
-	return events, summary, true
+	return view, true
 }
 
-// Lookup renders a consistent, public snapshot without private details.
+// Lookup encodes a process-local diagnostic snapshot. An overwritten event or
+// evicted ID is not proof that work did not run. Never expose this on HTTP.
 func (s *Store) Lookup(id string) (json.RawMessage, bool) {
-	events, summary, ok := s.snapshot(id, true)
+	view, ok := s.snapshot(id, false)
 	if !ok {
 		return nil, false
 	}
-	payload, err := json.Marshal(map[string]any{"id": id, "events": events, "summary": summary})
-	if err != nil {
-		return nil, false
-	}
-	return payload, true
+	payload, err := json.Marshal(view)
+	return payload, err == nil
 }
 
-func newID() string {
-	buf := make([]byte, idLength)
-	if _, err := rand.Read(buf); err != nil {
-		// crypto/rand failing is catastrophic; fall back to a time-derived id so
-		// a parse still gets a usable token.
-		return fmt.Sprintf("%08X", time.Now().UnixNano())
-	}
-	out := make([]byte, idLength)
+// NewID issues a user-facing reference without allocating an in-memory trace.
+func NewID() string {
+	var buf [idLength]byte
+	rand.Read(buf[:])
 	for index, value := range buf {
-		out[index] = alphabet[int(value)%len(alphabet)]
+		buf[index] = alphabet[int(value)%len(alphabet)]
 	}
-	return string(out)
+	return string(buf[:])
 }
 
 // --- context plumbing -------------------------------------------------------
@@ -265,17 +342,43 @@ func newID() string {
 
 type recorderKey struct{}
 
-// WithRecorder attaches a store and trace id to ctx.
+// WithRecorder attaches a store and trace id to ctx. A lost window is not
+// reopened under the same ID; logs can still carry that ID after eviction.
 func WithRecorder(ctx context.Context, store *Store, id string) context.Context {
 	if store == nil || id == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, recorderKey{}, recorder{store: store, id: id})
+	store.mu.Lock()
+	var seq *sequence
+	if entry := store.entries[id]; entry != nil {
+		seq = entry.sequence
+	}
+	store.mu.Unlock()
+	return context.WithValue(ctx, recorderKey{}, recorder{store: store, id: id, sequence: seq})
+}
+
+// WithID correlates logs with a server-issued reference without retaining any
+// events. It must not receive a caller-supplied ID.
+func WithID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, recorderKey{}, recorder{id: id})
 }
 
 type recorder struct {
-	store *Store
-	id    string
+	store    *Store
+	id       string
+	sequence *sequence
+}
+
+// Retention reports the current in-process window state, not sink delivery.
+func Retention(ctx context.Context) string {
+	rec, ok := ctx.Value(recorderKey{}).(recorder)
+	if !ok || rec.store == nil {
+		return "not_tracked"
+	}
+	if rec.sequence == nil || rec.sequence.evicted.Load() {
+		return "evicted"
+	}
+	return "in_memory"
 }
 
 // ID returns the trace id carried by ctx, or "".
@@ -319,19 +422,23 @@ func Log(ctx context.Context, stage, format string, args ...any) {
 	log(ctx, stage, false, format, args...)
 }
 
-// LogPrivate retains detail only in the internal Snapshot. Neither the public
-// endpoint nor the process log receives its contents.
+// LogPrivate retains detail only in the internal Snapshot, not in Lookup or the sink.
 func LogPrivate(ctx context.Context, stage, format string, args ...any) {
 	log(ctx, stage, true, format, args...)
 }
 
 func log(ctx context.Context, stage string, private bool, format string, args ...any) {
 	rec, ok := ctx.Value(recorderKey{}).(recorder)
-	if !ok {
+	if !ok || rec.store == nil {
 		return
 	}
-	detail := fmt.Sprintf(format, args...)
-	rec.store.appendEvent(rec.id, Event{Stage: stage, Detail: detail, private: private})
+	var detail string
+	if rec.sequence != nil && !rec.sequence.evicted.Load() {
+		detail = formatDetail(format, args)
+	}
+	if rec.sequence != nil {
+		rec.store.appendEvent(rec.id, rec.sequence, Event{Stage: stage, Detail: detail, private: private})
+	}
 	sinkMu.RLock()
 	emit := sink
 	sinkMu.RUnlock()
@@ -342,6 +449,31 @@ func log(ctx context.Context, stage string, private bool, format string, args ..
 		detail = ""
 	}
 	emit(ctx, stage, detail, private)
+}
+
+// Raw transport errors can contain the destination or an upstream response.
+// Legacy call sites still get a useful category without formatting that data.
+func formatDetail(format string, args []any) string {
+	var safe []any
+	for i, arg := range args {
+		if err, ok := arg.(error); ok {
+			if safe == nil {
+				safe = slices.Clone(args)
+			}
+			switch {
+			case errors.Is(err, context.Canceled):
+				safe[i] = "canceled"
+			case errors.Is(err, context.DeadlineExceeded):
+				safe[i] = "timeout"
+			default:
+				safe[i] = "failed"
+			}
+		}
+	}
+	if safe != nil {
+		args = safe
+	}
+	return fmt.Sprintf(format, args...)
 }
 
 // ToContext is exported for callers that only have a store and an id.

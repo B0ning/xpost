@@ -83,12 +83,7 @@ func TestWebQuickBackgroundFullAssociatesTrace(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	var traceBody string
 	for time.Now().Before(deadline) {
-		traceResp, err := http.Get(srv.URL + "/api/trace/" + traceID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		raw, _ := io.ReadAll(traceResp.Body)
-		traceResp.Body.Close()
+		raw, _ := store.Lookup(traceID)
 		traceBody = string(raw)
 		if strings.Contains(traceBody, "background-full") && strings.Contains(traceBody, "main ok") {
 			break
@@ -106,11 +101,11 @@ func TestWebQuickBackgroundFullAssociatesTrace(t *testing.T) {
 		`duration_ms=`,
 	} {
 		if !strings.Contains(traceBody, want) {
-			t.Fatalf("page trace missing %q after background full:\n%s", want, traceBody)
+			t.Fatalf("internal trace missing %q after background full:\n%s", want, traceBody)
 		}
 	}
 	if strings.Contains(traceBody, "English post that needs translation.") {
-		t.Fatalf("page trace leaked post text:\n%s", traceBody)
+		t.Fatalf("internal trace leaked post text:\n%s", traceBody)
 	}
 }
 
@@ -204,7 +199,6 @@ func TestHealthDegradedOptionalSubsystems(t *testing.T) {
 		chosen:      &updateQueue{ch: make(chan map[string]any, 1)},
 	}
 	s.setWebhookStatus("set failed: unreachable")
-	s.setDeployStatus("failed: chat missing")
 	s.setGuestStatus("failed")
 	rec := httptest.NewRecorder()
 	s.health(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
@@ -216,7 +210,7 @@ func TestHealthDegradedOptionalSubsystems(t *testing.T) {
 		t.Fatalf("degraded body = %#v", body)
 	}
 	reasons := healthReasons(t, body)
-	for _, want := range []string{"telegram_webhook_failed", "deploy_log_failed", "telegram_guest_failed"} {
+	for _, want := range []string{"telegram_webhook_failed", "telegram_guest_failed"} {
 		if !containsString(reasons, want) {
 			t.Fatalf("degraded reasons = %v, want %q", reasons, want)
 		}
@@ -226,7 +220,6 @@ func TestHealthDegradedOptionalSubsystems(t *testing.T) {
 	}
 
 	s.setWebhookStatus("url=https://x.test/tg/webhook pending=0 last_error=none")
-	s.setDeployStatus("sent")
 	s.setGuestStatus("enabled")
 	rec = httptest.NewRecorder()
 	s.health(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))

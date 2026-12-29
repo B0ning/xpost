@@ -288,8 +288,8 @@ func TestFetchStatusAllFailuresAndBudget(t *testing.T) {
 		start := time.Now()
 		_, err := client.FetchStatus(context.Background(), "42")
 		elapsed := time.Since(start)
-		if !errors.Is(err, ErrFetch) || errors.Is(err, ErrNotFound) {
-			t.Fatalf("err = %v, want ErrFetch", err)
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrFetch) {
+			t.Fatalf("err = %v, want deadline exceeded", err)
 		}
 		if elapsed < budget/2 || elapsed > time.Second {
 			t.Fatalf("budgeted fetch elapsed %v, want bounded near %v", elapsed, budget)
@@ -316,8 +316,8 @@ func TestFetchStatusAllFailuresAndBudget(t *testing.T) {
 		start := time.Now()
 		_, err := client.FetchStatus(ctx, "42")
 		elapsed := time.Since(start)
-		if !errors.Is(err, ErrFetch) || errors.Is(err, ErrNotFound) {
-			t.Fatalf("err = %v, want ErrFetch", err)
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrFetch) {
+			t.Fatalf("err = %v, want caller deadline exceeded", err)
 		}
 		if elapsed > time.Second {
 			t.Fatalf("caller deadline not honored: %v", elapsed)
@@ -352,7 +352,7 @@ func TestResolveArticleIDCapsCandidateVerification(t *testing.T) {
 		case strings.HasPrefix(r.URL.Path, "/2/status/"):
 			statusHits.Add(1)
 			w.Header().Set("content-type", "application/json")
-			_, _ = io.WriteString(w, `{"status":{"id":"x","article":{"id":"999"}}}`)
+			_, _ = fmt.Fprintf(w, `{"status":{"id":%q,"article":{"id":"999"}}}`, strings.TrimPrefix(r.URL.Path, "/2/status/"))
 		default:
 			http.NotFound(w, r)
 		}
@@ -364,8 +364,8 @@ func TestResolveArticleIDCapsCandidateVerification(t *testing.T) {
 		HTTPClient: server.Client(),
 	})
 	_, err := client.ResolveArticleID(context.Background(), testArticleID)
-	if !errors.Is(err, ErrNotFound) || errors.Is(err, ErrFetch) {
-		t.Fatalf("err = %v, want ErrNotFound", err)
+	if !errors.Is(err, ErrFetch) || errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, an unverified tail must not produce a cacheable negative", err)
 	}
 	if got := statusHits.Load(); got != maxArticleCandidates {
 		t.Fatalf("candidate checks = %d, want cap %d", got, maxArticleCandidates)
@@ -402,8 +402,8 @@ func TestResolveArticleIDArticleBudgetBoundsCandidates(t *testing.T) {
 	start := time.Now()
 	_, err := client.ResolveArticleID(context.Background(), testArticleID)
 	elapsed := time.Since(start)
-	if !errors.Is(err, ErrFetch) || errors.Is(err, ErrNotFound) {
-		t.Fatalf("err = %v, want ErrFetch", err)
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrFetch) {
+		t.Fatalf("err = %v, want article deadline exceeded", err)
 	}
 	if elapsed < articleBudget/2 || elapsed > time.Second {
 		t.Fatalf("article resolve elapsed %v, want bounded near %v", elapsed, articleBudget)

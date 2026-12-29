@@ -21,16 +21,15 @@
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/health` | 存活/就绪/降级状态、webhook、部署日志和队列深度 |
+| GET | `/api/health` | 存活/就绪/降级状态、Telegram、ProviderStore 安全摘要和队列深度 |
 | GET | `/metrics` | Prometheus 文本指标 |
-| GET | `/api/version` | `version`、`build`、`startedAt`、`runtime` |
-| GET | `/api/trace/{id}` | 按 8 位追踪码查询解析事件与 Telegram 调用摘要 |
-| GET | `/api/tweet?url=…&quick=1` | 推文/文章 JSON；支持 `refresh`、线程视图参数、ETag |
+| GET | `/api/version` | 运行时版本与发布产物身份 |
+| GET/HEAD | `/api/tweet?url=…&quick=1` | 推文/文章 JSON；支持 `refresh`、线程视图参数、ETag |
 | GET/HEAD | `/api/card/{id}` | 导出卡 PNG；支持 `cover`、`telegram=album`、`noFold`、`panel=link`、线程视图参数 |
 | POST | `/api/card/{id}` | 已关闭（`404`）；卡片只能由服务端渲染 |
 | GET/HEAD | `/api/img?u=<url>`（及 `/api/img/{name}`） | HTTPS 图片代理（无内存缓存、无占位图） |
 | GET/HEAD | `/api/video?u=<url>`（及 `/api/video/{name}`） | 视频代理，透传 Range/206 |
-| GET/HEAD | `/api/hls?u=<url>` | HLS m3u8 拉取与地址重写 |
+| GET/HEAD | `/api/hls?u=<url>`、`/api/hls/resource?u=<url>` | HLS 清单重写与独立流式资源代理 |
 | POST | `/tg/webhook` | Telegram webhook；校验 `x-telegram-bot-api-secret-token` |
 | GET | `/`, `/status/{id}`, `/{user}/status/{id}`, `/i/article/{id}`, `/favicon.ico` | 页面壳、静态资源与 OG 直出 |
 | GET/HEAD | `/admin/providers`（及 `/admin/providers/`） | AI Provider 独立管理页外壳（公开可加载登录壳、无 Provider 数据、`noindex,nofollow`；未配置管理员口令时提示未启用） |
@@ -54,19 +53,20 @@
 | `cardReady` | 服务端卡片渲染器是否就绪（字体可加载） |
 | `ready` | 当前等于 `cardReady`（核心导出/OG 能力就绪） |
 | `degraded` | `degradedReasons` 非空时为 `true` |
-| `degradedReasons` | 数组，可能含 `card_not_ready`、`telegram_webhook_failed`、`telegram_webhook_error`、`telegram_guest_failed`、`telegram_guest_disabled`、`deploy_log_failed` |
-| `deployLog` | 部署日志发送状态：`skipped`、`skipped: already sent`、`sending`、`sent`、`waiting for public base`、`failed: ...`、`unknown` |
-| `telegramWebhook` | webhook 配置状态：`disabled`、`set failed: ...`、`set ok; info failed: ...`、`url=... pending=... last_error=...`、`unknown` |
-| `telegramGuest` | Guest Mode 能力状态：`unknown`（未配置/尚未核对）、`enabled`（启动 `getMe` 预检返回 `supports_guest_queries=true`，或 `setMySettings` 成功且后续能力核对未返回 `false`；`getMe` 失败仍保留 `enabled`）、`failed`（启用调用失败，例如 Bot 未绑定 active 且未封禁的 Fragment 用户名导致 `setMySettings` 返回 400；启动告警记录脱敏 API `status`/`description`）、`disabled`（`TELEGRAM_GUEST_QUERIES` 显式关闭，或启用后 `getMe` 返回 `false`） |
+| `degradedReasons` | 数组，可能含 `card_not_ready`、`provider_store_unavailable`、`telegram_webhook_failed`、`telegram_webhook_error`、`telegram_guest_failed`、`telegram_guest_disabled` |
+| `deployLog` | 兼容字段，固定为 `managed by deployer`，不是通知回执。 |
+| `webhookManaged` | 布尔值；Cloady 正式发布应为 `true`，配置写操作由部署脚本负责。 |
+| `providerStore` | ProviderStore 是否就绪，以及可用时的来源、revision、Provider 数与键配置计数；不返回密钥、Provider 端点或配置正文。 |
+| `telegramHealth` | 结构化 Telegram 采样：`webhook` 和 `guest` 各含 `state`、`sampledAt`。 |
+| `telegramWebhook`、`telegramGuest` | 兼容状态摘要，不返回原始 webhook URL；Guest 显式禁用不降级。 |
 | `updateQueue`、`inlineQueue`、`chosenQueue`、`guestQueue`、`fyTranslateQueue` | 五个 Telegram 更新队列当前等待深度（guest 独立 2 workers / 32 容量） |
 
 降级判断：
 
 - 卡片渲染器不可用 → `card_not_ready`。
-- webhook 状态以 `set failed` 或 `set ok; info failed` 开头 → `telegram_webhook_failed`。
-- webhook 状态中 `last_error=` 后非 `none`、非空且非 `<nil>` → `telegram_webhook_error`；`last_error_message` 缺失或为空时状态记为 `last_error=none`，不算降级。
-- 部署日志状态以 `failed` 开头 → `deploy_log_failed`；`disabled`/`skipped` 等显式未配置状态不算降级。
-- Guest Mode 启用调用（`setMySettings`）失败 → `telegram_guest_failed`（`telegramGuest=failed`），告警记录脱敏摘要（`api_error status=<status> description=<sanitized>` 或 `outcome=<...>`，不含 token/URL/裸 query id/用户内容）；常见原因为 Bot 未绑定 active 且未封禁的 Fragment 用户名（fragment.com 获取/分配给 Bot，可能一次性费用），此时 BotFather 与 `setMySettings` 均会返回“Guest Mode requires an active, unbanned Fragment username assigned to this bot.”，但不影响 inline/member/其他功能且 `ready` 不变；绑定后重启/重新部署（或手动开启后重启）触发检测，替代方案为 inline 模式（任意聊天 `@bot <X链接>` 选结果，无需入群）或拉群并关闭隐私模式/设为管理员后用 member 回复触发。`getMe` 预检为 `true` 时直接 `enabled` 且不调用 `setMySettings`；启用成功但复核 `getMe.supports_guest_queries=false` → `telegram_guest_disabled`（`telegramGuest=disabled`）；`getMe` 调用失败只写告警、不改变已启用状态，也不降级。`TELEGRAM_GUEST_QUERIES` 显式关闭时 `telegramGuest=disabled` 不算降级。`ready` 仍只由 `cardReady` 决定。
+- 配置的 ProviderStore 不可用 → `provider_store_unavailable`。
+- webhook 设置或状态采样失败 → `telegram_webhook_failed`；Telegram 报告实际投递错误 → `telegram_webhook_error`。缺失或空错误不算投递错误。
+- Guest Mode 未成功启用或未核对到所需能力时可降级，详见[运维手册](operations.md#正式发布)。GET 健康探针只读，后台按一分钟采样；托管模式不调用 `setWebhook` 或 `setMySettings`。
 
 ## `/metrics`
 
@@ -80,14 +80,14 @@ Prometheus 文本（`text/plain; version=0.0.4`）。固定 label 组合始终�
 
 ## `/api/version`
 
-返回 `{ok:true, name:"XPost", version, build, startedAt, runtime}`；`startedAt` 为 UTC RFC3339Nano，`runtime` 为 Go 运行时版本。
+返回 `{ok:true, name:"XPost", version, build, sourceCommit, artifactDigest, deploymentId, startedAt, runtime}`；`startedAt` 为 UTC RFC3339Nano，`runtime` 为 Go 运行时版本。本地开发不保证填充发布身份字段。
 
 ## `/api/tweet`
 
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
 | `url` | 是 | 完整 URL/路径（`/user/status/{id}`、`/i/article/{id}`）或纯数字 ID（5 位以上） |
-| `quick` | 否 | `1` 时返回基础数据；需要翻译/父帖/引用或仅译文文章时带 `translationPending:true`，并后台启动完整补全（同 trace，2 分钟独立预算） |
+| `quick` | 否 | `1` 时返回基础数据；需要翻译/父帖/引用或仅译文文章时带 `translationPending:true`，并后台启动完整补全（同 trace，2 分钟独立预算、两个后台槽位、同键去重；不占前台槽位） |
 | `refresh` | 否 | `1`/`true`/`yes`/`on` 时先使该帖 Base/Full 缓存（`Service.Invalidate`）和该帖所有卡片缓存失效再解析 |
 | `f`/`noFather` | 否 | 隐藏父帖；也支持 `flags` 中包含 `f` |
 | `s`/`noSon` | 否 | 隐藏引用子帖；也支持 `flags` 中包含 `s` |
@@ -95,11 +95,13 @@ Prometheus 文本（`text/plain; version=0.0.4`）。固定 label 组合始终�
 
 行为：
 
-- 200 响应带 `x-trace-id`（本次解析追踪码）、`ETag`（响应体 sha256 的引号十六进制）、`Cache-Control: no-cache`、`X-Content-Type-Options: nosniff`；`If-None-Match` 与 ETag 精确匹配时返回 `304`。
+- GET/HEAD 共享表示和 ETag；`If-None-Match` 支持列表、通配符 `*` 及弱比较，命中返回 `304`。HEAD 不带正文。成功结果用 `Cache-Control: private, no-cache` 和 `X-Content-Type-Options: nosniff`。
+- Quick GET 若能提供 `X-Trace-Continuation`，同页 Full GET 用同名请求头及同一 `url` 续接（有效期 5 分钟、仅应用进程可验证）；没有或无效时正常解析并分配新诊断号。两个请求的 `X-Request-ID` 不同。此值应只在页面内使用，不放 URL、不粘贴给支持人员。
+- GET 解析可另发 `X-Media-Trace-Link` 不透明关联句柄。页面控制的同源媒体 fetch 才以同名请求头送回；每应用最多 512 个、最多 5 分钟。媒体仍有独立 `trace_id`，有效关联才额外记录 `parent_trace_id` 和 `media_link`；直接播放、Telegram 下载或 CDN 命中不保证关联。
 - `quick=1`：读取 Base 缓存（必要时抓取上游），应用线程视图；`translationPending` 的条件见上。
 - 非 quick：等待 `Full` 完整解析（默认 90s 总预算），包含正文/引用翻译、引用链（最多 3 层）和父帖链（最多 6 层）；仅译文文章请求最多再等 25s 文章翻译。
 - `standalone` 表示源帖无父帖和引用；线程隐藏参数不改变该字段。
-- 错误：空/无效 URL → `400 INVALID_URL`；推文不存在/不可见 → `404 TWEET_NOT_FOUND`；解析超时 → `504 TWEET_TIMEOUT`；上游失败 → `502 TWEET_FAILED`；编码失败 → `500 ENCODE_FAILED`。
+- 错误：空/无效 URL → `400 INVALID_URL`；推文不存在/不可见 → `404 TWEET_NOT_FOUND`；解析超时 → `504 TWEET_TIMEOUT`；请求取消 → `499 TWEET_CANCELED`（连接已断时无法送达）；上游失败 → `502 TWEET_FAILED`；编码失败 → `500 ENCODE_FAILED`。
 - 每 IP 令牌桶限流：桶容量 60，补充速率 120 次/分钟；超限返回 `429 RATE_LIMITED` + `Retry-After`。
 
 ```bash
@@ -136,7 +138,7 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 
 ## 媒体代理
 
-媒体客户端限制：只允许 HTTPS；主机必须匹配 `IMAGE_PROXY_HOSTS`（默认见配置）或子域；重定向上限 4 次且必须保持 HTTPS 与白名单主机。图片/视频/卡片请求不经过业务限流（Telegram 会直接抓取这些 URL）。
+媒体客户端只允许 HTTPS 及默认端口（可显式写 `443`），DNS 须解析至公网地址。按 `IMAGE_PROXY_HOSTS` 检查主机及可选路径段前缀；`example.com` 仅精确匹配，`.example.com` 仅匹配其子域，二者分别授权；例如 `media.example.com/stream` 匹配 `/stream` 和 `/stream/a`，不匹配 `/streaming`。最多 4 跳重定向，每跳重新校验。媒体/卡片请求有并发准入，但不走解析的 per-IP 业务限流（Telegram 会直接抓取这些 URL）。
 
 ### `/api/img`
 
@@ -154,21 +156,14 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 
 ### `/api/hls`
 
-- `u` 非 HTTPS 或主机不允许 → `403 FORBIDDEN`；处理器上下文超时 30s，但复用 `s.cfg.UpstreamClient`（生产默认总超时 15s），默认实际上限 15s；响应最多 2 MiB。若需 30s 应单独配置 client。
-- 将 m3u8 中非注释行及 `URI="..."` 中的 HTTPS 相对/绝对地址解析后重写为 `/api/hls?u=<urlencoded>`；非 2xx 或超限返回 `502 UPSTREAM_ERROR`。
-- 响应 `Content-Type: application/vnd.apple.mpegurl`、`Cache-Control: no-store`；支持 HEAD。
+- `GET/HEAD /api/hls?u=…` 拉取主、变体或 rendition 清单。相对 URI 以最终获准的上游 URL 为基准；嵌套清单重写为 `/api/hls?u=…`，媒体分片、初始化段、密钥和字幕资源重写为 `/api/hls/resource?u=…`。不支持 HLS 变量替换、内容导流或外部 interstitial 引用。
+- 清单输入与重写输出各限 2 MiB；处理器上下文 30s、默认上游客户端总超时 15s。成功为 `200 application/vnd.apple.mpegurl`。
+- `GET/HEAD /api/hls/resource?u=…` 流式代理，支持 Range 及 `200/206`，按视频方式转发范围/长度/类型/ETag；仅接受允许的媒体类型、octet-stream、JSON 与 VTT，限 512 MiB、5 分钟。
+- 两者共享视频并发槽位、成功响应均带 `Cache-Control: no-store` 和 `nosniff`；目的地址不允许 → 403，上游或内容无效 → 502，槽位满 → 503。内置网页播放器使用 `/api/video`；保留 HLS API 供外部 HLS 客户端使用。
 
-## `/api/trace/{id}`
+## 诊断号
 
-- `id` 为 8 位 Crockford 风格 base32（字母表 `0123456789ABCDEFGHJKMNPQRSTVWXYZ`，不含 `I/L/O/U`）。同一解析的 inline、chosen、编辑和日志共用该 id；网页 `/api/tweet` 在响应头 `x-trace-id` 返回。
-- 仅在进程内存保存最近 400 条 trace、每条最多 128 个事件（环形覆盖）；单条事件 `detail` 超过 600 字符会截断并加 `…`。重启、淘汰或不存在返回 `404 NOT_FOUND`；响应 `Cache-Control: no-store`。
-- 响应 JSON：`{"id":..., "events":[...], "summary":{...}}`。
-- `events` 按 `seq` 升序；字段：`seq`、`at`、`stage`、`detail`，Telegram 事件带 `bot`（`bot_start`/`bot_finish`）。`bot` 字段含 `call`（起始事件 `seq`）、`method`、`action`、`kind`、`target`、`percent`（可选）、`status`、`duration_ms`、`outcome`。`private` 事件在公开查询时清空 `detail`。
-- `summary` 分组：`inline_answer`、`send`、`edit`、`ack`、`other`；每组含 `attempts`、`success`、`failed`、`not_modified`。每次重试都算一次 `attempts`；超时后无法确定 Telegram 是否应用了操作。
-- 常见 stage：`web-parse`、`refresh`、`base`、`language`、`translate`、`full`、`background-full`、`lookup`、`parse`、`send`、`progress`、`rich`、`reassert`、`bot_start`/`bot_finish`，以及上游 `upstream-request`/`upstream-hedge`/`upstream-fallback`/`upstream-status`/`upstream-article`。上游 trace 不记录 URL、查询串、key、正文或文章 id；`attempts` 在每次实际 `HTTPClient.Do` 前累加，包含 hedge/备用域/重试及 quote 补全。
-- Provider 翻译的 `translate` 事件按每次尝试格式化为 `group_id/group_name/provider_id/provider_name/attempt/max_attempts/error_class/error_detail/duration_ms/outcome/fallback`（通过/失败与是否已回退）；`error_detail` 为安全摘要（如 `http_status=503`、`validation=not_chinese`、`invalid_response`、`timeout`、`canceled`、`network`）；全链失败追加 `outcome=all_providers_failed` 摘要。事件不包含翻译原文、API key、URL 查询串或上游响应正文；Provider 名与摘要经快照密钥脱敏。
-- 翻译输出校验诊断（#84）：拒绝时另记 `translate` 事件 `output_rejected code=<安全原因码> source_runes=… output_runes=… han=… need_han=… urls=…`；原因码为固定标签（`empty_translation`、`prompt_echo`、`translation_too_long`、`not_chinese`、`missing_url_placeholder`、`duplicate_url_placeholder`、`unexpected_url_placeholder`、`output_truncated` 等）。只包含原因码与计数，不记录译文/原文正文、URL 或密钥。
-- 排查进度回退：找 `kind=final_rich` 或 `card` 的成功响应，再看同目标是否有更晚的 edit/placeholder/progress；接口无法得知客户端呈现顺序。
+公开业务响应使用 `X-Trace-ID`（诊断号）和 `X-Request-ID`（单次调用）；诊断号不是凭据，不能用来读取日志或请求详情。没有公开追踪查询路由。复制诊断号，私下交给授权维护者或经授权的 AI；检索流程见[运维手册](operations.md)。
 
 ## `/tg/webhook`
 
@@ -200,7 +195,7 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 - 公网页面固定 only-dark（`color-scheme: only dark`，无浅色分支或主题切换），保留现有布局、媒体、二维码、查看器与导出行为（#48 已实现，详见 `docs/design/ui-read-frog-alignment.md` 与 `docs/testing.md`）。
 - 机器人 UA（`bot|crawler|spider|slurp|embed|preview|telegram|twitter|facebook|discord|whatsapp|slack|linkedin|meta-externalagent|curl|wget|python-requests|java|okhttp|go-http`）：`/{user}/status/{id}` 与 `/status/{id}` 最多等待 8s 完整数据，失败回退 Base；输出 OG/Twitter Card/meta HTML。`og:image` 固定指向 `<PUBLIC_ASSET_BASE>/api/card/{id}`（不优先取首图/头像），description 取译文否则原文并截断 180 字，canonical 为 `https://x.com/<user>/status/{id}`。推文不存在/不可见返回 404 纯文本；其他失败返回无 OG 的页面壳（200）。
 - `/i/article/{id}`：浏览器返回页面壳；机器人先解析文章到承载帖（最多 8s），失败返回 404 纯文本；成功时若文章有标题则使用文章标题/摘要 OG，canonical 为 `https://x.com/i/article/{id}`，`og:image` 同样指向导出卡。不发 Telegraph 页面，长文章 teaser 在 Telegram Rich Message 内折叠展示并链接回 x.com 文章。
-- `GET /api/health`、`/api/version` 返回实时状态；`/api/trace/{id}` 显式设置 `Cache-Control: no-store`。
+- `GET /api/health`、`/api/version` 返回实时状态，均设置 `Cache-Control: no-store`。
 
 ## 静态资源与路径安全
 
@@ -257,7 +252,6 @@ HTTP API 超限统一返回 `429 RATE_LIMITED` + `Retry-After`（单位秒，至
 - 单 Provider 测试：输入测试文本（默认 `Hello`，最多 200 字符），调用 `/admin/api/providers/{id}/test`，直接使用表单当前 Base URL/未保存 API Key/Model/Timeout（缺省字段回退已保存值；新增 Provider 未保存也可测试），显示通过/失败、分类、错误码、模型与延迟，并在连接分区同步内联连接状态；连接字段变更会清除旧结果；失败结果来自服务端分类，不展示上游原始响应。
 - 模型拉取：模型字段旁“拉取模型”按钮调用 `POST /admin/api/providers/{id}/models`，直接使用表单当前 Base URL、未保存 API Key 与超时（缺省字段回退已保存值；新增 Provider 未保存时也可拉取），不再要求先保存。状态覆盖 idle/loading（`拉取中…`）/error（红色内联提示 + `重试`）/empty（`未返回模型` + `重试`）/success（可搜索列表选择写回 `provider.model`，保留手动输入/自定义模型）；本地 429 按 `Retry-After` 显示等待秒数，上游 429 显示“上游限流”，不展示上游响应体或密钥；切换 Provider、重载、保存、退出登录或编辑连接字段（base_url/API key/timeout）时清空列表并丢弃旧响应。
 - 整链测试：输入测试文本（最多 500 字符）调用 `/admin/api/chain/test`；使用当前 Provider 快照按真实回退链执行测试，页面显示整体结果/输出与逐 attempt 的 Provider、延迟、category/errorClass。该测试使用隔离临时引擎，不写入翻译缓存或生产冷却状态；Provider 存储不可用或未注入 ChainTester 时返回持久化错误或 `CHAIN_TESTER_UNAVAILABLE`，页面显示对应提示。
-- 部署完成消息（`sendDeployLog`）会在地址与 build 之间附带完整的 `AI Provider 管理页：<PUBLIC_BASE>/admin/providers` 行；若管理员环境变量未配置则附加“（未配置管理员环境变量时返回 404）”。`/api/health.deployLog` 只反映发送状态，不暴露消息正文或地址。
 
 ### 接口
 

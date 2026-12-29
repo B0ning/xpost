@@ -22,6 +22,7 @@ import (
 	"xpost/internal/rich"
 	"xpost/internal/service"
 	"xpost/internal/trace"
+	"xpost/internal/xlink"
 )
 
 var (
@@ -287,74 +288,79 @@ func (h *Handler) beginRecovery(key string) bool {
 	return true
 }
 
+// Handle accepts the map format used by direct callers. Webhook workers call
+// HandleUpdate with the envelope selected by DecodeUpdate.
 func (h *Handler) Handle(ctx context.Context, raw map[string]any) error {
-	// Telegram retries a webhook when its 200 response is lost. The retry has the
-	// same update_id; running it again would send a second placeholder (12%) on
-	// top of a message that may already show the result.
-	if updateID := text(raw["update_id"]); updateID != "" {
-		key := "update:" + updateID
+	kinds := [...]UpdateKind{UpdateGuestMessage, UpdateMessage, UpdateCallbackQuery, UpdateChosenInlineResult, UpdateInlineQuery}
+	for _, kind := range kinds {
+		payload, _ := raw[string(kind)].(map[string]any)
+		if payload != nil {
+			err := h.handleUpdate(ctx, text(raw["update_id"]), kind, payload)
+			if err == ErrUpdateIgnored || err == ErrUpdateReplay {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *Handler) HandleUpdate(ctx context.Context, update Update) error {
+	return h.handleUpdate(ctx, strconv.FormatInt(update.ID, 10), update.Kind, update.Payload)
+}
+
+func (h *Handler) handleUpdate(ctx context.Context, id string, kind UpdateKind, payload map[string]any) error {
+	// Telegram can retry an accepted update if its HTTP response is lost.
+	if id != "" {
+		key := "update:" + id
 		if !h.begin(key) {
 			trace.Log(ctx, "dedup", "duplicate update suppressed")
-			logging.Info(ctx, "duplicate update suppressed")
-			return nil
+			return ErrUpdateReplay
 		}
 		defer h.end(key, true)
 	}
-	if value, present := raw["guest_message"]; present {
+	switch kind {
+	case UpdateGuestMessage:
 		if h.cfg.DisableGuestQueries {
-			return nil
+			return ErrUpdateIgnored
 		}
-		guest, _ := value.(map[string]any)
-		if guest == nil {
-			return nil
-		}
-		return h.handleGuestUpdate(ctx, raw, guest)
-	}
-	if message, _ := raw["message"].(map[string]any); message != nil {
-		plan := h.classifyMessage(ctx, message)
+		return h.handleGuestUpdate(ctx, payload)
+	case UpdateMessage:
+		plan := h.classifyMessage(ctx, payload)
 		switch plan.action {
 		case messageIgnore:
-			return nil
+			return ErrUpdateIgnored
 		case messageReplyReject:
-			return h.rejectUnsupportedReply(ctx, message, plan)
+			return h.rejectUnsupportedReply(ctx, payload, plan)
 		}
 		ctx, _ = h.ensureTrace(ctx)
-		logUpdateDetail(ctx, raw)
-		return h.handleMessage(ctx, message, plan)
+		logUpdateDetail(ctx, kind, payload)
+		return h.handleMessage(ctx, payload, plan)
+	case UpdateCallbackQuery, UpdateChosenInlineResult, UpdateInlineQuery:
+		ctx, _ = h.ensureTrace(ctx)
+		logUpdateDetail(ctx, kind, payload)
+		switch kind {
+		case UpdateCallbackQuery:
+			return h.handleCallback(ctx, payload)
+		case UpdateChosenInlineResult:
+			return h.handleChosen(ctx, payload)
+		default:
+			return h.handleInline(ctx, payload)
+		}
+	default:
+		return ErrUpdateIgnored
 	}
-	ctx, _ = h.ensureTrace(ctx)
-	logUpdateDetail(ctx, raw)
-	if callback, _ := raw["callback_query"].(map[string]any); callback != nil {
-		return h.handleCallback(ctx, callback)
-	}
-	if chosen, _ := raw["chosen_inline_result"].(map[string]any); chosen != nil {
-		return h.handleChosen(ctx, chosen)
-	}
-	if inline, _ := raw["inline_query"].(map[string]any); inline != nil {
-		return h.handleInline(ctx, inline)
-	}
-	trace.Log(ctx, "update", "unhandled update kind")
-	return nil
 }
 
 // logUpdateDetail records only the update shape. Raw ids, links and user text
 // stay out of the process log; the trace store carries the stage events.
-func logUpdateDetail(ctx context.Context, raw map[string]any) {
-	kind := "unknown"
+func logUpdateDetail(ctx context.Context, kind UpdateKind, payload map[string]any) {
 	queryLen := 0
-	if inline, _ := raw["inline_query"].(map[string]any); inline != nil {
-		kind = "inline_query"
-		queryLen = len([]rune(strings.TrimSpace(text(inline["query"]))))
-	} else if _, ok := raw["chosen_inline_result"].(map[string]any); ok {
-		kind = "chosen_inline_result"
-	} else if _, ok := raw["callback_query"].(map[string]any); ok {
-		kind = "callback_query"
-	} else if message, ok := raw["message"].(map[string]any); ok {
-		kind = "message"
-		queryLen = len([]rune(text(message["text"])))
-	} else if guest, ok := raw["guest_message"].(map[string]any); ok {
-		kind = "guest_message"
-		queryLen = len([]rune(text(guest["text"])))
+	switch kind {
+	case UpdateInlineQuery:
+		queryLen = len([]rune(strings.TrimSpace(text(payload["query"]))))
+	case UpdateMessage, UpdateGuestMessage:
+		queryLen = len([]rune(text(payload["text"])))
 	}
 	trace.Log(ctx, "update", "kind=%s query_len=%d", kind, queryLen)
 	logging.Debug(ctx, "webhook update", "kind", kind, "query_len", queryLen)
@@ -785,7 +791,7 @@ func (h *Handler) handleMessage(ctx context.Context, message map[string]any, pla
 	messageKey := "message:" + plan.chatID + ":" + plan.messageID
 	if !h.begin(messageKey) {
 		trace.Log(ctx, "dedup", "duplicate message suppressed")
-		return nil
+		return ErrUpdateReplay
 	}
 	defer h.end(messageKey, true)
 	switch plan.action {
@@ -797,6 +803,9 @@ func (h *Handler) handleMessage(ctx context.Context, message map[string]any, pla
 		query, comment, flags := splitQueryFlags(strings.TrimSpace(raw))
 		if query == "" {
 			return nil
+		}
+		if token := linkToken.FindString(query); token != "" {
+			query = strings.TrimLeft(trimURLToken(token), "([{（【「『“‘")
 		}
 		return h.deliverMessageQuery(ctx, plan.chatID, plan.messageID, query, comment, flags)
 	case messageTranslateDirect:
@@ -815,10 +824,11 @@ func (h *Handler) handleMessage(ctx context.Context, message map[string]any, pla
 // deliverMessageQuery reuses the existing Resolve/placeholder/deliver flow for
 // direct messages and supported reply-trigger targets.
 func (h *Handler) deliverMessageQuery(ctx context.Context, chatID, replyTo, query, comment string, flags queryFlags) error {
-	kind := linkKind(query)
+	input, _ := xlink.Parse(query)
 	id, err := h.svc.Resolve(ctx, query)
 	if err != nil {
 		if looksLikeTweetLink(query) {
+			kind := linkKind(query)
 			reason := "链接中的推文 ID 无法识别"
 			if kind == "article" {
 				reason = "文章链接无法解析，请发送文章所在帖子的链接"
@@ -833,15 +843,6 @@ func (h *Handler) deliverMessageQuery(ctx context.Context, chatID, replyTo, quer
 		}
 		return nil
 	}
-	// The article id, not the post it resolves to, is what the delivery target
-	// carries: deliver resolves it again from the service cache.
-	targetID := id
-	if kind == "article" {
-		if match := articleLinkPattern.FindStringSubmatch(query); len(match) == 2 {
-			targetID = match[1]
-		}
-	}
-
 	// Keep the old ASCII progress animation on the direct-chat path: send one
 	// editable placeholder, then replace it with the final Rich Message.
 	if h.cfg.Traces != nil && trace.ID(ctx) == "" {
@@ -850,14 +851,14 @@ func (h *Handler) deliverMessageQuery(ctx context.Context, chatID, replyTo, quer
 	placeholder, err := h.sendRich(ctx, chatID, replyTo,
 		progressHTML(styleFor(id), 0.12, linkOnly(query), trace.ID(ctx)))
 	if err != nil {
-		return h.sendDirectRich(ctx, chatID, replyTo, kind, id, comment, queryFlagsView(flags))
+		return h.sendDirectRich(ctx, chatID, replyTo, input.Kind, id, comment, queryFlagsView(flags))
 	}
 	placeholderID := text(placeholder["message_id"])
 	if placeholderID == "" {
-		return h.sendDirectRich(ctx, chatID, replyTo, kind, id, comment, queryFlagsView(flags))
+		return h.sendDirectRich(ctx, chatID, replyTo, input.Kind, id, comment, queryFlagsView(flags))
 	}
 	target := deliveryTarget{
-		chatID: chatID, messageID: placeholderID, kind: kind, id: targetID,
+		chatID: chatID, messageID: placeholderID, kind: input.Kind, id: input.ID,
 		comment: comment, noFather: flags.noFather, noSon: flags.noSon,
 		translationOnly: flags.translationOnly, photo: flags.photo,
 		refresh: flags.refresh, link: query,
@@ -1427,14 +1428,15 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		if target.kind == "article" {
 			h.svc.Invalidate(target.id)
 		}
-		trace.Log(ctx, "refresh", "cache invalidated")
+		trace.Log(ctx, "parse-cache", "cache=base/full outcome=refresh")
 		logging.Info(ctx, "refresh requested", "kind", target.kind)
 	}
 	runner.set(0.35)
+	view := target.view()
 	// Parsing must finish, not time out: translation, parent and quote chains can
 	// legitimately take a while, and a truncated result is worse than a slow one.
 	lookupCtx, cancel := context.WithTimeout(ctx, 100*time.Second)
-	tweet, err := h.svc.Full(lookupCtx, id)
+	tweet, _, err := h.svc.FullWithView(lookupCtx, id, view)
 	cancel()
 	if err != nil || tweet == nil {
 		trace.Log(ctx, "lookup", "failed")
@@ -1445,7 +1447,6 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 	trace.Log(ctx, "lookup", "ok text=%d media=%d quote=%v parent=%v translation=%v",
 		len([]rune(tweet.Text)), len(tweet.Media), tweet.Quote != nil, tweet.Parent != nil, tweet.Translation != "")
 	runner.set(0.68)
-	view := target.view()
 	if view.TranslationOnly && tweet.Article != nil {
 		h.svc.TranslateArticleWithin(ctx, tweet.Article, articleTranslateBudget)
 	}
@@ -1761,7 +1762,7 @@ func (h *Handler) sendDirectRich(ctx context.Context, chatID, replyTo, kind, id,
 	if h.cfg.Traces != nil && trace.ID(ctx) == "" {
 		ctx = h.cfg.Traces.ToContext(ctx, h.cfg.Traces.Start())
 	}
-	tweet, err := h.svc.Full(ctx, id)
+	tweet, _, err := h.svc.FullWithView(ctx, id, view)
 	if err != nil || tweet == nil {
 		_, _ = h.sendRich(ctx, chatID, replyTo,
 			failureText(ctx, deliveryTarget{kind: kind, id: id}, "推文不存在或暂时不可见"))

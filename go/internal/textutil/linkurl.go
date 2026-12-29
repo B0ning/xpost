@@ -7,54 +7,87 @@ import (
 	"unicode/utf8"
 )
 
-// LinkKey reduces a URL to the part two links must share to be considered the
-// same destination: scheme, host and path. Query and fragment are dropped
-// because X appends tracking parameters (t.co rewrites, ?sub_rt=share_pw) to the
-// same article link.
+// LinkKey ignores only known tracking parameters. Keep the original escaped
+// path, the order and spelling of identity parameters, and the fragment (which
+// can be a client-side route). Mirror this policy in public/post-text.js.
 func LinkKey(raw string) string {
-	parsed, err := parseHTTPURL(raw)
-	if err != nil {
+	value := strings.TrimSpace(raw)
+	_, rest, absolute := strings.Cut(value, "://")
+	if !absolute || strings.ContainsRune(value, '\\') || strings.IndexFunc(value, func(r rune) bool { return r <= ' ' || r == '\x7f' }) >= 0 {
 		return ""
 	}
-	key := strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host)
-	path := strings.TrimRight(parsed.Path, "/")
-	if path == "" {
-		return key
-	}
-	return key + path
-}
-
-// parseHTTPURL accepts only http(s) URLs with a host. Everything else (mailto,
-// javascript:, relative paths) is not a link card and must never reach an <a>.
-func parseHTTPURL(raw string) (*url.URL, error) {
-	value := strings.TrimSpace(raw)
-	if value == "" {
-		return nil, errNotHTTP
-	}
 	parsed, err := url.Parse(value)
-	if err != nil {
-		return nil, err
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
+		return ""
 	}
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return nil, errNotHTTP
+	host := strings.ToLower(parsed.Host)
+	hostname := strings.ToLower(parsed.Hostname())
+	var suffix string
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		suffix = rest[end:]
 	}
-	if parsed.Host == "" {
-		return nil, errNotHTTP
+	beforeFragment, fragment, hasFragment := strings.Cut(suffix, "#")
+	path, query, hasQuery := strings.Cut(beforeFragment, "?")
+	path = strings.TrimRight(path, "/")
+	if hasQuery && query != "" {
+		query, hasQuery = stripTrackingQuery(query, hostname, path)
 	}
-	return parsed, nil
+	key := parsed.Scheme + "://" + host + path
+	if hasQuery {
+		key += "?" + query
+	}
+	if hasFragment {
+		key += "#" + fragment
+	}
+	return key
 }
 
-type urlError string
+func stripTrackingQuery(query, host, path string) (string, bool) {
+	var kept strings.Builder
+	found, hasQuery := false, false
+	offset := 0
+	for part := range strings.SplitSeq(query, "&") {
+		name, value, _ := strings.Cut(part, "=")
+		if linkTrackingParam(host, path, name, value) {
+			if !found && offset > 0 {
+				kept.WriteString(query[:offset-1])
+				hasQuery = true
+			}
+			found = true
+		} else if found {
+			if hasQuery {
+				kept.WriteByte('&')
+			}
+			kept.WriteString(part)
+			hasQuery = true
+		}
+		offset += len(part) + 1
+	}
+	if !found {
+		return query, true
+	}
+	return kept.String(), hasQuery
+}
 
-func (e urlError) Error() string { return string(e) }
-
-const errNotHTTP = urlError("not an http url")
+func linkTrackingParam(host, path, name, value string) bool {
+	switch name {
+	case "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id", "fbclid", "gclid", "msclkid":
+		return true
+	case "sub_rt":
+		return value == "share_pw" && (host == "note.com" || host == "www.note.com")
+	case "s", "t":
+		switch host {
+		case "x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com":
+			return strings.Contains(path, "/status/") || strings.HasPrefix(path, "/i/article/")
+		}
+	}
+	return false
+}
 
 // ReplaceLinkCardURL replaces the first URL in text that points at cardURL with
 // domain, so the body does not repeat the link the card below already shows.
 // The returned text never keeps a partial URL: the whole token is swapped, and
-// a query-string difference between the body link and the card still counts as
-// the same destination (see LinkKey).
+// known share/tracking parameters do not change the destination (see LinkKey).
 func ReplaceLinkCardURL(text, cardURL, domain string) (string, bool) {
 	key := LinkKey(cardURL)
 	name := strings.TrimSpace(domain)
@@ -81,8 +114,8 @@ func ReplaceLinkCardURL(text, cardURL, domain string) (string, bool) {
 }
 
 // StripURL deletes the first URL in text whose LinkKey equals target's and
-// reports whether it removed one. The whole token goes: a query-string
-// difference or a trailing slash still counts as the same destination. A line
+// reports whether it removed one. The whole token goes: recognized tracking
+// parameters or a trailing slash do not change the destination. A line
 // that held only the URL, or only punctuation after its removal, is dropped so
 // no empty paragraph is left behind.
 func StripURL(text, target string) (string, bool) {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -87,11 +88,11 @@ func TestBearerTokenNeverLogged(t *testing.T) {
 	}
 }
 
-// Trace events recorded for the in-memory store are mirrored to stdout, with the
-// trace id stamped, and a private detail stays out of the log stream.
+// At debug level trace observations carry the stage and IDs but not detail.
 func TestTraceEventsMirrorToLog(t *testing.T) {
+	previous := slog.Default()
 	buffer := capture(t, "json")
-	t.Cleanup(func() { trace.SetSink(nil) })
+	t.Cleanup(func() { trace.SetSink(nil); slog.SetDefault(previous) })
 	logging.Init(buffer)
 
 	store := trace.NewStore(4, 8)
@@ -104,21 +105,78 @@ func TestTraceEventsMirrorToLog(t *testing.T) {
 	if len(lines) != 2 {
 		t.Fatalf("lines = %d: %q", len(lines), buffer.String())
 	}
-	first := decode(t, lines[0])
-	if first["stage"] != "resolve" || first["detail"] != "id=42" || first["trace_id"] != id {
-		t.Fatalf("first record = %#v", first)
+	for i, stage := range []string{"resolve", "translate"} {
+		record := decode(t, lines[i])
+		if record["event"] != "trace_event" || record["stage"] != stage || record["detail_omitted"] != true || record["trace_id"] != id {
+			t.Fatalf("trace record = %#v", record)
+		}
 	}
-	second := decode(t, lines[1])
-	if second["stage"] != "translate" || second["detail_omitted"] != true {
-		t.Fatalf("second record = %#v", second)
+	if strings.Contains(buffer.String(), "TEXT THAT MUST NOT LEAK") || strings.Contains(buffer.String(), "id=42") {
+		t.Fatalf("raw trace detail leaked: %s", buffer.String())
 	}
-	if strings.Contains(buffer.String(), "TEXT THAT MUST NOT LEAK") {
-		t.Fatalf("private detail leaked: %s", buffer.String())
-	}
-	// The store keeps the full detail for /api/trace/{id}.
+	// Private detail is available only to the in-process Snapshot caller.
 	events, ok := store.Snapshot(id)
 	if !ok || len(events) != 2 || !strings.Contains(events[1].Detail, "TEXT THAT MUST NOT LEAK") {
 		t.Fatalf("store lost the detail: %#v", events)
+	}
+}
+
+func TestTraceMirrorDoesNotWriteAtInfo(t *testing.T) {
+	t.Setenv(logging.LevelEnv, "info")
+	previous := logging.Default()
+	var logs bytes.Buffer
+	logging.Init(&logs)
+	t.Cleanup(func() { trace.SetSink(nil); logging.SetDefault(previous); slog.SetDefault(previous) })
+	store := trace.NewStore(1, 3)
+	id := store.Start()
+	trace.Log(store.ToContext(t.Context(), id), "resolve", "ordinary local detail")
+	if logs.Len() != 0 {
+		t.Fatalf("ordinary trace emitted at info: %s", &logs)
+	}
+	if events, _ := store.Snapshot(id); len(events) != 1 || events[0].Detail != "ordinary local detail" {
+		t.Fatalf("lost local diagnostics: %#v", events)
+	}
+}
+
+func TestStructuredEventKeepsIDsAndRejectsPrivateAttributes(t *testing.T) {
+	logs := capture(t, "json")
+	const short = "JZ"
+	logging.AddSecret(short)
+	ctx := logging.WithOperationID(logging.WithRequestID(trace.WithID(t.Context(), "TRACE123"), "req-1"), "task-1")
+	logging.Emit(ctx, slog.LevelWarn, "parse observation", logging.Event{
+		Name: "parse", Stage: "dependency", Outcome: "failed", ErrorCode: "DEPENDENCY_FAILED",
+	}, slog.String("trace_id", "caller-trace"), slog.String("request_id", "caller-request"),
+		slog.String("event", "caller-event"), slog.String("stage", "caller-stage"), slog.String("outcome", "caller-outcome"),
+		slog.String("api_key", short), slog.Group("diagnostic", slog.String("comment", "PRIVATE BODY"),
+			slog.Any("err", errors.New("private error echo key="+short)), slog.String("reason", "upstream")),
+		slog.Any("response", map[string]string{"private": "STRUCT BODY"}))
+	record := decode(t, logs.String())
+	for _, value := range []string{short, "PRIVATE BODY", "private error echo", "STRUCT BODY", "caller-trace", "caller-request", "caller-event", "caller-stage", "caller-outcome"} {
+		if strings.Contains(logs.String(), value) {
+			t.Fatalf("private diagnostic data leaked: %s", logs.String())
+		}
+	}
+	for key, want := range map[string]any{"event": "parse", "stage": "dependency", "outcome": "failed", "error_code": "DEPENDENCY_FAILED", "duration_ms": float64(0),
+		"trace_id": "TRACE123", "request_id": "req-1", "operation_id": "task-1"} {
+		if record[key] != want {
+			t.Fatalf("%s = %v, want %v", key, record[key], want)
+		}
+	}
+	group := record["diagnostic"].(map[string]any)
+	if group["err"] != "failed" || group["reason"] != "upstream" {
+		t.Fatalf("safe diagnostic lost: %v", group)
+	}
+}
+
+func TestShortCredentialMasksContextButKeepsOrdinaryText(t *testing.T) {
+	logs := capture(t, "json")
+	const short = "Q7"
+	logging.AddSecret(short)
+	logging.Warn(t.Context(), "key check finished", "err", errors.New("request failed: key="+short), "kind", short)
+	const fakeBearer = "synthetic-" + "bearer-probe"
+	logging.Warn(t.Context(), "mixed scheme", "err", errors.New("authorization: BEarER "+fakeBearer))
+	if strings.Contains(logs.String(), short) || strings.Contains(logs.String(), fakeBearer) || !strings.Contains(logs.String(), "request failed") || !strings.Contains(logs.String(), "key check finished") {
+		t.Fatalf("unsafe or unreadable diagnostics: %s", logs.String())
 	}
 }
 

@@ -26,6 +26,7 @@ import (
 	"xpost/internal/model"
 	"xpost/internal/rich"
 	"xpost/internal/service"
+	"xpost/internal/testutil"
 	"xpost/internal/translate"
 	"xpost/internal/upstream"
 )
@@ -470,7 +471,7 @@ func TestLinkPanelEndpoint(t *testing.T) {
 	request(http.MethodGet, ownerPath+"&root=https://root.test/", "", http.StatusBadRequest)
 	request(http.MethodGet, ownerPath+"&root=%QZ", "", http.StatusBadRequest)
 	request(http.MethodGet, "/api/card/nope?panel=link", "", http.StatusNotFound)
-	request(http.MethodGet, "/api/card/10007?panel=link", "", http.StatusNotFound)
+	request(http.MethodGet, "/api/card/10007?panel=link", "", http.StatusBadGateway)
 
 	failed := request(http.MethodGet, "/api/card/10005?panel=link&root=12345&t=1", "", http.StatusOK)
 	missing := request(http.MethodGet, "/api/card/10006?panel=link", "", http.StatusOK)
@@ -524,12 +525,12 @@ func TestHLSRewrite(t *testing.T) {
 	defer upstreamServer.Close()
 	srv := httptest.NewServer(New(Config{
 		StartedAt:      time.Now(),
-		AllowedHosts:   map[string]struct{}{"127.0.0.1": {}},
-		UpstreamClient: upstreamServer.Client(),
+		AllowedHosts:   map[string]struct{}{testutil.MediaHost: {}},
+		UpstreamClient: testutil.MediaClient(upstreamServer, testutil.MediaHost),
 	}))
 	defer srv.Close()
 
-	playlist := upstreamServer.URL + "/master.m3u8"
+	playlist := testutil.MediaOrigin + "/master.m3u8"
 	resp, err := http.Get(srv.URL + "/api/hls?u=" + url.QueryEscape(playlist))
 	if err != nil {
 		t.Fatal(err)
@@ -540,11 +541,11 @@ func TestHLSRewrite(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	page := string(body)
-	if !strings.Contains(page, "/api/hls?u=") {
-		t.Fatalf("playlist was not rewritten: %q", page)
+	if !strings.Contains(page, `URI="/api/hls/resource?u=`+url.QueryEscape(testutil.MediaOrigin+"/key.bin")+`"`) {
+		t.Fatalf("key URI was not rewritten to the resource endpoint: %q", page)
 	}
-	if !strings.Contains(page, "#EXT-X-STREAM-INF:BANDWIDTH=1\n/api/hls?u=") {
-		t.Fatalf("segment line was not rewritten: %q", page)
+	if !strings.Contains(page, "#EXT-X-STREAM-INF:BANDWIDTH=1\n/api/hls?u="+url.QueryEscape(testutil.MediaOrigin+"/chunk.m3u8")) {
+		t.Fatalf("variant line was not rewritten to the manifest endpoint: %q", page)
 	}
 	if resp.Header.Get("content-type") != "application/vnd.apple.mpegurl" {
 		t.Fatalf("content-type = %q", resp.Header.Get("content-type"))

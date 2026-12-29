@@ -21,14 +21,14 @@ async function checkPage(page, expected) {
       text: document.querySelector('.card-main .text').textContent,
       translation: document.querySelector('.card-main > .translation .translation-text')?.textContent,
       quote: document.querySelector('.quote-card .quote-text')?.textContent,
-      trace: document.querySelector('.card-trace').textContent,
-      snapshot: [window.tweet.id, window.tweet.text, window.tweet.traceId],
+      trace: document.querySelector('.card-trace .reference-value').textContent,
+      id: document.querySelector('.card-main').dataset.postId,
     };
   });
   assert.deepEqual(actual, {
     qr: expected.url, link: expected.url, text: expected.text, translation: expected.translation,
     quote: expected.quote?.text, trace: `#${expected.traceId}`,
-    snapshot: [expected.id, expected.text, expected.traceId],
+    id: expected.id,
   });
 }
 
@@ -36,7 +36,7 @@ async function checkExport(page, expected, jpeg = false) {
   const preview = page.locator('.export-overlay .viewer-image');
   await preview.waitFor();
   await checkPage(page, expected);
-  // 比较真实预览和下载文件，不能只检查 window.tweet 或重新生成一张图。
+  // 比较实际预览和下载文件，另用明确的 fixture 校验其像素。
   const result = await preview.evaluate(async (img, { expected, jpeg }) => {
     await img.decode();
     const canvas = document.createElement('canvas');
@@ -49,9 +49,10 @@ async function checkExport(page, expected, jpeg = false) {
     const drawn = window.drawnText.slice();
     const digest = async (blob) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())));
     const png = await digest(await (await fetch(img.src)).blob());
-    const reference = await digest(await window.renderImage(expected));
+    const { renderImage } = await import('/post-export.js');
+    const reference = await digest(await renderImage(expected));
     const matches = png.every((byte, i) => byte === reference[i]);
-    const saved = jpeg ? await digest(await window.renderImage(expected, { mime: 'image/jpeg', paginate: true })) : png;
+    const saved = jpeg ? await digest(await renderImage(expected, { mime: 'image/jpeg', paginate: true })) : png;
     return { qr, drawn, matches, saved };
   }, { expected, jpeg });
   assert.equal(result.qr, expected.url);
@@ -127,8 +128,13 @@ export async function checkMobileExportSnapshot(context, base) {
     gate = holdFull();
     await exportWhilePending();
     await checkExport(page, quick);
+    const retryButton = page.getByRole('button', { name: '重试补全' });
+    await retryButton.tap();
+    await page.getByText('FULL_INCOMPLETE', { exact: true }).waitFor();
     await page.locator('.js-export').tap();
     await checkExport(page, quick);
+    await retryButton.tap();
+    await page.getByText('Retry source', { exact: true }).waitFor();
     await page.evaluate(() => { window.drawnText = []; });
     await page.locator('.js-export').tap();
     const retry = { ...full, text: 'Retry source', traceId: 'EEE00005' };
