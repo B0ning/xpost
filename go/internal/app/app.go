@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"html"
 	"image"
 	"io"
@@ -91,20 +90,20 @@ type Config struct {
 	UpstreamClient *http.Client
 	// VideoClient streams long video bodies; it keeps transport timeouts but
 	// deliberately has no whole-request Timeout.
-	VideoClient           *http.Client
-	StartedAt             time.Time
-	Tweets                *service.Service
-	Translator            *translate.Translator
-	Providers             provider.ProviderStore
-	Cards                 *card.Renderer
-	CardTimeout           time.Duration
-	PublicBase            string
-	TelegramToken         string
-	TelegramBotUsername   string
+	VideoClient                          *http.Client
+	StartedAt                            time.Time
+	Tweets                               *service.Service
+	Translator                           *translate.Translator
+	Providers                            provider.ProviderStore
+	Cards                                *card.Renderer
+	CardTimeout                          time.Duration
+	PublicBase                           string
+	TelegramToken                        string
+	TelegramBotUsername                  string
 	TelegramGuestDisabled                bool
 	TelegramPrivateAutoTranslateDisabled bool
 	WebhookManaged                       bool
-	Traces                *trace.Store
+	Traces                               *trace.Store
 	// Inline `fy` text translation limits and dedicated worker pool. Zero
 	// values fall back to the production defaults in New.
 	TrustedProxies                []*net.IPNet
@@ -164,17 +163,17 @@ func ConfigFromEnv() Config {
 			AllowedHosts:     hosts,
 			FetchConcurrency: 4,
 		}),
-		CardTimeout:                   durationEnv("CARD_TIMEOUT_MS", defaultCardTimeout),
-		PublicBase:                    env("PUBLIC_ASSET_BASE", env("TELEGRAM_PUBLIC_BASE", "http://127.0.0.1:"+port)),
-		TelegramToken:                 strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
-		TelegramBotUsername:           strings.TrimSpace(os.Getenv("TELEGRAM_BOT_USERNAME")),
+		CardTimeout:                          durationEnv("CARD_TIMEOUT_MS", defaultCardTimeout),
+		PublicBase:                           env("PUBLIC_ASSET_BASE", env("TELEGRAM_PUBLIC_BASE", "http://127.0.0.1:"+port)),
+		TelegramToken:                        strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
+		TelegramBotUsername:                  strings.TrimSpace(os.Getenv("TELEGRAM_BOT_USERNAME")),
 		TelegramGuestDisabled:                disabledEnv("TELEGRAM_GUEST_QUERIES"),
 		TelegramPrivateAutoTranslateDisabled: disabledEnv("TELEGRAM_PRIVATE_AUTO_TRANSLATE"),
-		TrustedProxies:                clientip.ParseTrustedProxies(os.Getenv("TRUSTED_PROXIES")),
-		WebhookManaged:                truthy(os.Getenv("TELEGRAM_WEBHOOK_MANAGED")),
-		TelegramTextTranslatePerMin:   intEnv("TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN", 6),
-		TelegramTextTranslateWorkers:  intEnv("TELEGRAM_TEXT_TRANSLATE_WORKERS", fyTranslateWorkers),
-		TelegramTextTranslateQueueLen: intEnv("TELEGRAM_TEXT_TRANSLATE_QUEUE_LEN", fyTranslateQueueLen),
+		TrustedProxies:                       clientip.ParseTrustedProxies(os.Getenv("TRUSTED_PROXIES")),
+		WebhookManaged:                       truthy(os.Getenv("TELEGRAM_WEBHOOK_MANAGED")),
+		TelegramTextTranslatePerMin:          intEnv("TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN", 6),
+		TelegramTextTranslateWorkers:         intEnv("TELEGRAM_TEXT_TRANSLATE_WORKERS", fyTranslateWorkers),
+		TelegramTextTranslateQueueLen:        intEnv("TELEGRAM_TEXT_TRANSLATE_QUEUE_LEN", fyTranslateQueueLen),
 
 		AdminPassword:    adminPassword,
 		ProviderStore:    providerStore,
@@ -242,20 +241,16 @@ func New(cfg Config) *server {
 		tg := telegram.New(telegram.Config{
 			Token: cfg.TelegramToken, PublicBase: cfg.PublicBase, BotUsername: cfg.TelegramBotUsername,
 			Traces: cfg.Traces, TextTranslatePerMin: cfg.TelegramTextTranslatePerMin,
-			DisableGuestQueries: cfg.TelegramGuestDisabled, DisablePrivateAutoTranslate: cfg.TelegramPrivateAutoTranslateDisabled,
-			InlineReassertDelay: 2 * time.Second, RunBackground: s.RunBackground,
-			Invalidate: s.invalidateTweet, CardVersion: s.cardVersion,
+			DisableGuestQueries: cfg.TelegramGuestDisabled, InlineReassertDelay: 2 * time.Second,
 		}, cfg.Tweets)
 		s.telegram = tg
-		s.updates = newUpdateQueue(s.life, laneMessage, tg, s.metrics, updateWorkers, updateQueueLen)
-		s.fastUpdates = newUpdateQueue(s.life, laneFast, tg, s.metrics, fastUpdateWorkers, fastUpdateQueueLen)
-		s.chosen = newUpdateQueue(s.life, laneChosen, tg, s.metrics, chosenWorkers, chosenQueueLen)
-		if !cfg.TelegramGuestDisabled {
-			s.guestUpdates = newUpdateQueue(s.life, laneGuest, tg, s.metrics, guestWorkers, guestQueueLen)
-		}
-		s.fyTranslate = newUpdateQueue(s.life, laneFY, tg, s.metrics, cfg.TelegramTextTranslateWorkers, cfg.TelegramTextTranslateQueueLen)
+		s.updates = newUpdateQueue(tg, s.metrics, updateWorkers, updateQueueLen)
+		s.fastUpdates = newUpdateQueue(tg, s.metrics, fastUpdateWorkers, fastUpdateQueueLen)
+		s.chosen = newUpdateQueue(tg, s.metrics, chosenWorkers, chosenQueueLen)
+		s.guestUpdates = newUpdateQueue(tg, s.metrics, guestWorkers, guestQueueLen)
+		s.fyTranslate = newUpdateQueue(tg, s.metrics, cfg.TelegramTextTranslateWorkers, cfg.TelegramTextTranslateQueueLen)
 	}
-	if cfg.TelegramGuestDisabled || s.telegram == nil {
+	if cfg.TelegramGuestDisabled {
 		s.setGuestStatus("disabled")
 	}
 	if s.telegram != nil && cfg.PublicBase != "" {
@@ -344,7 +339,7 @@ func translateChainTester(store provider.ProviderStore) admin.ChainTester {
 
 type server struct {
 	http.Handler
-	life *lifecycle
+	life           *lifecycle
 	cfg            Config
 	translator     *translate.Translator
 	cardMu         sync.Mutex
@@ -374,23 +369,23 @@ type server struct {
 	tgStatus string
 	tgAt     time.Time
 
-	webhookMu      sync.Mutex
-	webhookStatus  string
-	webhookAt      time.Time
+	webhookMu     sync.Mutex
+	webhookStatus string
+	webhookAt     time.Time
 
 	guestMu     sync.Mutex
 	guestStatus string
 	guestReason string
 	guestAt     time.Time
 
-	readLimit     *readLimiter
-	fails         map[string]failureEntry // protected by cardMu with all derived caches
-	cardRevision  uint64
-	cardRefresh   uint64
-	cardFloor     uint64
-	cardVersions  map[string]uint64
-	warming       backgroundParses
-	mediaLinks    mediaTraceLinks
+	readLimit    *readLimiter
+	fails        map[string]failureEntry // protected by cardMu with all derived caches
+	cardRevision uint64
+	cardRefresh  uint64
+	cardFloor    uint64
+	cardVersions map[string]uint64
+	warming      backgroundParses
+	mediaLinks   mediaTraceLinks
 
 	shellOnce sync.Once
 	shell     []byte
@@ -567,7 +562,11 @@ func (s *server) getGuestState() (string, string) {
 	return status, s.guestReason
 }
 
-func (s *server) configureTelegram(parent context.Context, tg *telegram.Handler) {
+func (s *server) configureTelegram(tg *telegram.Handler) {
+	s.configureTelegramContext(context.Background(), tg)
+}
+
+func (s *server) configureTelegramContext(parent context.Context, tg *telegram.Handler) {
 	ctx, cancel := context.WithTimeout(parent, 25*time.Second)
 	defer cancel()
 	if !s.cfg.WebhookManaged {

@@ -117,7 +117,7 @@ func TestCoverCacheBoundsAndExpiry(t *testing.T) {
 func TestInvalidateCardsClearsCoverAndPanelCaches(t *testing.T) {
 	now := time.Now()
 	s := &server{
-		cfg: Config{Tweets: service.New(service.Config{})},
+		cfg:   Config{Tweets: service.New(service.Config{})},
 		fails: map[string]failureEntry{"123#tg": {at: now, err: errCardBusy}, "1234": {at: now, err: errCardBusy}},
 		cards: map[string]*cardEntry{
 			"123":     {at: now},

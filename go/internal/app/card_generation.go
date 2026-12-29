@@ -10,7 +10,7 @@ import (
 
 const (
 	maxCardFailureEntries = 500
-	maxCardVersions = 512
+	maxCardVersions       = 512
 )
 
 // Invalidation and flight publication use the same lock, including across

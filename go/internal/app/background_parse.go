@@ -11,7 +11,7 @@ import (
 const maxBackgroundParses = 2
 
 type backgroundParses struct {
-	mu sync.Mutex
+	mu     sync.Mutex
 	active map[string]string
 }
 

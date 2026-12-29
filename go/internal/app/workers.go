@@ -48,6 +48,7 @@ type serverMetrics struct {
 	cardsActive       atomic.Int64
 	cardsDone         atomic.Int64
 	cardsFailed       atomic.Int64
+	shutdownAborts    atomic.Int64
 }
 
 // updateQueue is a bounded worker pool for Telegram updates. The webhook

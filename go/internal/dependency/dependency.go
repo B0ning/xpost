@@ -31,15 +31,15 @@ var pools = [...]pool{
 	{total: make(chan struct{}, 12), background: make(chan struct{}, 2)},
 }
 var names = [...]string{"mirror", "provider"}
-var buckets = [...]time.Duration{50*time.Millisecond, 200*time.Millisecond, time.Second, 5*time.Second, 15*time.Second}
+var buckets = [...]time.Duration{50 * time.Millisecond, 200 * time.Millisecond, time.Second, 5 * time.Second, 15 * time.Second}
 
 type pool struct {
 	total, background chan struct{}
-	rejected atomic.Int64
-	rateLimited atomic.Int64
-	count atomic.Int64
-	nanos atomic.Int64
-	buckets [len(buckets)]atomic.Int64
+	rejected          atomic.Int64
+	rateLimited       atomic.Int64
+	count             atomic.Int64
+	nanos             atomic.Int64
+	buckets           [len(buckets)]atomic.Int64
 }
 
 // Acquire waits only for the caller's remaining budget, capped at a short

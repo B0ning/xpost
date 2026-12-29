@@ -14,11 +14,11 @@ import (
 // lifecycle owns the cancellation and completion of work that can outlive
 // HTTP requests. Its lock serializes admission with the start of shutdown.
 type lifecycle struct {
-	mu       sync.Mutex
-	stopping bool
-	ctx      context.Context
-	cancel   context.CancelFunc
-	work     sync.WaitGroup
+	mu              sync.Mutex
+	stopping        bool
+	ctx             context.Context
+	cancel          context.CancelFunc
+	work            sync.WaitGroup
 	done            chan struct{}
 	admissionClosed chan struct{}
 	abort           sync.Once

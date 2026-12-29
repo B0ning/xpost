@@ -14,7 +14,7 @@ import (
 const telegramHealthInterval = time.Minute
 
 type subsystemHealth struct {
-	State string `json:"state"`
+	State     string     `json:"state"`
 	SampledAt *time.Time `json:"sampledAt,omitempty"`
 }
 
@@ -89,7 +89,7 @@ func (s *server) sampleWebhook(ctx context.Context, tg *telegram.Handler) {
 	s.setWebhookStatus(status)
 	if old != status {
 		logging.Emit(ctx, level, "telegram webhook state", logging.Event{
-			Name:"capability", Stage:"telegram_webhook", Outcome:outcome, ErrorCode:code, Duration: time.Since(started),
+			Name: "capability", Stage: "telegram_webhook", Outcome: outcome, ErrorCode: code, Duration: time.Since(started),
 		}, slog.Bool("deployer_managed", s.cfg.WebhookManaged))
 	}
 }
@@ -110,7 +110,7 @@ func (s *server) sampleGuest(ctx context.Context, tg *telegram.Handler) {
 	s.setGuestState(status, reason)
 	if oldStatus != status || oldReason != reason {
 		logging.Emit(ctx, level, fmt.Sprintf("telegram guest %s", status), logging.Event{
-			Name:"capability", Stage:"telegram_guest", Outcome:status, ErrorCode:code, Duration: time.Since(started),
+			Name: "capability", Stage: "telegram_guest", Outcome: status, ErrorCode: code, Duration: time.Since(started),
 		}, slog.Bool("deployer_managed", s.cfg.WebhookManaged))
 	}
 }

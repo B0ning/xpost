@@ -11,8 +11,8 @@ import (
 
 const (
 	mediaTraceHeader = "X-Media-Trace-Link"
-	mediaTraceTTL = 5 * time.Minute
-	maxMediaLinks = 512
+	mediaTraceTTL    = 5 * time.Minute
+	maxMediaLinks    = 512
 )
 
 type mediaTraceLink struct {
@@ -24,10 +24,10 @@ type mediaTraceLink struct {
 // Use a fixed replacement ring; eviction and restarts mean uncorrelated media.
 // Keys and parent IDs never enter a media URL or reach an upstream server.
 type mediaTraceLinks struct {
-	mu sync.Mutex
+	mu      sync.Mutex
 	entries map[string]mediaTraceLink
-	order [maxMediaLinks]string
-	next int
+	order   [maxMediaLinks]string
+	next    int
 }
 
 func (s *server) setMediaTraceLink(w http.ResponseWriter, r *http.Request, ctx context.Context) {

@@ -124,7 +124,7 @@ func (s *server) logHTTP(r *http.Request, rec *statusRecorder, stage, route stri
 		method = "OTHER"
 	}
 	attrs := []slog.Attr{slog.String("path", route), slog.String("method", method), slog.Int("status", status), slog.String("build", s.cfg.Build)}
-if rec.media {
+	if rec.media {
 		media := rec.mediaDelivery
 		result := media.result
 		if result == "" || outcome == "delivery_unknown" {
@@ -185,8 +185,8 @@ type statusRecorder struct {
 	public      bool
 	errorCode   string
 	outcome     string
-writeFailed   bool
-	media         bool
+	writeFailed bool
+	media       bool
 	mediaDelivery
 	parentTraceID string
 	mediaLink     string
