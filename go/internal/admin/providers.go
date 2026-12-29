@@ -16,6 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"xpost/internal/dependency"
 	"xpost/internal/logging"
 	"xpost/internal/provider"
 	"xpost/internal/translate"
@@ -586,11 +587,22 @@ func (h *Handler) runProviderModels(parent context.Context, snapshot *provider.S
 		request.Header.Set("Authorization", "Bearer "+item.APIKey)
 	}
 	client := provider.NewHTTPClient(snapshot.AllowPrivateBase(), timeout)
+	release, gateErr := dependency.Provider.Acquire(ctx)
+	if gateErr != nil {
+		if errors.Is(gateErr, dependency.ErrLimit) {
+			return result, "dependency_limit"
+		}
+		return result, classifyProviderError(gateErr, parent, ctx)
+	}
 	response, err := client.Do(request)
 	if err != nil {
+		release(0)
 		return result, classifyProviderError(err, parent, ctx)
 	}
-	defer response.Body.Close()
+	defer func() {
+		response.Body.Close()
+		release(response.StatusCode)
+	}()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return result, classifyProviderStatus(response.StatusCode)
 	}
@@ -673,13 +685,26 @@ func (h *Handler) runProviderTest(parent context.Context, snapshot *provider.Sna
 		request.Header.Set("Authorization", "Bearer "+item.APIKey)
 	}
 	client := provider.NewHTTPClient(snapshot.AllowPrivateBase(), timeout)
+	release, gateErr := dependency.Provider.Acquire(ctx)
+	if gateErr != nil {
+		category := "dependency_limit"
+		if !errors.Is(gateErr, dependency.ErrLimit) {
+			category = classifyProviderError(gateErr, parent, ctx)
+		}
+		result.Code, result.Category = "PROVIDER_TEST_FAILED", category
+		return result
+	}
 	response, err := client.Do(request)
 	result.LatencyMS = time.Since(started).Milliseconds()
 	if err != nil {
+		release(0)
 		result.Code, result.Category = "PROVIDER_TEST_FAILED", classifyProviderError(err, parent, ctx)
 		return result
 	}
-	defer response.Body.Close()
+	defer func() {
+		response.Body.Close()
+		release(response.StatusCode)
+	}()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		result.Code, result.Category = "PROVIDER_TEST_FAILED", classifyProviderStatus(response.StatusCode)
 		return result

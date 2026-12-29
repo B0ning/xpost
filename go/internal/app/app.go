@@ -918,6 +918,12 @@ func (s *server) cardGet(w http.ResponseWriter, r *http.Request) {
 	}
 	imageBytes, mediaType, noStore := entry.image, entry.mediaType, entry.noStore
 	if policy != linkPanel && query.Get("cover") == "1" {
+		coverRelease, coverOK := s.cardFair.acquire(cardClient(ctx))
+		if !coverOK {
+			writeError(w, http.StatusServiceUnavailable, "BUSY", "媒体队列已满，请稍后重试")
+			return
+		}
+		defer coverRelease()
 		imageBytes, mediaType, noStore = s.cover(ctx, cardKey(id, view, policy), entry)
 	}
 	writeCardImage(w, r, imageBytes, mediaType, noStore)
@@ -1469,12 +1475,25 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func webhookUpdateKind(update map[string]any) (string, bool) {
-	kind := updateKind(update)
-	if kind == "unknown" {
-		return kind, true
+	if update == nil {
+		return "", false
 	}
-	value, ok := update[kind].(map[string]any)
-	return kind, ok && value != nil
+	kind, recognized := "unknown", 0
+	for _, candidate := range []string{"callback_query", "chosen_inline_result", "inline_query", "message", "guest_message"} {
+		value, ok := update[candidate]
+		if !ok {
+			continue
+		}
+		recognized++
+		if _, ok := value.(map[string]any); !ok || value == nil {
+			return "", false
+		}
+		kind = candidate
+	}
+	if recognized > 1 {
+		return "", false
+	}
+	return kind, true
 }
 
 // updateHandler is the slice of the Telegram handler the webhook needs. Keeping

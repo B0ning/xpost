@@ -38,3 +38,18 @@ func UnitInfo(ctx context.Context) (Unit, int, bool) {
 	value, ok := ctx.Value(unitContextKey{}).(unitContext)
 	return value.Unit, value.Index, ok
 }
+
+func UnitCode(unit Unit) int {
+	switch unit {
+	case UnitMain:
+		return 1
+	case UnitParent:
+		return 2
+	case UnitQuote:
+		return 3
+	case UnitArticle:
+		return 4
+	default:
+		return 0
+	}
+}
