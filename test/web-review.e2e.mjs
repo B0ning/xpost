@@ -13,7 +13,6 @@ import { assertPasteInputFonts, assertPostTextFonts } from './post-text-fonts.mj
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const shotDir = path.join(repo, 'test-results', 'web-review');
-fs.mkdirSync(shotDir, { recursive: true });
 
 const candidates = [
   process.env.CHROME_PATH,
@@ -24,11 +23,17 @@ const candidates = [
   '/usr/bin/chromium',
 ].filter(Boolean);
 const executablePath = candidates.find((candidate) => fs.existsSync(candidate));
+if (process.argv.includes('--public-only')) {
+  const { runPublicRegressions } = await import('./public-browser.e2e.mjs');
+  await runPublicRegressions('web', executablePath);
+  process.exit(0);
+}
 if (!executablePath) {
   console.error('跳过 E2E：未找到 Chrome/Edge，可用 CHROME_PATH 指定');
   process.exit(0);
 }
 
+fs.mkdirSync(shotDir, { recursive: true });
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xpost-web-review-'));
 const serverBin = path.join(tempDir, process.platform === 'win32' ? 'xpostd.exe' : 'xpostd');
 const build = spawnSync('go', ['build', '-o', serverBin, './cmd/xpostd'], {
@@ -417,18 +422,16 @@ async function preparePage(page, { mockClipboard = true } = {}) {
       tweet.quoteOmitted = 0;
     }
     if (requestUrl.searchParams.get('translationOnly') === '1') projectTranslationOnly(tweet);
-    return route.fulfill({ json: tweet });
+    return route.fulfill({ json: tweet, headers: { 'x-trace-id': tweet.traceId } });
   });
 }
 
 async function waitTweet(page) {
   await page.waitForSelector('.card-main');
-  await page.waitForFunction(() => window.tweet && !document.querySelector('.loading'));
 }
 
 async function waitFixture(page, id) {
-  await waitTweet(page);
-  await page.waitForFunction((expected) => String(window.tweet?.id) === String(expected), id);
+  await page.locator(`.card-main[data-post-id="${id}"]`).waitFor();
 }
 
 async function assertInlineQr(page, label, expectedUrl) {
@@ -743,7 +746,8 @@ try {
   const rootUrl = 'https://x.com/alice/status/300';
   await desktop.goto(`${base}/alice/status/300`, { waitUntil: 'domcontentloaded' });
   await waitTweet(desktop);
-  await desktop.waitForFunction(() => window.tweet?.translation && window.tweet?.parent?.parent?.id === '98');
+  await desktop.locator('.card-main > .translation').waitFor();
+  await desktop.locator('.card-parent').nth(1).waitFor();
   await assertOnlyDarkTheme(desktop, '桌面解析页');
   if (await desktop.locator('.export-overlay').count()) throw new Error('未点击导出却出现了导出预览');
   await assertInlineQr(desktop, '桌面', rootUrl);
@@ -860,9 +864,10 @@ try {
   }
   await desktop.locator('.js-export').click();
   await desktop.waitForSelector('.export-overlay');
-  const preview = await desktop.locator('.export-overlay .viewer-image').evaluate((img) => ({
-    complete: img.complete, width: img.naturalWidth,
-  }));
+  const preview = await desktop.locator('.export-overlay .viewer-image[src]').evaluate(async (img) => {
+    await img.decode();
+    return { complete: img.complete, width: img.naturalWidth };
+  });
   if (!preview.complete || preview.width < 600) throw new Error(`导出预览失败：${JSON.stringify(preview)}`);
   await desktop.locator('.export-overlay .viewer-close').click();
   await desktop.waitForSelector('.export-overlay', { state: 'detached' });
@@ -871,7 +876,8 @@ try {
 
   await mobile.goto(`${base}/alice/status/300`, { waitUntil: 'domcontentloaded' });
   await waitTweet(mobile);
-  await mobile.waitForFunction(() => window.tweet?.translation && window.tweet?.parent?.parent?.id === '98');
+  await mobile.locator('.card-main > .translation').waitFor();
+  await mobile.locator('.card-parent').nth(1).waitFor();
   await assertNoOverflow(mobile, '手机 status/300');
   await assertTranslationLabelGaps(mobile, '手机');
   await assertInlineQr(mobile, '手机', rootUrl);
@@ -969,17 +975,18 @@ try {
       const expectedCols = view === 'desktop' ? item.desktopCols : item.mobileCols;
       if (cols !== expectedCols) throw new Error(`${label} ${item.count} 图网格列数 ${cols} != ${expectedCols}`);
       await target.locator('.card-main .media-item').last().click();
-      await target.waitForSelector('.viewer-overlay');
-      const viewer = await target.evaluate(() => {
-        const close = document.querySelector('.viewer-overlay .viewer-close')?.getBoundingClientRect();
+      const dialog = target.getByRole('dialog', { name: '图片查看器' });
+      await dialog.locator('.viewer-image[src]').waitFor();
+      const viewer = await dialog.evaluate(async (overlay) => {
+        const close = overlay.querySelector('.viewer-close').getBoundingClientRect();
+        const image = overlay.querySelector('.viewer-image');
+        await image.decode();
         return {
-          counter: document.querySelector('.viewer-counter')?.textContent,
-          src: document.querySelector('.viewer-image')?.getAttribute('src'),
-          dialog: document.querySelector('.viewer-overlay')?.getAttribute('role'),
-          closeWidth: close?.width, closeHeight: close?.height,
+          counter: overlay.querySelector('.viewer-counter').textContent,
+          alt: image.alt, width: image.naturalWidth, closeWidth: close.width, closeHeight: close.height,
         };
       });
-      if (viewer.counter !== `${item.count} / ${item.count}` || !viewer.src?.includes(encodeURIComponent(`${item.id}-p${item.count - 1}.jpg`)) || viewer.dialog !== 'dialog') {
+      if (viewer.counter !== `${item.count} / ${item.count}` || viewer.alt !== `photo ${item.count - 1}` || !viewer.width) {
         throw new Error(`${label} ${item.count} 图查看器异常：${JSON.stringify(viewer)}`);
       }
       if (view === 'mobile' && (viewer.closeWidth < 44 || viewer.closeHeight < 44)) {
@@ -1207,15 +1214,16 @@ try {
 
   await desktop.goto(`${base}/fixture/status/9411`, { waitUntil: 'domcontentloaded' });
   await waitFixture(desktop, 9411);
+  await desktop.getByRole('button', { name: '重试补全' }).waitFor();
   const failedPendingState = await desktop.evaluate(() => ({
     text: document.querySelector('.card-main .text')?.textContent,
     pending: document.querySelector('.pending')?.textContent,
   }));
   if (failedPendingState.text !== 'Pending failure source.' ||
-      failedPendingState.pending !== '译文补全中…') {
+      failedPendingState.pending !== '补全失败，仍可导出当前结果。') {
     throw new Error(`translationPending full 失败后页面状态异常：${JSON.stringify(failedPendingState)}`);
   }
-  console.log('translationPending full 失败后页面保持 pending 状态 OK');
+  console.log('translationPending full 失败后页面保留快照并提示重试 OK');
 
   for (const query of ['?t=1', '?flags=t']) {
     await desktop.goto(`${base}/fixture/status/9406${query}`, { waitUntil: 'domcontentloaded' });

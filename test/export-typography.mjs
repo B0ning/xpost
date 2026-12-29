@@ -170,7 +170,7 @@ export async function checkMobileExportTypography(context, base, shotDir) {
     if (shotDir) await fs.mkdir(shotDir, { recursive: true });
     for (const [id, fixture] of fixtures) {
       await page.goto(`${base}/fixture64/status/${id}`, { waitUntil: 'domcontentloaded' });
-      await page.waitForFunction(id => window.tweet?.id === id, id);
+      await page.locator(`.card-main[data-post-id="${id}"]`).waitFor();
       const source = page.locator('.card-main .text');
       assert.equal(await source.textContent(), `${body}\n👩‍💻`);
       assert.equal(await source.locator('a').getAttribute('href'), url);
