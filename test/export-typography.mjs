@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { loadImage } from '@napi-rs/canvas';
+import { createCanvas, loadImage } from '@napi-rs/canvas';
+import jsQR from 'jsqr';
 
 // Capture the ink boxes of draws that actually land in the export, including
 // glyphs with side bearings. An unchanged DOM or successful download alone
@@ -78,7 +79,7 @@ async function downloadImage(page, { preview, image }, jpeg, target) {
     await fs.writeFile(target, bytes);
   }
   await preview.waitFor({ state: 'detached' });
-  return digest(bytes);
+  return { hash: digest(bytes), raster };
 }
 
 function checkText(draw, text) {
@@ -116,12 +117,57 @@ export async function checkExportTypography(page, { handle, trace, bodyLines, co
   };
   const layout = inspect(png.draws);
   if (output) await png.preview.screenshot({ path: `${output}-preview.png` });
-  const pngHash = await downloadImage(page, png, false, output && `${output}.png`);
+  const { hash: pngHash } = await downloadImage(page, png, false, output && `${output}.png`);
   const jpeg = await openPreview(page);
   assert.deepEqual(jpeg.image, png.image, 'Reopening preview changed PNG output');
-  const jpegHash = await downloadImage(page, jpeg, true, output && `${output}.jpg`);
+  const { hash: jpegHash } = await downloadImage(page, jpeg, true, output && `${output}.jpg`);
   assert.deepEqual(inspect(await page.evaluate(() => window.takeExportText())), layout, 'JPEG typography differs from preview');
   return { width: png.image.width, height: png.image.height, ...layout, pngHash, jpegHash };
+}
+
+async function checkSharedPresentation(page, base) {
+  const { post, readingOrder } = JSON.parse(await fs.readFile(new URL('./fixtures/presentation.json', import.meta.url), 'utf8'));
+  const bodies = [post.translation, post.text];
+  const handle = `@${post.author.screenName}`;
+  const photos = post.media.map(item => item.url);
+  const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
+  await page.route('**/api/tweet?**', route => {
+    const url = new URL(route.request().url()).searchParams.get('url');
+    return url?.endsWith(`/status/${post.id}`) ? route.fulfill({ json: post }) : route.fallback();
+  });
+  await page.route('**/api/img?**', route => {
+    const source = new URL(route.request().url()).searchParams.get('u');
+    return photos.includes(source?.split('?')[0])
+      ? route.fulfill({ contentType: 'image/png', body: pixel }) : route.fallback();
+  });
+  await page.goto(`${base}/status/${post.id}`, { waitUntil: 'domcontentloaded' });
+  const card = page.locator('.card-main');
+  await card.locator('.translation-text').waitFor();
+  assert.equal(await card.locator('.author .name').textContent(), post.author.name);
+  assert.equal(await card.locator('.author .handle').textContent(), handle);
+  assert.equal(await page.getByRole('link', { name: '查看原帖' }).getAttribute('href'), post.url);
+  assert.deepEqual(await card.locator('.translation-label').evaluateAll(labels => labels.map(label => [label.textContent, label.nextElementSibling.textContent])),
+    readingOrder.map((label, i) => [label, bodies[i]]));
+  assert.deepEqual(await card.locator('.media-main img').evaluateAll(images => images.map(img => {
+    const source = new URL(img.src).searchParams.get('u');
+    return source?.split('?')[0];
+  })), photos);
+
+  const png = await openPreview(page);
+  const { draws } = png;
+  const find = text => checkText(draws.find(draw => draw.text === text), text);
+  const order = [post.author.name, handle, readingOrder[0], bodies[0], readingOrder[1], bodies[1]].map(find);
+  assert.ok(order.every((draw, i) => i === 0 || draw.y > order[i - 1].y), 'Export changed the author/body reading order');
+  assert.ok(draws.some(draw => /请查看原帖/.test(draw.text)), 'Overflow should direct the reader to the source');
+
+  const { raster } = await downloadImage(page, png, false);
+  const size = Math.ceil(raster.width / 4);
+  const crop = createCanvas(size, size);
+  const ctx = crop.getContext('2d');
+  ctx.drawImage(raster, size - raster.width, 0);
+  const pixels = ctx.getImageData(0, 0, size, size);
+  assert.equal(jsQR(pixels.data, size, size, { inversionAttempts: 'attemptBoth' })?.data, post.url, 'Downloaded PNG QR has the wrong destination');
+  console.log(`共享呈现夹具：Unicode 作者、译文顺序、媒体溢出和 PNG 原帖二维码 OK (${raster.width}×${raster.height})`);
 }
 
 export async function checkMobileExportTypography(context, base, shotDir) {
@@ -186,5 +232,6 @@ export async function checkMobileExportTypography(context, base, shotDir) {
       }, shotDir && path.join(shotDir, fixture.parent ? 'wrapped-footer' : 'regular-footer'));
     }
     console.log('手机导出文字与页脚：预览、实际 PNG/JPEG、同排和换行均 OK');
+    await checkSharedPresentation(page, base);
   } finally { await page.close(); }
 }

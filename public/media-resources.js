@@ -3,12 +3,21 @@ import { LocalFailure, responseReference } from './diagnostics.js';
 export const imageProxy = (url) => `/api/img?u=${encodeURIComponent(url)}`;
 export const videoProxy = (url) => `/api/video?u=${encodeURIComponent(url)}`;
 
-const pending = new Map();
+const MEDIA_TRACE_LINK = 'X-Media-Trace-Link';
+const PROXY_PATH = /^\/api\/(?:img(?:\/[^/]+)?|video(?:\/[^/]+)?|hls|card\/[^/]+)$/;
 
-async function download(src, signal) {
+async function download(src, signal, link) {
   let response;
   try {
-    response = await fetch(src, { signal });
+    const options = { signal };
+    if (link) {
+      const target = new URL(src, document.baseURI);
+      if (target.origin === location.origin && PROXY_PATH.test(target.pathname)) {
+        options.headers = { [MEDIA_TRACE_LINK]: link };
+        options.redirect = 'error';
+      }
+    }
+    response = await fetch(src, options);
     if (!response.ok) throw new LocalFailure('server', responseReference(response));
     return { blob: await response.blob(), reference: responseReference(response) };
   } catch (error) {
@@ -18,42 +27,52 @@ async function download(src, signal) {
   }
 }
 
-// A deadline or close only releases that consumer. Neither an expired job nor
-// a settled blob is cached; the last release aborts fetch/body consumption.
-export function fetchMedia(src, { signal, timeout = 12000 } = {}) {
-  signal?.throwIfAborted();
-  let entry = pending.get(src);
-  if (!entry) {
-    const controller = new AbortController();
-    entry = { controller, users: 0, work: download(src, controller.signal) };
-    pending.set(src, entry);
-  }
-  entry.users++;
-  return new Promise((resolve, reject) => {
-    const finish = (settle, value) => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', abort);
-      if (--entry.users === 0) {
-        pending.delete(src);
-        entry.controller.abort();
-      }
-      settle(value);
-    };
-    const abort = () => finish(reject, signal.reason);
-    let finished = false;
-    const timer = setTimeout(() => finish(reject, new LocalFailure('network')), timeout);
-    signal?.addEventListener('abort', abort, { once: true });
-    entry.work.then((result) => finish(resolve, result), (error) => finish(reject, error));
-  });
+function mediaFetcher(link) {
+  // An in-flight request can only be shared within its attribution scope.
+  const pending = new Map();
+  return (src, { signal, timeout = 12000 } = {}) => {
+    signal?.throwIfAborted();
+    let entry = pending.get(src);
+    if (!entry) {
+      const controller = new AbortController();
+      entry = { controller, users: 0, work: download(src, controller.signal, link) };
+      pending.set(src, entry);
+    }
+    entry.users++;
+    return new Promise((resolve, reject) => {
+      // Only the last consumer's release aborts the download; completed or
+      // abandoned work is not cached here.
+      const finish = (settle, value) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        if (--entry.users === 0) {
+          pending.delete(src);
+          entry.controller.abort();
+        }
+        settle(value);
+      };
+      const abort = () => finish(reject, signal.reason);
+      let finished = false;
+      const timer = setTimeout(() => finish(reject, new LocalFailure('network')), timeout);
+      signal?.addEventListener('abort', abort, { once: true });
+      entry.work.then((result) => finish(resolve, result), (error) => finish(reject, error));
+    });
+  };
+}
+
+export const fetchMedia = mediaFetcher();
+
+export function mediaFetchFor(response) {
+  const link = response.headers.get(MEDIA_TRACE_LINK);
+  return link ? mediaFetcher(link) : fetchMedia;
 }
 
 // Browser Image is cancellable by clearing its src; unlike createImageBitmap,
 // it need not finish decoding a stale blob before the caller can release it.
-export async function loadExportImage(src, options) {
-  const { blob, reference } = await fetchMedia(src, options);
-  const { signal } = options;
+export async function loadExportImage(src, { signal, timeout, mediaFetch = fetchMedia }) {
+  const { blob, reference } = await mediaFetch(src, { signal, timeout });
   signal?.throwIfAborted();
   const image = new Image();
   const url = URL.createObjectURL(blob);
