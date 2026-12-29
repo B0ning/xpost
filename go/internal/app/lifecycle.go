@@ -72,14 +72,14 @@ func (s *server) StopAdmission() {
 	}
 	life.stopping = true
 	close(life.admissionClosed)
+	// Cancel the source lifetime before closing queues so a worker cannot
+	// dequeue buffered work in the gap between queue close and cancellation.
+	life.cancel()
 	for _, q := range s.updateQueues() {
 		if q != nil {
 			q.stop()
 		}
 	}
-	// Cancel active handlers immediately; waiting for them before cancellation
-	// would deadlock the drain when an accepted operation is blocked on I/O.
-	life.cancel()
 	go func() {
 		life.work.Wait()
 		close(life.done)
