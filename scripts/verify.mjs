@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const goDir = path.join(repo, 'go');
 const quick = process.argv.includes('--quick');
+const e2eOnly = process.argv.includes('--e2e-only');
 const skipE2E = String(process.env.SKIP_E2E ?? '').trim() === '1';
 const startedAt = Date.now();
 
@@ -83,33 +84,26 @@ function checkGofmt() {
   console.log(`[verify] gofmt ok (${files.length} files)`);
 }
 
-checkGofmt();
-run('go vet ./...', 'go', ['vet', './...'], { cwd: goDir });
-const govuln = spawnSync('govulncheck', ['-version'], { cwd: goDir, encoding: 'utf8' });
-if (!govuln.error && govuln.status === 0) {
-  run('govulncheck ./...', 'govulncheck', ['./...'], { cwd: goDir });
-} else {
-  console.log('[verify] govulncheck 未安装，跳过（可选：go install golang.org/x/vuln/cmd/govulncheck@latest）');
-}
-run('go test ./...', 'go', ['test', './...'], { cwd: goDir });
-
-if (!quick) {
-  run('Go race tests', 'go', [
-    'test', '-race', '-count=1',
-    './internal/app', './internal/admin', './internal/card', './internal/provider',
-    './internal/telegram', './internal/service', './internal/upstream', './internal/trace', './internal/translate',
-  ], { cwd: goDir });
-  run('Linux build', 'go', ['build', './...'], {
-    cwd: goDir,
-    env: { GOOS: 'linux', CGO_ENABLED: '0' },
-  });
+if (!e2eOnly) {
+  checkGofmt();
+  run('go vet ./...', 'go', ['vet', './...'], { cwd: goDir });
+  const govuln = spawnSync('govulncheck', ['-version'], { cwd: goDir, encoding: 'utf8' });
+  if (!govuln.error && govuln.status === 0) {
+    run('govulncheck ./...', 'govulncheck', ['./...'], { cwd: goDir });
+  } else {
+    console.log('[verify] 漏洞扫描未运行：请安装固定版本 go install golang.org/x/vuln/cmd/govulncheck@v1.3.0');
+  }
+  run('go test ./...', 'go', ['test', './...'], { cwd: goDir });
+  if (!quick) {
+    run('Go race tests', 'go', ['test', '-race', '-count=1', './internal/app', './internal/admin', './internal/card',
+      './internal/provider', './internal/telegram', './internal/service', './internal/upstream', './internal/trace',
+      './internal/translate'], { cwd: goDir });
+    run('Linux build', 'go', ['build', './...'], { cwd: goDir, env: { GOOS: 'linux', CGO_ENABLED: '0' } });
+  }
+  run('Deploy lib tests', process.execPath, ['--test', 'test/deploy-lib.test.js']);
 }
 
-run('Deploy lib tests', process.execPath, [
-  '--test', 'test/deploy-lib.test.js',
-]);
-
-if (!quick) {
+if (!quick || e2eOnly) {
   if (skipE2E) {
     console.log('[verify] SKIP_E2E=1：跳过 Browser export E2E、Browser web-review E2E 与 Browser admin-providers E2E');
   } else {
@@ -119,4 +113,4 @@ if (!quick) {
   }
 }
 
-console.log(`\n[verify] 全部检查通过（${((Date.now() - startedAt) / 1000).toFixed(1)}s）`);
+console.log(`\n[verify] 已执行的检查通过（${((Date.now() - startedAt) / 1000).toFixed(1)}s）`);

@@ -4,6 +4,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const MAX_PACKAGE_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_PACKAGE_BYTES = 64 * 1024 * 1024;
 
 /** Pending Telegram updates are dropped only when explicitly requested. */
 export function dropPendingUpdatesEnabled(env = process.env) {
@@ -69,7 +73,7 @@ export function acquireDeployLock(file, { now = Date.now() } = {}) {
 
 /** Files/directories included in a deployment archive (Go is the only runtime). */
 export function packageInclude() {
-  return ['Dockerfile', 'docker-compose.yml', 'go', 'public',
+  return ['Dockerfile', '.dockerignore', 'docker-compose.yml', 'go', 'public',
     'assets/fonts/PingFangSC-Medium.ttf', 'assets/fonts/PingFangSC-Semibold.ttf',
     'assets/fonts/NotoSansSC-Medium.ttf',
     'assets/fonts/NotoSansKR-Regular.ttf', 'assets/fonts/NotoSansArabic-Regular.ttf',
@@ -83,7 +87,8 @@ export function packageInclude() {
  * cause the archive to follow a path outside the repository.
  */
 export function collectPackageFiles(repo, include) {
-  const files = {};
+  const files = Object.create(null);
+  let size = 0;
   const repoPath = path.resolve(repo);
   const realRepo = fs.realpathSync.native(repoPath);
   const samePath = (left, right) => {
@@ -117,16 +122,22 @@ export function collectPackageFiles(repo, include) {
     if (!stat.isFile() && !stat.isDirectory()) reject(candidate, 'non-regular file');
     return stat;
   };
+  const read = (file, stat) => {
+    size += stat.size;
+    if (stat.size > MAX_PACKAGE_FILE_BYTES || size > MAX_PACKAGE_BYTES) {
+      throw new Error('部署包超出文件或总大小上限');
+    }
+    const data = fs.readFileSync(file);
+    if (data.length !== stat.size) throw new Error('部署包文件在读取期间变化');
+    files[path.relative(repoPath, file).split(path.sep).join('/')] = new Uint8Array(data);
+  };
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir)) {
       const child = path.join(dir, entry);
       const stat = checkedEntry(child);
-      if (stat.isDirectory()) {
-        walk(child);
-      } else {
-        const name = path.relative(repoPath, child).split(path.sep).join('/');
-        files[name] = new Uint8Array(fs.readFileSync(child));
-      }
+      if (!stat) throw new Error('部署包目录在读取期间变化');
+      if (stat.isDirectory()) walk(child);
+      else read(child, stat);
     }
   };
   for (const item of Array.isArray(include) ? include : []) {
@@ -136,9 +147,88 @@ export function collectPackageFiles(repo, include) {
     const stat = checkedEntry(full);
     if (!stat) continue;
     if (stat.isDirectory()) walk(full);
-    else files[path.relative(repoPath, full).split(path.sep).join('/')] = new Uint8Array(fs.readFileSync(full));
+    else read(full, stat);
   }
   return files;
+}
+
+function isRuntimeFile(filename) {
+  if (filename.startsWith('go/')) {
+    return filename.endsWith('.go') || ['go/go.mod', 'go/go.sum', 'go/cmd/xpostd/artifact-build.txt',
+      'go/internal/card/emoji.bin', 'go/internal/card/emoji-OFL.txt'].includes(filename);
+  }
+  if (filename.startsWith('public/')) return /\.(?:html|css|js|mjs|svg|png|jpe?g|webp|ico|woff2)$/.test(filename);
+  return true;
+}
+
+/** Read immutable tracked files rather than the working tree or its EOL settings. */
+export function collectCommittedPackage(repo, commit, include = packageInclude()) {
+  if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error('部署提交必须是完整的 Git SHA');
+  const git = (args, options = {}) => execFileSync('git', ['-C', repo, ...args], {
+    ...options, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+  });
+  const listing = git(['ls-tree', '-rz', '--long', commit, '--', ...include], { encoding: 'utf8', maxBuffer: 1 << 20 });
+  const records = [];
+  let total = 0;
+  for (const row of listing.split('\0').filter(Boolean)) {
+    const match = /^(100(?:644|755)) blob ([0-9a-f]{40}) +([0-9]+)\t([^\r\n]+)$/.exec(row);
+    if (!match) throw new Error('部署提交包含非普通文件');
+    const [, , oid, size, filename] = match;
+    if (!isRuntimeFile(filename)) continue;
+    const length = Number(size);
+    total += length;
+    if (length > MAX_PACKAGE_FILE_BYTES || total > MAX_PACKAGE_BYTES) throw new Error('部署包超出文件或总大小上限');
+    if (!/^[A-Za-z0-9_./-]+$/.test(filename) || filename.split('/').some(part => part === '..' || part === '.')) {
+      throw new Error('部署包文件名不符合构建规则');
+    }
+    records.push({ oid, length, filename });
+  }
+  for (const target of include) {
+    if (!records.some(record => record.filename === target || record.filename.startsWith(`${target}/`))) {
+      throw new Error(`部署提交缺少 ${target}`);
+    }
+  }
+  const input = records.map(({ oid }) => `${oid}\n`).join('');
+  const packed = git(['cat-file', '--batch'], { input, maxBuffer: MAX_PACKAGE_BYTES + (1 << 20) });
+  const files = Object.create(null);
+  let offset = 0;
+  for (const { oid, length, filename } of records) {
+    const headerEnd = packed.indexOf(0x0a, offset);
+    const start = headerEnd + 1;
+    if (headerEnd < offset || packed.toString('ascii', offset, headerEnd) !== `${oid} blob ${length}` || packed[start + length] !== 0x0a) {
+      throw new Error('读取 Git 部署内容失败');
+    }
+    offset = start + length + 1;
+    files[filename] = packed.subarray(start, offset - 1);
+  }
+  if (offset !== packed.length) throw new Error('Git 部署内容有未预期数据');
+  return files;
+}
+
+/** Bound the body before buffering it, including chunked or decompressed bodies. */
+export async function readResponseBytes(response, limit) {
+  if (!response.body) return Buffer.alloc(0);
+  if (Number(response.headers.get('content-length')) > limit) {
+    await response.body.cancel();
+    throw new Error('响应超过大小上限');
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks, size);
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel();
+        throw new Error('响应超过大小上限');
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 /** Validate the API endpoint before a bearer token is sent. */
@@ -421,23 +511,28 @@ export function createS3VolumeClient(s3, { fetchImpl = globalThis.fetch, now = (
   if (typeof fetchImpl !== 'function') throw new Error('S3 fetch implementation is required');
   const request = async (method, key, { query = {}, body = Buffer.alloc(0) } = {}) => {
     const signed = signS3Request({ s3, method, key, query, body, now: now() });
-    return fetchImpl(signed.url, {
-      method,
-      headers: signed.headers,
-      body: method === 'GET' || method === 'HEAD' ? undefined : body,
-    });
+    try {
+      return await fetchImpl(signed.url, {
+        method,
+        redirect: 'error',
+        signal: AbortSignal.timeout(30_000),
+        headers: signed.headers,
+        body: method === 'GET' || method === 'HEAD' ? undefined : body,
+      });
+    } catch {
+      throw new Error(`S3 ${method} 请求未完成`);
+    }
   };
   return {
     bucket: s3?.bucket,
     async getObject(key) {
       const response = await request('GET', key);
-      if (response.status === 404) return null;
-      if (!response.ok) throw new Error(`S3 GET ${key} -> HTTP ${response.status}`);
-      const bytes = Buffer.from(await response.arrayBuffer());
-      if (bytes.length > MAX_PROVIDER_BACKUP_BYTES) {
-        throw new Error(`S3 object ${key} exceeds ${MAX_PROVIDER_BACKUP_BYTES} bytes`);
+      if (!response.ok) {
+        if (response.body) await response.body.cancel();
+        if (response.status === 404) return null;
+        throw new Error(`S3 GET -> HTTP ${response.status}`);
       }
-      return bytes;
+      return readResponseBytes(response, MAX_PROVIDER_BACKUP_BYTES);
     },
     async putObject(key, bytes) {
       const body = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
@@ -445,7 +540,8 @@ export function createS3VolumeClient(s3, { fetchImpl = globalThis.fetch, now = (
         throw new Error(`S3 object ${key} exceeds ${MAX_PROVIDER_BACKUP_BYTES} bytes`);
       }
       const response = await request('PUT', key, { body });
-      if (!response.ok) throw new Error(`S3 PUT ${key} -> HTTP ${response.status}`);
+      if (response.body) await response.body.cancel();
+      if (!response.ok) throw new Error(`S3 PUT -> HTTP ${response.status}`);
     },
   };
 }
@@ -668,7 +764,7 @@ export function needsCurrentSourceDeploy({ onlineBuild, targetBuild, currentSour
   return !target || online !== target;
 }
 
-const DEPLOY_SUCCESS_STATUSES = new Set(['live', 'succeeded', 'success', 'completed', 'complete']);
+const DEPLOY_SUCCESS_STATUSES = new Set(['live', 'deployed', 'succeeded', 'success', 'completed', 'complete']);
 const DEPLOY_FAILURE_STATUSES = new Set(['failed', 'error', 'canceled', 'cancelled']);
 
 /**

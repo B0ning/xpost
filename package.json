@@ -11,8 +11,8 @@
   "scripts": {
     "test": "node --test test/deploy-lib.test.js",
     "deploy": "node scripts/deploy.mjs",
-    "test:e2e": "node test/export.e2e.mjs",
-    "test:all": "npm test && npm run test:e2e",
+    "test:e2e": "node scripts/verify.mjs --e2e-only",
+    "test:all": "npm run verify",
     "verify": "node scripts/verify.mjs",
     "verify:quick": "node scripts/verify.mjs --quick"
   },
