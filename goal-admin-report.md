@@ -34,7 +34,7 @@ go test -race ./internal/provider ./internal/translate ./internal/admin ./intern
 - **#193**：已限制全冷却为单个有界 recovery probe，并暴露固定计数。
 - **#219/#220/#221**：已增加 Admin operation start/finish、私有编号 UI 和 ProviderStore bootstrap/load/save 固定阶段事件。
 - **#165/#215**：已增加 2 MiB 翻译缓存字节上限、`CacheStats` 以及 hit/join 诊断字段；stale 仍由现有 revision 清理路径表示。
-- **#162**：连接复用已完成，idle pool 数值预算未单独固定。
+- **#162**：Translator 复用 HTTP client/Transport，并固定 `MaxIdleConns=16`、`MaxIdleConnsPerHost=3`、`IdleConnTimeout=30s`；取消、redirect 和 DNS/IP 策略保持。
 - #203 私有查询平台验收、#204 网页联通、部署和 issue 状态不在本工作树处理。
 
 ## 后续 checkpoint 工作树内补充
