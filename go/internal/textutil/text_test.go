@@ -148,7 +148,7 @@ func TestWrapEmpty(t *testing.T) {
 // Only the first matching URL becomes the domain: a second link to the same
 // article elsewhere in the post keeps its own text.
 func TestReplaceLinkCardURLOnlyFirstMatch(t *testing.T) {
-	text := "see https://note.com/x?a=1 and https://note.com/x again, https://other.test/y"
+	text := "see https://note.com/x?utm_source=x and https://note.com/x again, https://other.test/y"
 	got, ok := ReplaceLinkCardURL(text, "https://note.com/x", "note.com")
 	if !ok {
 		t.Fatal("no replacement")
@@ -179,33 +179,39 @@ func TestReplaceLinkCardURLCJKPunctuation(t *testing.T) {
 	}
 }
 
-// Link identity ignores query strings and scheme/host case: X appends tracking
-// parameters to the same article link.
-func TestLinkKeyIgnoresQueryAndHostCase(t *testing.T) {
-	for _, raw := range []string{
-		"https://note.com/x?a=1",
-		"https://NOTE.com/x",
-		"https://note.com/x#frag",
+func TestLinkKeyIdentity(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"https://NOTE.com/x/?sub_rt=share_pw&utm_source=x", "https://note.com/x"},
+		{"HTTPS://www.x.com/i/article/12345?s=20&t=abc", "https://www.x.com/i/article/12345"},
+		{"https://x.com/search?s=20", "https://x.com/search?s=20"},
+		{"https://note.com/x?sub_rt=identity", "https://note.com/x?sub_rt=identity"},
+		{"https://example.com/x?sub_rt=share_pw", "https://example.com/x?sub_rt=share_pw"},
+		{"https://youtube.com/watch?v=a%2Bb&utm_campaign=x&v=2#chapter", "https://youtube.com/watch?v=a%2Bb&v=2#chapter"},
+		{"https://example.com/A%2Fb?x=%26&y=a+b", "https://example.com/A%2Fb?x=%26&y=a+b"},
+		{"https://example.com/A/b?x=&x=2", "https://example.com/A/b?x=&x=2"},
+		{"http://example.com/Path?gclid=z#route", "http://example.com/Path#route"},
+		{"https://example.com/q?x=1&x=2", "https://example.com/q?x=1&x=2"},
+		{"javascript:alert(1)", ""},
+		{"https://user@example.com/x", ""},
+		{"https://example.com/bad%2", ""},
 	} {
-		if got := LinkKey(raw); got != "https://note.com/x" {
-			t.Fatalf("LinkKey(%q) = %q", raw, got)
+		if got := LinkKey(tc.raw); got != tc.want {
+			t.Errorf("LinkKey(%q) = %q; want %q", tc.raw, got, tc.want)
 		}
-	}
-	if LinkKey("javascript:alert(1)") != "" {
-		t.Fatal("non-http url accepted")
-	}
-	if LinkKey("https://note.com/x/y") == LinkKey("https://note.com/x/z") {
-		t.Fatal("different paths collapsed into one key")
 	}
 }
 
-// Scheme and path case distinguish destinations; the web linkKey mirrors this.
-func TestLinkKeyKeepsSchemeAndPathCase(t *testing.T) {
-	if LinkKey("http://note.com/X") == LinkKey("https://note.com/x") {
-		t.Fatal("scheme and path case collapsed into one key")
+func TestLinkCardPreservesDifferentResources(t *testing.T) {
+	const other = "https://example.com/a/b?v=one%2Btwo#chapter"
+	const otherQuery = "https://example.com/a%2Fb?v=one+two#chapter"
+	const original = "https://example.com/a%2Fb?v=one%2Btwo#chapter"
+	const tracking = "https://example.com/a%2Fb?utm_source=x&v=one%2Btwo#chapter"
+	text := other + "\n" + otherQuery + "\n" + tracking
+	if got, ok := StripURL(text, original); !ok || got != other+"\n"+otherQuery {
+		t.Fatalf("StripURL = %q, %v", got, ok)
 	}
-	if got := LinkKey("https://NOTE.com/x/?q=1#frag"); got != "https://note.com/x" {
-		t.Fatalf("LinkKey = %q", got)
+	if got, ok := ReplaceLinkCardURL(text, original, "example.com"); !ok || got != other+"\n"+otherQuery+"\nexample.com" {
+		t.Fatalf("ReplaceLinkCardURL = %q, %v", got, ok)
 	}
 }
 
@@ -219,7 +225,8 @@ func TestStripURL(t *testing.T) {
 	}{
 		{"standalone line", "a\n\n" + target + "\n\nb", "a\n\n\nb", true},
 		{"inline", "看这个 " + target + " 谢谢", "看这个 谢谢", true},
-		{"query difference", "a https://note.com/hibiki/n/nfa0a46d09e0b b", "a b", true},
+		{"tracking difference", "a https://note.com/hibiki/n/nfa0a46d09e0b b", "a b", true},
+		{"identity difference", "a https://note.com/hibiki/n/nfa0a46d09e0b?article=another b", "a https://note.com/hibiki/n/nfa0a46d09e0b?article=another b", false},
 		{"trailing slash", "a https://note.com/hibiki/n/nfa0a46d09e0b/ b", "a b", true},
 		{"punctuation only line", "a\nhttps://note.com/hibiki/n/nfa0a46d09e0b。\nb", "a\nb", true},
 		{"different path", "a https://note.com/other b", "a https://note.com/other b", false},
