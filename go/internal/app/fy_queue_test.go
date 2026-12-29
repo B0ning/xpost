@@ -316,6 +316,34 @@ func TestWebhookQueueFullIsolationForTextTranslation(t *testing.T) {
 	}
 }
 
+func TestWebhookRejectsTrailingAndInvalidKnownUpdates(t *testing.T) {
+	const token = "{{SECRET_webhook_contract}}"
+	tg := telegram.New(telegram.Config{Token: token}, nil)
+	metrics := &serverMetrics{}
+	s := &server{cfg: Config{TelegramToken: token}, telegram: tg, metrics: metrics,
+		updates: newManualQueue(2, metrics), fastUpdates: newManualQueue(2, metrics),
+		chosen: newManualQueue(2, metrics), guestUpdates: newManualQueue(2, metrics), fyTranslate: newManualQueue(2, metrics)}
+	post := func(raw string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/tg/webhook", strings.NewReader(raw))
+		req.Header.Set("x-telegram-bot-api-secret-token", tg.Secret())
+		rec := httptest.NewRecorder()
+		s.webhook(rec, req)
+		return rec
+	}
+	if rec := post(`{"message":{}} {}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON status = %d, want 400", rec.Code)
+	}
+	if rec := post(`{"message":null}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid known update status = %d, want 400", rec.Code)
+	}
+	if rec := post(`{"edited_message":{"message_id":1}}`); rec.Code != http.StatusOK {
+		t.Fatalf("unknown update status = %d, want 200", rec.Code)
+	}
+	if s.updates.depth() != 0 || s.fastUpdates.depth() != 0 {
+		t.Fatal("unknown update occupied a queue")
+	}
+}
+
 func TestTextTranslateConfigFromEnv(t *testing.T) {
 	t.Setenv("TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN", "")
 	t.Setenv("TELEGRAM_TEXT_TRANSLATE_WORKERS", "")

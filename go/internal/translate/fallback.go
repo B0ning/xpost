@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"xpost/internal/dependency"
 	"xpost/internal/logging"
 	"xpost/internal/provider"
 	"xpost/internal/trace"
@@ -41,6 +42,7 @@ const (
 	errClassInvalidOutput   = "invalid_output"
 	errClassInvalidResponse = "invalid_response"
 	errClassOther           = "other"
+	errClassDependencyLimit = "dependency_limit"
 )
 
 var failureClasses = []string{
@@ -54,6 +56,7 @@ var failureClasses = []string{
 	errClassInvalidOutput,
 	errClassInvalidResponse,
 	errClassOther,
+	errClassDependencyLimit,
 }
 
 // ErrAllProvidersFailed marks a translation request where every provider in
@@ -551,6 +554,14 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 		if err := ctx.Err(); err != nil {
 			return "", summary, err
 		}
+		release, gateErr := dependency.Provider.Acquire(ctx)
+		if gateErr != nil {
+			summary.lastClass = errClassDependencyLimit
+			summary.lastDetail = "dependency_limit"
+			trace.Log(ctx, "translate", "provider admission skipped dependency=%s outcome=skipped", dependency.Provider.String())
+			logging.Warn(ctx, "translate provider admission skipped", "dependency", dependency.Provider.String(), "error_class", errClassDependencyLimit)
+			return "", summary, gateErr
+		}
 		timeout := providerTimeout(entry.provider)
 		if deadline, ok := ctx.Deadline(); ok {
 			if remaining := time.Until(deadline); remaining < timeout {
@@ -558,6 +569,7 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 			}
 		}
 		if timeout <= 0 {
+			release(0)
 			return "", summary, context.DeadlineExceeded
 		}
 		e.metrics.attempts.Add(1)
@@ -565,6 +577,12 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 		started := time.Now()
 		output, err := e.t.chatProvider(attemptCtx, entry, value, explicit)
+		status := 0
+		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) {
+			status = statusErr.status
+		}
+		release(status)
 		elapsed := time.Since(started)
 		attemptErr := attemptCtx.Err()
 		cancel()
@@ -598,14 +616,10 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 
 		retryAfter, hasRetryAfter := parseRetryAfter(failure.retryAfterHeader, e.now())
 		if failure.class == errClassRateLimited {
-			// Record the rate-limit window immediately; a later successful
-			// retry clears it, while a terminal 429 keeps the cooldown.
 			e.recordFailure(entry, errClassRateLimited, retryAfter, hasRetryAfter)
 		}
 		retryable := failure.retryable
 		if entry.legacy && !failure.validation {
-			// Legacy single-provider behavior only retries rejected output,
-			// keeping existing TRANSLATE_* error/attempt semantics.
 			retryable = false
 		}
 		willRetry := retryable && attempt < maxAttempts
@@ -626,10 +640,8 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 				}
 			}
 		}
-
 		if willRetry {
-			fallbackField := fallback
-			e.traceAttempt(ctx, entry, attempt, maxAttempts, failure.class, failure.detail, elapsed, "failure", fallbackField, sanitize)
+			e.traceAttempt(ctx, entry, attempt, maxAttempts, failure.class, failure.detail, elapsed, "failure", fallback, sanitize)
 			if delay > 0 {
 				if sleepErr := e.sleep(ctx, delay); sleepErr != nil {
 					summary.lastClass = errClassCanceled
@@ -642,13 +654,9 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 			}
 			continue
 		}
-
 		fallbackField := fallback || hasNext
 		e.traceAttempt(ctx, entry, attempt, maxAttempts, failure.class, failure.detail, elapsed, "failure", fallbackField, sanitize)
-		// Output validation failures are content problems, not provider health
-		// problems: keep the provider eligible so the next request tries it
-		// immediately.
-		if failure.class != errClassRateLimited && failure.class != errClassInvalidOutput {
+		if failure.class != errClassRateLimited && failure.class != errClassInvalidOutput && failure.class != errClassDependencyLimit {
 			e.recordFailure(entry, failure.class, retryAfter, hasRetryAfter)
 		}
 		return "", summary, lastErr

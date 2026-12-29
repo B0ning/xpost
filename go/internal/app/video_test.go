@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"xpost/internal/clientip"
 	"xpost/internal/testutil"
 )
 
@@ -96,6 +97,7 @@ func TestHLSAdmissionRejectsWhenFullAndReleases(t *testing.T) {
 	srv := httptest.NewServer(New(Config{
 		StartedAt:      time.Now(),
 		AllowedHosts:   map[string]struct{}{testutil.MediaHost: {}},
+		TrustedProxies: clientip.ParseTrustedProxies("127.0.0.1/32"),
 		UpstreamClient: testutil.MediaClient(upstream, testutil.MediaHost),
 	}))
 	defer srv.Close()
@@ -108,18 +110,24 @@ func TestHLSAdmissionRejectsWhenFullAndReleases(t *testing.T) {
 	endpointURL := srv.URL + "/api/hls?u=" + target
 	results := make(chan int, videoSlots)
 	var requests sync.WaitGroup
-	for range videoSlots {
+	for i := range videoSlots {
 		requests.Add(1)
-		go func() {
+		go func(index int) {
 			defer requests.Done()
-			resp, err := client.Get(endpointURL)
+			req, _ := http.NewRequest(http.MethodGet, endpointURL, nil)
+			if index < videoSlots-1 {
+				req.Header.Set("X-Forwarded-For", "198.51.100.10")
+			} else {
+				req.Header.Set("X-Forwarded-For", "198.51.100.11")
+			}
+			resp, err := client.Do(req)
 			if err != nil {
 				results <- 0
 				return
 			}
 			resp.Body.Close()
 			results <- resp.StatusCode
-		}()
+		}(i)
 	}
 
 	timer := time.NewTimer(3 * time.Second)

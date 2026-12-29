@@ -1,21 +1,34 @@
 package app
 
-import "sync"
+import (
+	"context"
+	"sync"
+)
 
 const (
-	// Keep the historical HLS/video slot fanout intact while bounding each
-	// client below the process-wide media budget when it is larger.
-	mediaPerIPLimit   = 8
+	// Leave one process-wide slot for a different client in each route class.
+	mediaPerIPLimit   = 7
+	cardPerIPLimit    = 1
 	mediaPerIPEntries = 4096
 )
 
 type ipConcurrency struct {
 	mu     sync.Mutex
 	active map[string]int
+	limit  int
 }
 
-func newIPConcurrency() *ipConcurrency {
-	return &ipConcurrency{active: make(map[string]int)}
+type cardClientContextKey struct{}
+
+func cardClient(ctx context.Context) string {
+	if value, ok := ctx.Value(cardClientContextKey{}).(string); ok && value != "" {
+		return value
+	}
+	return "unknown"
+}
+
+func newIPConcurrency(limit int) *ipConcurrency {
+	return &ipConcurrency{active: make(map[string]int), limit: limit}
 }
 
 func (p *ipConcurrency) acquire(key string) (func(), bool) {
@@ -24,7 +37,7 @@ func (p *ipConcurrency) acquire(key string) (func(), bool) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.active[key] >= mediaPerIPLimit {
+	if p.active[key] >= p.limit {
 		return nil, false
 	}
 	if len(p.active) >= mediaPerIPEntries && p.active[key] == 0 {

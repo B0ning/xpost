@@ -251,7 +251,8 @@ func New(cfg Config) *server {
 		videoSlots:     make(chan struct{}, videoSlots),
 		mediaPolicy:    mediaPolicy,
 		decodeBudget:   cfg.DecodeBudget,
-		mediaFair:      newIPConcurrency(),
+		mediaFair:      newIPConcurrency(mediaPerIPLimit),
+		cardFair:       newIPConcurrency(cardPerIPLimit),
 	}
 	if cfg.TelegramToken != "" {
 		tg := telegram.New(telegram.Config{
@@ -378,6 +379,7 @@ type server struct {
 	mediaPolicy    mediahttp.Policy
 	decodeBudget   *imageutil.Budget
 	mediaFair      *ipConcurrency
+	cardFair       *ipConcurrency
 	rejectionLogs  rejectionSampler
 
 	// cardFullTimeoutOverride shortens the Full parse budget in tests.
@@ -426,10 +428,11 @@ type failureEntry struct {
 }
 
 type cardCall struct {
-	done   chan struct{}
-	cancel context.CancelFunc
-	entry  *cardEntry
-	err    error
+	done        chan struct{}
+	cancel      context.CancelFunc
+	releaseFair func()
+	entry       *cardEntry
+	err         error
 }
 
 type coverEntry struct {
@@ -907,12 +910,7 @@ func (s *server) cardGet(w http.ResponseWriter, r *http.Request) {
 		policy = requestCardPolicy(r)
 	}
 	ctx := s.cfg.Traces.Track(r.Context())
-	fairRelease, fairOK := s.mediaFair.acquire(s.clientIP(r))
-	if !fairOK {
-		writeError(w, http.StatusServiceUnavailable, "BUSY", "媒体队列已满，请稍后重试")
-		return
-	}
-	defer fairRelease()
+	ctx = context.WithValue(ctx, cardClientContextKey{}, s.clientIP(r))
 	entry, err := s.ensureCard(ctx, id, view, policy, root)
 	if err != nil {
 		writeCardError(w, err)
@@ -1005,13 +1003,20 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 			return nil, waitCtx.Err()
 		}
 	}
+	fairRelease, fairOK := s.cardFair.acquire(cardClient(parent))
+	if !fairOK {
+		s.cardMu.Unlock()
+		return nil, errCardBusy
+	}
 	if !s.tryAdmission(s.cardAdmission) {
+		fairRelease()
 		s.cardMu.Unlock()
 		return nil, errCardBusy
 	}
 	work, finished, accepted := s.admitBackground(parent)
 	if !accepted {
 		s.releaseAdmission(s.cardAdmission)
+		fairRelease()
 		s.cardMu.Unlock()
 		return nil, errCardBusy
 	}
@@ -1019,7 +1024,7 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 	// overall deadline can still stop stale work.
 	opCtx, opCancel := workctx.WithTimeout(work, s.cardTimeout())
 	opCtx = logging.WithOperationID(opCtx, newHTTPID())
-	call := &cardCall{done: make(chan struct{}), cancel: opCancel}
+	call := &cardCall{done: make(chan struct{}), cancel: opCancel, releaseFair: fairRelease}
 	s.flights[key] = call
 	s.cardMu.Unlock()
 	cardEvent(opCtx, "cache", "miss", "", 0)
@@ -1029,6 +1034,12 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 		defer finished()
 		defer opCancel()
 		defer s.releaseAdmission(s.cardAdmission)
+		defer func() {
+			if call.releaseFair != nil {
+				call.releaseFair()
+				call.releaseFair = nil
+			}
+		}()
 		start := time.Now()
 		if err := s.acquireCardSlot(opCtx); err != nil {
 			s.metrics.cardsFailed.Add(1)
@@ -1417,8 +1428,8 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid webhook secret")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil {
+	body, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+	if err != nil || len(body) > 1<<20 {
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid body")
 		return
 	}
@@ -1427,6 +1438,22 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 	decoder.UseNumber()
 	if err := decoder.Decode(&update); err != nil {
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid json")
+		return
+	}
+	if extra := decoder.Decode(new(any)); extra != io.EOF {
+		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "trailing json")
+		return
+	}
+	kind, valid := webhookUpdateKind(update)
+	if !valid {
+		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid update")
+		return
+	}
+	if kind == "unknown" {
+		markHTTPOutcome(w, "ignored")
+		w.Header().Set("content-type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
 		return
 	}
 	queue := s.queueFor(update)
@@ -1439,6 +1466,15 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("content-type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
+}
+
+func webhookUpdateKind(update map[string]any) (string, bool) {
+	kind := updateKind(update)
+	if kind == "unknown" {
+		return kind, true
+	}
+	value, ok := update[kind].(map[string]any)
+	return kind, ok && value != nil
 }
 
 // updateHandler is the slice of the Telegram handler the webhook needs. Keeping
