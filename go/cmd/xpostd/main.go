@@ -74,15 +74,23 @@ func run() int {
 	case err := <-ready:
 		if !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("HTTP server stopped unexpectedly", "event", "process.exit", "outcome", "failed")
+			// A failed listener cannot serve new work. Cancel application I/O
+			// before returning to main.
+			exitCtx, cancel := context.WithCancel(context.Background())
+			cancel()
+			_ = handler.Shutdown(exitCtx)
 			return 1
 		}
-		return 0
 	case <-ctx.Done():
 	}
 	logger.Info("Shutdown requested", "event", "process.shutdown.start", "outcome", "started")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := server.Shutdown(shutdownCtx); err != nil {
+	handler.StopAdmission()
+	httpDone := make(chan error, 1)
+	go func() { httpDone <- server.Shutdown(shutdownCtx) }()
+	appErr := handler.Shutdown(shutdownCtx)
+	if err := errors.Join(appErr, <-httpDone); err != nil {
 		logger.Error("Shutdown incomplete", "event", "process.shutdown.finish", "outcome", "timeout")
 		return 1
 	}

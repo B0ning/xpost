@@ -208,10 +208,10 @@ func (h *Handler) classifyGuestMessage(ctx context.Context, message map[string]a
 	return plan
 }
 
-func (h *Handler) handleGuestUpdate(ctx context.Context, raw, message map[string]any) error {
+func (h *Handler) handleGuestUpdate(ctx context.Context, message map[string]any) error {
 	queryID := strings.TrimSpace(text(message["guest_query_id"]))
 	if queryID == "" || isBotMessage(message) {
-		return nil
+		return ErrUpdateIgnored
 	}
 	keys := guestTriggerKeys(message, queryID)
 	acquired := make([]string, 0, len(keys))
@@ -221,7 +221,7 @@ func (h *Handler) handleGuestUpdate(ctx context.Context, raw, message map[string
 				h.end(prior, true)
 			}
 			logging.Debug(ctx, "guest trigger suppressed")
-			return nil
+			return ErrUpdateReplay
 		}
 		acquired = append(acquired, key)
 	}
@@ -236,9 +236,9 @@ func (h *Handler) handleGuestUpdate(ctx context.Context, raw, message map[string
 	case guestReject:
 		return h.rejectGuestMessage(ctx, plan, queryID)
 	case guestParse:
-		return h.handleGuestParse(ctx, raw, plan, queryID)
+		return h.handleGuestParse(ctx, message, plan, queryID)
 	default:
-		return nil
+		return ErrUpdateIgnored
 	}
 }
 
@@ -255,7 +255,7 @@ func (h *Handler) rejectGuestMessage(ctx context.Context, plan guestPlan, queryI
 	return nil
 }
 
-func (h *Handler) handleGuestParse(ctx context.Context, raw map[string]any, plan guestPlan, queryID string) error {
+func (h *Handler) handleGuestParse(ctx context.Context, message map[string]any, plan guestPlan, queryID string) error {
 	inlineMessageID, err := h.answerGuestQuery(ctx, queryID, guestPlaceholderResult())
 	if err != nil {
 		logging.Warn(ctx, "guest answer failed", "outcome", botOutcome(0, nil, err))
@@ -266,7 +266,7 @@ func (h *Handler) handleGuestParse(ctx context.Context, raw map[string]any, plan
 		return nil
 	}
 	traceCtx, _ := h.ensureTrace(ctx)
-	logUpdateDetail(traceCtx, raw)
+	logUpdateDetail(traceCtx, UpdateGuestMessage, message)
 	return h.deliver(traceCtx, deliveryTarget{
 		inlineMessageID: inlineMessageID,
 		kind:            plan.link.kind,

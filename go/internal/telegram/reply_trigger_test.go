@@ -204,7 +204,10 @@ func TestSupportedXLinkParsing(t *testing.T) {
 		{"https://x.com/alice/status/abc", false, "", "", ""},
 		{"https://x.com/alice/status/123456/extra", false, "", "", ""},
 		{"https://x.com/i/article/1234", false, "", "", ""},
-		{"https://x.com/i/web/status/123456", false, "", "", ""},
+		{"https://x.com/i/web/status/123456/video/1?s=20#share", true, "status", "123456", "https://x.com/i/web/status/123456"},
+		{"https://x.com/alice/status/123456/photo/0", false, "", "", ""},
+		{"/alice/status/123456", false, "", "", ""},
+		{"123456", false, "", "", ""},
 		{"https://x.com/alice/article/123456", false, "", "", ""},
 		{"https://x.com/redirect?u=https://x.com/alice/status/123456", false, "", "", ""},
 		{"https://x.com/@alice/status/123456", false, "", "", ""},
@@ -240,7 +243,7 @@ func TestExtractSupportedXLinksFromEntitiesAndText(t *testing.T) {
 		}
 	})
 	t.Run("duplicate normalized links dedupe", func(t *testing.T) {
-		text := "https://x.com/alice/status/123456 https://twitter.com/alice/status/123456?s=20"
+		text := "https://x.com/alice/status/123456 https://twitter.com/i/web/status/123456/photo/1?s=20"
 		links := extractSupportedXLinks(text, nil)
 		if len(links) != 1 {
 			t.Fatalf("duplicate links = %#v, want one", links)
@@ -253,10 +256,26 @@ func TestExtractSupportedXLinksFromEntitiesAndText(t *testing.T) {
 			t.Fatalf("links = %#v, want two", links)
 		}
 	})
-	t.Run("unsupported link is ignored", func(t *testing.T) {
-		text := "https://example.com/alice/status/123456"
-		if links := extractSupportedXLinks(text, nil); len(links) != 0 {
-			t.Fatalf("links = %#v, want none", links)
+	t.Run("bare host with explicit port", func(t *testing.T) {
+		text := "看看（x.com:443/i/status/123456/photo/1?s=20）"
+		links := extractSupportedXLinks(text, nil)
+		if len(links) != 1 || links[0].link != "https://x.com:443/i/status/123456" {
+			t.Fatalf("links = %#v, want one normalized link", links)
+		}
+	})
+	t.Run("unsupported or embedded links are ignored", func(t *testing.T) {
+		for _, text := range []string{
+			"https://example.com/alice/status/123456",
+			"https://example.com/?next=https://x.com/alice/status/123456",
+			"prefixhttps://x.com/alice/status/123456",
+			"https://x.com/alice/status/123456(extra)",
+			"x.com:444/status/123456",
+			"/alice/status/123456",
+			"123456",
+		} {
+			if links := extractSupportedXLinks(text, nil); len(links) != 0 {
+				t.Errorf("extract %q = %#v, want none", text, links)
+			}
 		}
 	})
 }
@@ -443,7 +462,7 @@ func TestReplyTriggerGetMeCachingAndOverride(t *testing.T) {
 
 func TestReplyTriggerParsesStatusAndTranslation(t *testing.T) {
 	env := newReplyTestEnv(t)
-	const link = "https://www.x.com/alice/status/123456?s=20&t=abc"
+	const link = "https://www.x.com/alice/status/123456/photo/1?s=20&t=abc#media"
 	targetText := "😀 " + link
 	target := replyTarget("1001", "-1001", targetText)
 	target["entities"] = []any{entitySpan(targetText, link, "url")}
@@ -525,7 +544,7 @@ func TestReplyTriggerArticleTarget(t *testing.T) {
 	handler, fake, _ := newArticleHandler(t,
 		`<a href="https://x.com/alice/status/2129747980282737127">the post</a>`)
 	handler.cfg.BotUsername = replyTestBotUsername
-	const link = "https://x.com/i/article/" + testArticleID
+	const link = "https://x.com/I/ARTICLE/" + testArticleID + "?source=share"
 	target := replyTarget("1001", "-1001", link)
 	target["entities"] = []any{entitySpan(link, link, "url")}
 	trigger := groupMentionMessage("2001", "-1001", "@xpost_bot", replyTestBotUsername)

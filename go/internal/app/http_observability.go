@@ -261,11 +261,9 @@ func (s *server) queueBackgroundFull(parent context.Context, id string, view mod
 		s.skipBackgroundFull(parent, outcome, code)
 		return
 	}
-	go func() {
+	accepted := s.RunBackground(parent, func(work context.Context) {
 		defer s.warming.release(id)
-		// Preserve the initiating request and trace after the response, but
-		// give the detached work its own operation identity and deadline.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), backgroundFullTimeout)
+		ctx, cancel := context.WithTimeout(work, backgroundFullTimeout)
 		defer cancel()
 		ctx = logging.WithOperationID(dependency.Background(ctx), op)
 		started := time.Now()
@@ -288,5 +286,9 @@ func (s *server) queueBackgroundFull(parent context.Context, id string, view mod
 		logging.Emit(ctx, level, "background full finished", logging.Event{
 			Name: "parse_enrichment", Stage: "background_full", Outcome: outcome, ErrorCode: code, Duration: elapsed,
 		}, slog.String("trace_retention", trace.Retention(ctx)))
-	}()
+	})
+	if !accepted {
+		s.warming.release(id)
+		s.skipBackgroundFull(parent, "skipped", "SHUTTING_DOWN")
+	}
 }

@@ -115,8 +115,9 @@ type Config struct {
 	PublicBase            string
 	TelegramToken         string
 	TelegramBotUsername   string
-	TelegramGuestDisabled bool
-	WebhookManaged        bool
+	TelegramGuestDisabled                bool
+	TelegramPrivateAutoTranslateDisabled bool
+	WebhookManaged                       bool
 	Traces                *trace.Store
 	// Inline `fy` text translation limits and dedicated worker pool. Zero
 	// values fall back to the production defaults in New.
@@ -183,7 +184,8 @@ func ConfigFromEnv() Config {
 		PublicBase:                    env("PUBLIC_ASSET_BASE", env("TELEGRAM_PUBLIC_BASE", "http://127.0.0.1:"+port)),
 		TelegramToken:                 strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
 		TelegramBotUsername:           strings.TrimSpace(os.Getenv("TELEGRAM_BOT_USERNAME")),
-		TelegramGuestDisabled:         telegramGuestQueriesDisabled(),
+		TelegramGuestDisabled:                disabledEnv("TELEGRAM_GUEST_QUERIES"),
+		TelegramPrivateAutoTranslateDisabled: disabledEnv("TELEGRAM_PRIVATE_AUTO_TRANSLATE"),
 		TrustedProxies:                clientip.ParseTrustedProxies(os.Getenv("TRUSTED_PROXIES")),
 		WebhookManaged:                truthy(os.Getenv("TELEGRAM_WEBHOOK_MANAGED")),
 		TelegramTextTranslatePerMin:   intEnv("TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN", 6),
@@ -196,7 +198,8 @@ func ConfigFromEnv() Config {
 	}
 }
 
-func New(cfg Config) http.Handler {
+// New constructs the HTTP handler and its application lifecycle.
+func New(cfg Config) *server {
 	if cfg.StartedAt.IsZero() {
 		cfg.StartedAt = time.Now()
 	}
@@ -248,34 +251,40 @@ func New(cfg Config) http.Handler {
 	if cfg.TelegramTextTranslateQueueLen <= 0 {
 		cfg.TelegramTextTranslateQueueLen = fyTranslateQueueLen
 	}
-	tg := telegram.New(telegram.Config{
-		Token: cfg.TelegramToken, PublicBase: cfg.PublicBase, BotUsername: cfg.TelegramBotUsername,
-		Traces: cfg.Traces, TextTranslatePerMin: cfg.TelegramTextTranslatePerMin,
-		DisableGuestQueries: cfg.TelegramGuestDisabled,
-		InlineReassertDelay: 2 * time.Second,
-	}, cfg.Tweets)
 	cfg.Build = sanitizeBuild(cfg.Build)
 	s := &server{
 		cfg: cfg, translator: cfg.Translator, cards: map[string]*cardEntry{}, flights: map[string]*cardCall{},
 		linkPanels: map[string]*cardEntry{}, covers: map[string]coverEntry{},
 		readLimit: newReadLimiter(60, 120),
-		fails:     map[string]failureEntry{}, telegram: tg, metrics: &serverMetrics{},
+		fails:     map[string]failureEntry{}, metrics: &serverMetrics{}, life: newLifecycle(),
 		cardSlots:      make(chan struct{}, cardSlots),
 		parseAdmission: make(chan struct{}, parseAdmissionSlots),
 		cardAdmission:  make(chan struct{}, cardAdmissionSlots),
 		imageSlots:     make(chan struct{}, imageSlots),
 		videoSlots:     make(chan struct{}, videoSlots),
 	}
-	s.updates = newUpdateQueue(tg, s.metrics, updateWorkers, updateQueueLen)
-	s.fastUpdates = newUpdateQueue(tg, s.metrics, fastUpdateWorkers, fastUpdateQueueLen)
-	s.chosen = newUpdateQueue(tg, s.metrics, chosenWorkers, chosenQueueLen)
-	s.guestUpdates = newUpdateQueue(tg, s.metrics, guestWorkers, guestQueueLen)
-	s.fyTranslate = newUpdateQueue(tg, s.metrics, cfg.TelegramTextTranslateWorkers, cfg.TelegramTextTranslateQueueLen)
-	if cfg.TelegramGuestDisabled {
+	if cfg.TelegramToken != "" {
+		tg := telegram.New(telegram.Config{
+			Token: cfg.TelegramToken, PublicBase: cfg.PublicBase, BotUsername: cfg.TelegramBotUsername,
+			Traces: cfg.Traces, TextTranslatePerMin: cfg.TelegramTextTranslatePerMin,
+			DisableGuestQueries: cfg.TelegramGuestDisabled, DisablePrivateAutoTranslate: cfg.TelegramPrivateAutoTranslateDisabled,
+			InlineReassertDelay: 2 * time.Second, RunBackground: s.RunBackground,
+			Invalidate: s.invalidateTweet, CardVersion: s.cardVersion,
+		}, cfg.Tweets)
+		s.telegram = tg
+		s.updates = newUpdateQueue(s.life, laneMessage, tg, s.metrics, updateWorkers, updateQueueLen)
+		s.fastUpdates = newUpdateQueue(s.life, laneFast, tg, s.metrics, fastUpdateWorkers, fastUpdateQueueLen)
+		s.chosen = newUpdateQueue(s.life, laneChosen, tg, s.metrics, chosenWorkers, chosenQueueLen)
+		if !cfg.TelegramGuestDisabled {
+			s.guestUpdates = newUpdateQueue(s.life, laneGuest, tg, s.metrics, guestWorkers, guestQueueLen)
+		}
+		s.fyTranslate = newUpdateQueue(s.life, laneFY, tg, s.metrics, cfg.TelegramTextTranslateWorkers, cfg.TelegramTextTranslateQueueLen)
+	}
+	if cfg.TelegramGuestDisabled || s.telegram == nil {
 		s.setGuestStatus("disabled")
 	}
-	if cfg.TelegramToken != "" && cfg.PublicBase != "" {
-		go s.configureTelegram(tg)
+	if s.telegram != nil && cfg.PublicBase != "" {
+		s.RunBackground(context.Background(), s.monitorTelegram)
 	} else {
 		s.setWebhookStatus("disabled")
 	}
@@ -310,7 +319,7 @@ func New(cfg Config) http.Handler {
 	})
 	observedAdmin := s.observeHTTP("admin", "/admin/api/*", adminHandler.ServeHTTP)
 	mux.HandleFunc("/", s.static)
-	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/admin/providers", "/admin/providers/":
 			s.adminProvidersPage(w, r)
@@ -330,7 +339,7 @@ func New(cfg Config) http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
-	return root
+	return s
 }
 
 func translateChainTester(store provider.ProviderStore) admin.ChainTester {
@@ -358,6 +367,8 @@ func translateChainTester(store provider.ProviderStore) admin.ChainTester {
 }
 
 type server struct {
+	http.Handler
+	life *lifecycle
 	cfg            Config
 	translator     *translate.Translator
 	cardMu         sync.Mutex
@@ -579,8 +590,8 @@ func (s *server) getGuestState() (string, string) {
 	return status, s.guestReason
 }
 
-func (s *server) configureTelegram(tg *telegram.Handler) {
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+func (s *server) configureTelegram(parent context.Context, tg *telegram.Handler) {
+	ctx, cancel := context.WithTimeout(parent, 25*time.Second)
 	defer cancel()
 	if !s.cfg.WebhookManaged {
 		if err := tg.SetWebhook(ctx, strings.TrimRight(s.cfg.PublicBase, "/")+"/tg/webhook"); err != nil {
@@ -1226,6 +1237,12 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 		s.cardMu.Unlock()
 		return nil, errCardBusy
 	}
+	work, finished, accepted := s.admitBackground(parent)
+	if !accepted {
+		s.releaseAdmission(s.cardAdmission)
+		s.cardMu.Unlock()
+		return nil, errCardBusy
+	}
 	// The shared flight survives the caller, but refresh, shutdown and the
 	// overall deadline can still stop stale work.
 	opCtx, opCancel := context.WithTimeout(work, s.cardTimeout())
@@ -1233,14 +1250,11 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 	call := &cardCall{done: make(chan struct{}), cancel: opCancel}
 	s.flights[key] = call
 	s.cardMu.Unlock()
-
-	// The shared flight is detached from the first caller's cancellation so
-	// other waiters can still receive the card. It stays bounded by the total
-	// card deadline and releases its slot without that caller.
-	opCtx, opCancel := context.WithTimeout(context.WithoutCancel(parent), s.cardTimeout())
+	cardEvent(opCtx, "cache", "miss", "", 0)
 	callerCtx, callerCancel := context.WithTimeout(parent, s.cardTimeout())
 	defer callerCancel()
 	go func() {
+		defer finished()
 		defer opCancel()
 		defer s.releaseAdmission(s.cardAdmission)
 		start := time.Now()
@@ -2176,8 +2190,8 @@ func defaultImageHosts() map[string]struct{} {
 	return hosts
 }
 
-func telegramGuestQueriesDisabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("TELEGRAM_GUEST_QUERIES"))) {
+func disabledEnv(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
 	case "0", "false", "off", "no":
 		return true
 	default:

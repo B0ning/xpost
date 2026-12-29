@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,22 @@ import (
 	"xpost/internal/upstream"
 )
 
+func TestTweetAPIRejectsInvalidTargets(t *testing.T) {
+	h := New(Config{Tweets: service.New(service.Config{})})
+	for _, input := range []string{
+		"https://example.test/alice/status/12345",
+		"https://x.com/alice/status/12345extra",
+		"https://x.com/?next=https://x.com/alice/status/12345",
+		"/i/article/123456789012345678901",
+	} {
+		w := httptest.NewRecorder()
+		target := "/api/tweet?quick=1&url=" + url.QueryEscape(input)
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":"INVALID_URL"`) {
+			t.Errorf("url=%q: HTTP %d: %s", input, w.Code, w.Body)
+		}
+	}
+}
 func TestHTTPParseAndOGDistinguishUpstreamOutcomes(t *testing.T) {
 	for _, tc := range []struct {
 		name, code, outcome string

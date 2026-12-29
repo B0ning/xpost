@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,12 +13,7 @@ import (
 	"xpost/internal/trace"
 	"xpost/internal/translate"
 	"xpost/internal/upstream"
-)
-
-var (
-	statusPattern  = regexp.MustCompile(`/status/(\d+)`)
-	articlePattern = regexp.MustCompile(`/i/article/(\d{5,})`)
-	digitsPattern  = regexp.MustCompile(`^\d{5,}$`)
+	"xpost/internal/xlink"
 )
 
 type Config struct {
@@ -162,11 +156,11 @@ func New(cfg Config) *Service {
 	}
 }
 
-// Resolve accepts a status URL, an article URL, or a bare numeric status id.
+// Resolve accepts an X URL, a local result path, or a bare numeric status ID.
 func (s *Service) Resolve(ctx context.Context, raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if match := statusPattern.FindStringSubmatch(raw); len(match) == 2 {
-		return strings.Clone(match[1]), nil
+	target, ok := xlink.Parse(raw)
+	if !ok {
+		return "", ErrInvalidURL
 	}
 	return s.ResolveTarget(ctx, target)
 }
@@ -174,13 +168,10 @@ func (s *Service) Resolve(ctx context.Context, raw string) (string, error) {
 // ResolveTarget resolves a previously validated target. This lets callers
 // attach diagnostic context before the first outbound article lookup.
 func (s *Service) ResolveTarget(ctx context.Context, target xlink.Target) (string, error) {
-	if digitsPattern.MatchString(raw) {
-		return raw, nil
+	if target.Kind == xlink.Article {
+		return s.resolveArticle(ctx, target.ID)
 	}
-	if match := articlePattern.FindStringSubmatch(raw); len(match) == 2 {
-		return s.resolveArticle(ctx, strings.Clone(match[1]))
-	}
-	return "", ErrInvalidURL
+	return target.ID, nil
 }
 
 // Base returns a caller-owned version of the normalized status.
