@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"xpost/internal/clientip"
 	"xpost/internal/logging"
 	"xpost/internal/provider"
 )
@@ -323,23 +324,21 @@ func (h *Handler) originAllowed(origin string, r *http.Request) bool {
 }
 
 func (h *Handler) requestScheme(r *http.Request) string {
-	if forwarded := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); forwarded != "" {
-		forwarded = strings.ToLower(forwarded)
-		if forwarded == "http" || forwarded == "https" {
-			return forwarded
-		}
-	}
 	if r.TLS != nil {
 		return "https"
 	}
-	if h.publicOrigin != "" {
-		for _, scheme := range []string{h.publicScheme, "https", "http"} {
-			if scheme == "" {
-				continue
-			}
-			if requestOrigin, ok := canonicalOrigin(scheme, r.Host); ok && requestOrigin == h.publicOrigin {
-				return h.publicScheme
-			}
+	if !clientip.TrustedPeer(r, h.cfg.TrustedProxies) {
+		return "http"
+	}
+	values := r.Header.Values("X-Forwarded-Proto")
+	if len(values) > 0 {
+		value := values[len(values)-1]
+		if index := strings.LastIndexByte(value, ','); index >= 0 {
+			value = value[index+1:]
+		}
+		value = strings.ToLower(strings.TrimSpace(value))
+		if value == "http" || value == "https" {
+			return value
 		}
 	}
 	return "http"
@@ -496,13 +495,7 @@ func (h *Handler) createSession(now time.Time) (string, string, error) {
 }
 
 func (h *Handler) secureCookie(r *http.Request) bool {
-	if r.TLS != nil {
-		return true
-	}
-	if forwarded := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])); forwarded == "https" {
-		return true
-	}
-	return h.publicScheme == "https"
+	return h.publicScheme == "https" || h.requestScheme(r) == "https"
 }
 
 func (h *Handler) setCookie(w http.ResponseWriter, r *http.Request, name, value string, maxAge int) {

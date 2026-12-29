@@ -160,7 +160,7 @@ func (s redactor) attr(a slog.Attr) slog.Attr {
 	// Correlation is server-owned, not an arbitrary attr from a caller.
 	key := strings.ToLower(a.Key)
 	switch key {
-	case "trace_id", "request_id", "operation_id":
+	case "trace_id", "request_id", "operation_id", "parent_trace_id":
 		return slog.Attr{}
 	}
 	value := a.Value.Resolve()
@@ -169,7 +169,7 @@ func (s redactor) attr(a slog.Attr) slog.Attr {
 	}
 	switch key {
 	case "authorization", "proxy-authorization", "cookie", "set-cookie", "password", "credentials", "secret", "token", "key", "api_key", "apikey", "x-api-key",
-		"x-trace-continuation", "x-telegram-bot-api-secret-token", "url", "query", "raw_query", "body", "request_body", "response_body", "payload", "headers",
+		"x-trace-continuation", "x-media-trace-link", "x-telegram-bot-api-secret-token", "url", "query", "raw_query", "body", "request_body", "response_body", "payload", "headers",
 		"text", "comment", "source_text", "translated_text":
 		return slog.String(a.Key, redacted)
 	case "err", "error":

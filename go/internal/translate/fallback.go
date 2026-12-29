@@ -262,7 +262,7 @@ func defaultJitter(max time.Duration) time.Duration {
 
 func (e *providerEngine) syncRevision(revision uint64) {
 	e.mu.Lock()
-	if revision != e.revision {
+	if revision > e.revision {
 		e.revision = revision
 		e.cooldowns = make(map[string]cooldownEntry)
 	}
@@ -298,17 +298,22 @@ func (e *providerEngine) order(entries []chainCandidate) []chainCandidate {
 	return append(healthy, cooling...)
 }
 
-func (e *providerEngine) recordSuccess(providerID string) {
+func (e *providerEngine) recordSuccess(entry chainCandidate) {
 	e.mu.Lock()
-	delete(e.cooldowns, providerID)
+	if entry.providerRevision == e.revision {
+		delete(e.cooldowns, entry.provider.ID)
+	}
 	e.mu.Unlock()
 }
 
-func (e *providerEngine) recordFailure(providerID, class string, retryAfter time.Duration, hasRetryAfter bool) {
+func (e *providerEngine) recordFailure(entry chainCandidate, class string, retryAfter time.Duration, hasRetryAfter bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if entry.providerRevision != e.revision {
+		return
+	}
 	now := e.now()
-	state := e.cooldowns[providerID]
+	state := e.cooldowns[entry.provider.ID]
 	state.failures++
 	cooldown := defaultCooldown
 	switch class {
@@ -322,7 +327,7 @@ func (e *providerEngine) recordFailure(providerID, class string, retryAfter time
 		cooldown = defaultCooldown
 	}
 	state.until = now.Add(cooldown)
-	e.cooldowns[providerID] = state
+	e.cooldowns[entry.provider.ID] = state
 }
 
 func (e *providerEngine) cooldownUntil(providerID string) (time.Time, bool) {
@@ -544,7 +549,7 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 		cancel()
 		if err == nil {
 			e.metrics.successes.Add(1)
-			e.recordSuccess(entry.provider.ID)
+			e.recordSuccess(entry)
 			summary.lastClass = errClassNone
 			summary.lastDetail = ""
 			e.traceAttempt(ctx, entry, attempt, maxAttempts, errClassNone, "", elapsed, "success", fallback, sanitize)
@@ -574,7 +579,7 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 		if failure.class == errClassRateLimited {
 			// Record the rate-limit window immediately; a later successful
 			// retry clears it, while a terminal 429 keeps the cooldown.
-			e.recordFailure(entry.provider.ID, errClassRateLimited, retryAfter, hasRetryAfter)
+			e.recordFailure(entry, errClassRateLimited, retryAfter, hasRetryAfter)
 		}
 		retryable := failure.retryable
 		if entry.legacy && !failure.validation {
@@ -623,7 +628,7 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 		// problems: keep the provider eligible so the next request tries it
 		// immediately.
 		if failure.class != errClassRateLimited && failure.class != errClassInvalidOutput {
-			e.recordFailure(entry.provider.ID, failure.class, retryAfter, hasRetryAfter)
+			e.recordFailure(entry, failure.class, retryAfter, hasRetryAfter)
 		}
 		return "", summary, lastErr
 	}

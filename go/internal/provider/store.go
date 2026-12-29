@@ -369,7 +369,10 @@ func (s *FileStore) Save(ctx context.Context, input ConfigInput, expectedRevisio
 		return nil, fmt.Errorf("%w: current revision is %d", ErrRevisionConflict, current.revision)
 	}
 	now := s.now().UTC()
-	cfg := mergeInput(current.cfg, input, now)
+	cfg, err := mergeInput(current.cfg, input, now)
+	if err != nil {
+		return nil, err
+	}
 	NormalizeConfig(&cfg, now)
 	validateOpts := ValidateOptions{AllowPrivateBase: s.allowPrivate}
 	if err := ValidateConfig(cfg, validateOpts); err != nil {
@@ -397,13 +400,14 @@ func (s *FileStore) Save(ctx context.Context, input ConfigInput, expectedRevisio
 	return snapshot, nil
 }
 
-func mergeInput(current Config, input ConfigInput, now time.Time) Config {
+func mergeInput(current Config, input ConfigInput, now time.Time) (Config, error) {
 	existing := make(map[string]Provider, len(current.Providers))
 	for _, p := range current.Providers {
 		existing[p.ID] = p
 	}
 	providers := make([]Provider, 0, len(input.Providers))
-	for _, in := range input.Providers {
+	var problems []string
+	for index, in := range input.Providers {
 		id := strings.TrimSpace(in.ID)
 		p := Provider{
 			ID:          id,
@@ -417,9 +421,11 @@ func mergeInput(current Config, input ConfigInput, now time.Time) Config {
 		}
 		if old, ok := existing[id]; ok {
 			p.CreatedAt = old.CreatedAt
-			p.APIKey = old.APIKey
-			if in.APIKey != nil {
-				p.APIKey = strings.TrimSpace(*in.APIKey)
+			key, err := ResolveAPIKey(old, p.BaseURL, in.APIKey)
+			if err != nil {
+				problems = append(problems, fmt.Sprintf("providers[%d].api_key: %s", index, err))
+			} else {
+				p.APIKey = key
 			}
 		} else {
 			p.CreatedAt = now
@@ -441,7 +447,10 @@ func mergeInput(current Config, input ConfigInput, now time.Time) Config {
 			ProviderIDs: ids,
 		}
 	}
-	return Config{SchemaVersion: SchemaVersion, Providers: providers, Groups: groups}
+	if len(problems) > 0 {
+		return Config{}, &ValidationError{Problems: problems}
+	}
+	return Config{SchemaVersion: SchemaVersion, Providers: providers, Groups: groups}, nil
 }
 
 func configToInput(cfg Config) ConfigInput {
