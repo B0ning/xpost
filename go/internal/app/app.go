@@ -27,6 +27,7 @@ import (
 	"xpost/internal/admin"
 	"xpost/internal/card"
 	"xpost/internal/clientip"
+	"xpost/internal/imageutil"
 	"xpost/internal/logging"
 	"xpost/internal/mediahttp"
 	"xpost/internal/model"
@@ -97,6 +98,7 @@ type Config struct {
 	Translator                           *translate.Translator
 	Providers                            provider.ProviderStore
 	Cards                                *card.Renderer
+	DecodeBudget                         *imageutil.Budget
 	CardTimeout                          time.Duration
 	PublicBase                           string
 	TelegramToken                        string
@@ -163,7 +165,9 @@ func ConfigFromEnv() Config {
 			FallbackFiles:    fallbackFonts(),
 			AllowedHosts:     hosts,
 			FetchConcurrency: 4,
+			DecodeBudget:     imageutil.NewBudget(256 << 20),
 		}),
+		DecodeBudget:                         imageutil.NewBudget(256 << 20),
 		CardTimeout:                          durationEnv("CARD_TIMEOUT_MS", defaultCardTimeout),
 		PublicBase:                           env("PUBLIC_ASSET_BASE", env("TELEGRAM_PUBLIC_BASE", "http://127.0.0.1:"+port)),
 		TelegramToken:                        strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
@@ -226,6 +230,9 @@ func New(cfg Config) *server {
 		cfg.TelegramTextTranslateQueueLen = fyTranslateQueueLen
 	}
 	cfg.Build = sanitizeBuild(cfg.Build)
+	if cfg.DecodeBudget == nil {
+		cfg.DecodeBudget = imageutil.NewBudget(256 << 20)
+	}
 	s := &server{
 		cfg: cfg, translator: cfg.Translator, cards: map[string]*cardEntry{}, flights: map[string]*cardCall{},
 		linkPanels: map[string]*cardEntry{}, covers: map[string]coverEntry{},
@@ -237,6 +244,8 @@ func New(cfg Config) *server {
 		imageSlots:     make(chan struct{}, imageSlots),
 		videoSlots:     make(chan struct{}, videoSlots),
 		mediaPolicy:    mediaPolicy,
+		decodeBudget:   cfg.DecodeBudget,
+		mediaFair:      newIPConcurrency(),
 	}
 	if cfg.TelegramToken != "" {
 		tg := telegram.New(telegram.Config{
@@ -361,6 +370,8 @@ type server struct {
 	imageSlots     chan struct{}
 	videoSlots     chan struct{}
 	mediaPolicy    mediahttp.Policy
+	decodeBudget   *imageutil.Budget
+	mediaFair      *ipConcurrency
 	rejectionLogs  rejectionSampler
 
 	// cardFullTimeoutOverride shortens the Full parse budget in tests.
@@ -890,6 +901,12 @@ func (s *server) cardGet(w http.ResponseWriter, r *http.Request) {
 		policy = requestCardPolicy(r)
 	}
 	ctx := s.cfg.Traces.Track(r.Context())
+	fairRelease, fairOK := s.mediaFair.acquire(s.clientIP(r))
+	if !fairOK {
+		writeError(w, http.StatusServiceUnavailable, "BUSY", "媒体队列已满，请稍后重试")
+		return
+	}
+	defer fairRelease()
 	entry, err := s.ensureCard(ctx, id, view, policy, root)
 	if err != nil {
 		writeCardError(w, err)
@@ -1369,7 +1386,7 @@ func (s *server) cover(ctx context.Context, key string, entry *cardEntry) ([]byt
 		}
 	}
 	s.cardMu.Unlock()
-	cover, err := card.CoverPNG(entry.image)
+	cover, err := card.CoverPNGWithBudget(entry.image, s.decodeBudget)
 	if err != nil {
 		cardEvent(ctx, "cover", "fallback", "COVER_ENCODE", time.Since(started))
 		return entry.image, entry.mediaType, true

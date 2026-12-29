@@ -154,6 +154,8 @@ type Config struct {
 	AllowedHosts  map[string]struct{}
 	// FetchConcurrency caps simultaneous media downloads on the server.
 	FetchConcurrency int
+	// DecodeBudget bounds estimated RGBA memory held by concurrent decoders.
+	DecodeBudget *imageutil.Budget
 }
 
 // RenderOptions changes card composition without altering the default renderer.
@@ -2475,10 +2477,17 @@ func (r *Renderer) fetchImage(ctx context.Context, target string, originalSize b
 		return nil
 	}
 	r.clearFailure(target)
-	if _, _, err := imageutil.CheckBytes(body); err != nil {
+	config, _, err := imageutil.CheckBytes(body)
+	if err != nil {
 		logging.Debug(ctx, "media fetch failed", "reason", "decode_limits")
 		return nil
 	}
+	reserve, err := r.cfg.DecodeBudget.Reserve(ctx, int64(config.Width)*int64(config.Height))
+	if err != nil {
+		logging.Debug(ctx, "media fetch failed", "reason", "decode_budget")
+		return nil
+	}
+	defer reserve()
 	img, _, err := image.Decode(bytes.NewReader(body))
 	if err != nil {
 		logging.Debug(ctx, "media fetch failed", "reason", "decode")

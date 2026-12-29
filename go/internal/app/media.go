@@ -92,18 +92,30 @@ func (d *mediaDelivery) fetch(ctx context.Context, client *http.Client, target *
 }
 
 func (s *server) admitMedia(w http.ResponseWriter, r *http.Request, slots chan struct{}, message string, delivery *mediaDelivery) (release func(), ok bool) {
+	fairRelease, fairOK := s.mediaFair.acquire(s.clientIP(r))
+	if !fairOK {
+		delivery.result = "busy"
+		w.Header().Set("retry-after", "1")
+		writeError(w, http.StatusServiceUnavailable, "BUSY", message)
+		return nil, false
+	}
 	if r.Context().Err() != nil {
+		fairRelease()
 		delivery.result = "canceled"
 		return nil, false
 	}
 	if !s.tryAdmission(slots) {
+		fairRelease()
 		delivery.result = "busy"
 		w.Header().Set("retry-after", "1")
 		writeError(w, http.StatusServiceUnavailable, "BUSY", message)
 		return nil, false
 	}
 	delivery.admitted = true
-	return func() { s.releaseAdmission(slots) }, true
+	return func() {
+		s.releaseAdmission(slots)
+		fairRelease()
+	}, true
 }
 
 func (s *server) image(w http.ResponseWriter, r *http.Request) {
@@ -175,7 +187,7 @@ func (s *server) image(w http.ResponseWriter, r *http.Request) {
 				delivery.result = mediaFailure(r.Context(), err, "upstream_read")
 				continue
 			}
-			serveImage(w, r, body, ctype, delivery)
+			serveImage(w, r, body, ctype, delivery, s.decodeBudget)
 			return
 		}
 	}
@@ -188,7 +200,7 @@ func (s *server) image(w http.ResponseWriter, r *http.Request) {
 
 // serveImage forwards the original bytes. Only older links with an explicit
 // page parameter request a slice of a tall image.
-func serveImage(w http.ResponseWriter, r *http.Request, body []byte, ctype string, delivery *mediaDelivery) {
+func serveImage(w http.ResponseWriter, r *http.Request, body []byte, ctype string, delivery *mediaDelivery, budget *imageutil.Budget) {
 	query := r.URL.Query()
 	if !query.Has("page") {
 		writeImageBody(w, r, body, ctype, delivery)
@@ -200,7 +212,7 @@ func serveImage(w http.ResponseWriter, r *http.Request, body []byte, ctype strin
 		writeImagePageMissing(w)
 		return
 	}
-	_, format, err := imageutil.CheckBytes(body)
+	config, format, err := imageutil.CheckBytes(body)
 	if err != nil {
 		delivery.result = "invalid_image"
 		if errors.Is(err, imageutil.ErrTooLarge) {
@@ -209,6 +221,13 @@ func serveImage(w http.ResponseWriter, r *http.Request, body []byte, ctype strin
 		writeImageFailure(w, http.StatusBadGateway)
 		return
 	}
+	reserve, err := budget.Reserve(r.Context(), int64(config.Width)*int64(config.Height))
+	if err != nil {
+		delivery.result = "memory_budget"
+		writeError(w, http.StatusServiceUnavailable, "BUSY", "图片解码资源暂时繁忙")
+		return
+	}
+	defer reserve()
 	img, _, err := image.Decode(bytes.NewReader(body))
 	if err != nil {
 		// An unreadable image cannot be sliced; repeating the whole image
