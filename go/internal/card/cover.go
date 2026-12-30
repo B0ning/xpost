@@ -27,7 +27,9 @@ func CoverPNGWithBudget(data []byte, budget *imageutil.Budget) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decode card: %w", err)
 	}
-	reserve, err := budget.Reserve(context.Background(), int64(config.Width)*int64(config.Height))
+	// Cover resampling can retain multiple RGBA surfaces and scratch rows.
+	pixels := int64(config.Width) * int64(config.Height)
+	reserve, err := budget.Reserve(context.Background(), pixels*3)
 	if err != nil {
 		return nil, fmt.Errorf("decode card: %w", err)
 	}

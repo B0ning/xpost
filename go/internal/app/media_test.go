@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,8 +14,33 @@ import (
 	"testing"
 	"time"
 
+	"xpost/internal/imageutil"
 	"xpost/internal/testutil"
 )
+
+func TestImagePageUsesSharedDecodeBudgetAndReleases(t *testing.T) {
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, image.NewRGBA(image.Rect(0, 0, 2, 3))); err != nil {
+		t.Fatal(err)
+	}
+	budget := imageutil.NewBudget(24)
+	hold, err := budget.Reserve(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/api/img?page=1", nil)
+	busy := httptest.NewRecorder()
+	serveImage(busy, request, encoded.Bytes(), "image/png", &mediaDelivery{}, budget)
+	if busy.Code != http.StatusServiceUnavailable || budget.Used() != 4 {
+		t.Fatalf("busy image page status=%d budget=%d, want 503 and held 4 bytes", busy.Code, budget.Used())
+	}
+	hold()
+	available := httptest.NewRecorder()
+	serveImage(available, request, encoded.Bytes(), "image/png", &mediaDelivery{}, budget)
+	if available.Code != http.StatusOK || budget.Used() != 0 {
+		t.Fatalf("available image page status=%d budget=%d, want 200 and released budget", available.Code, budget.Used())
+	}
+}
 
 func TestProxyMediaPolicyScopesRedirectsWithInjectedTransport(t *testing.T) {
 	const origin = testutil.MediaOrigin + "/photos/"

@@ -83,6 +83,83 @@ func TestVideoProxyStreamsBodyPastUpstreamTimeout(t *testing.T) {
 	}
 }
 
+func TestHLSPerIPFairnessLeavesSlotForAnotherClient(t *testing.T) {
+	arrived := make(chan struct{}, videoSlots)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		arrived <- struct{}{}
+		<-release
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer upstream.Close()
+	server := httptest.NewServer(New(Config{
+		StartedAt:      time.Now(),
+		AllowedHosts:   map[string]struct{}{testutil.MediaHost: {}},
+		TrustedProxies: clientip.ParseTrustedProxies("127.0.0.1/32"),
+		UpstreamClient: testutil.MediaClient(upstream, testutil.MediaHost),
+	}))
+	defer server.Close()
+	defer releaseAll()
+	client := &http.Client{Timeout: 3 * time.Second}
+	endpoint := server.URL + "/api/hls?u=" + url.QueryEscape(testutil.MediaOrigin+"/master.m3u8")
+	results := make(chan int, videoSlots)
+	start := func(ip string) {
+		go func() {
+			req, _ := http.NewRequest(http.MethodGet, endpoint, nil)
+			req.Header.Set("X-Forwarded-For", ip)
+			resp, err := client.Do(req)
+			if err != nil {
+				results <- 0
+				return
+			}
+			resp.Body.Close()
+			results <- resp.StatusCode
+		}()
+	}
+	for range mediaPerIPLimit {
+		start("198.51.100.20")
+	}
+	for range mediaPerIPLimit {
+		select {
+		case <-arrived:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first IP did not occupy its per-IP allowance")
+		}
+	}
+	blockedRequest, _ := http.NewRequest(http.MethodGet, endpoint+"&client=blocked", nil)
+	blockedRequest.Header.Set("X-Forwarded-For", "198.51.100.20")
+	blocked, err := client.Do(blockedRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked.Body.Close()
+	if blocked.StatusCode != http.StatusServiceUnavailable || blocked.Header.Get("Retry-After") != "1" {
+		t.Fatalf("eighth request from same IP = %d retry=%q, want 503/1", blocked.StatusCode, blocked.Header.Get("Retry-After"))
+	}
+	start("198.51.100.21")
+	select {
+	case <-arrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second IP could not use the reserved global slot")
+	}
+	globalFull, err := client.Get(endpoint + "&client=global-full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	globalFull.Body.Close()
+	if globalFull.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("global ninth request = %d, want 503", globalFull.StatusCode)
+	}
+	releaseAll()
+	for range videoSlots {
+		if status := <-results; status != http.StatusBadGateway {
+			t.Fatalf("admitted HLS request status = %d, want upstream 502", status)
+		}
+	}
+}
+
 func TestHLSAdmissionRejectsWhenFullAndReleases(t *testing.T) {
 	arrived := make(chan struct{}, videoSlots+1)
 	release := make(chan struct{})

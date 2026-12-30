@@ -9,7 +9,38 @@ import (
 	"net/http"
 	"reflect"
 	"testing"
+
+	"xpost/internal/imageutil"
 )
+
+func TestCardDecodeBudgetIsHeldUntilConsumerReleasesImage(t *testing.T) {
+	var pixels bytes.Buffer
+	if err := png.Encode(&pixels, image.NewRGBA(image.Rect(0, 0, 2, 3))); err != nil {
+		t.Fatal(err)
+	}
+	budget := imageutil.NewBudget(24)
+	client := &http.Client{Transport: mediaPolicyRoundTrip(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(pixels.Bytes()))}, nil
+	})}
+	renderer := New(Config{Client: client, AllowedHosts: map[string]struct{}{"media.test": {}}, DecodeBudget: budget})
+	img, release := renderer.fetchImage(context.Background(), "https://media.test/image.png", true)
+	if img == nil || budget.Used() != 24 {
+		t.Fatalf("decoded image=%v reserved=%d, want 24 bytes held", img, budget.Used())
+	}
+	if second, secondRelease := renderer.fetchImage(context.Background(), "https://media.test/image.png", true); second != nil {
+		secondRelease()
+		t.Fatal("second decoder borrowed budget held by the first image")
+	}
+	release()
+	if budget.Used() != 0 {
+		t.Fatalf("budget after image release = %d, want 0", budget.Used())
+	}
+	if retry, retryRelease := renderer.fetchImage(context.Background(), "https://media.test/image.png", true); retry == nil {
+		t.Fatal("released image budget was not reusable")
+	} else {
+		retryRelease()
+	}
+}
 
 func TestCardMediaPolicyScopesRedirectsWithInjectedTransport(t *testing.T) {
 	var pixels bytes.Buffer

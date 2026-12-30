@@ -345,12 +345,19 @@ func TestWebhookRejectsTrailingAndInvalidKnownUpdates(t *testing.T) {
 	if s.updates.depth() != 0 {
 		t.Fatalf("invalid updates occupied the queue: %d", s.updates.depth())
 	}
-	deep := `{"update_id":7,"message":{"message_id":1,"chat":{"id":42},"future":` + strings.Repeat("[", 130) + "0" + strings.Repeat("]", 130) + `}}`
-	if rec := post(deep); rec.Code != http.StatusBadRequest {
-		t.Fatalf("deep update status = %d, want 400", rec.Code)
+	atLimit := `{"update_id":7,"message":{"message_id":1,"chat":{"id":42},"future":` + strings.Repeat("[", 126) + "0" + strings.Repeat("]", 126) + `}}`
+	if rec := post(atLimit); rec.Code != http.StatusOK {
+		t.Fatalf("update at 128 levels status = %d, want 200", rec.Code)
 	}
-	if s.updates.depth() != 0 {
-		t.Fatalf("deep invalid update occupied the queue: %d", s.updates.depth())
+	if s.updates.depth() != 1 {
+		t.Fatalf("accepted boundary update queue depth = %d, want 1", s.updates.depth())
+	}
+	tooDeep := `{"update_id":8,"message":{"message_id":2,"chat":{"id":42},"future":` + strings.Repeat("[", 127) + "0" + strings.Repeat("]", 127) + `}}`
+	if rec := post(tooDeep); rec.Code != http.StatusBadRequest {
+		t.Fatalf("update beyond 128 levels status = %d, want 400", rec.Code)
+	}
+	if s.updates.depth() != 1 {
+		t.Fatalf("too-deep invalid update changed queue depth: %d", s.updates.depth())
 	}
 	if rec := post(`{"message":{},"callback_query":{}}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("ambiguous update status = %d, want 400", rec.Code)
@@ -361,14 +368,14 @@ func TestWebhookRejectsTrailingAndInvalidKnownUpdates(t *testing.T) {
 	if rec := post(`{"update_id":3,"edited_message":{"message_id":1}}`); rec.Code != http.StatusOK {
 		t.Fatalf("unknown update status = %d", rec.Code)
 	}
-	if s.updates.depth() != 0 || s.fastUpdates.depth() != 0 {
-		t.Fatal("unknown update occupied a queue")
+	if s.updates.depth() != 1 || s.fastUpdates.depth() != 0 {
+		t.Fatalf("unknown update changed queues: regular=%d fast=%d", s.updates.depth(), s.fastUpdates.depth())
 	}
 	if rec := post(`{"update_id":4,"message":{"message_id":1,"chat":{"id":42}}}`); rec.Code != http.StatusOK {
 		t.Fatalf("valid message status = %d, want 200", rec.Code)
 	}
-	if s.updates.depth() != 1 {
-		t.Fatalf("valid update queue depth = %d, want 1", s.updates.depth())
+	if s.updates.depth() != 2 {
+		t.Fatalf("valid update queue depth = %d, want 2 including accepted depth-boundary update", s.updates.depth())
 	}
 }
 
