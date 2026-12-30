@@ -339,6 +339,12 @@ func TestWebhookRejectsTrailingAndInvalidKnownUpdates(t *testing.T) {
 	if rec := post(`{"message":{"message_id":1,"chat":{"id":42}}}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("missing update_id status = %d, want 400", rec.Code)
 	}
+	if rec := post(`{"update_id":6,"message":{"message_id":1,"message_id":2,"chat":{"id":42}}}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("nested duplicate key status = %d, want 400", rec.Code)
+	}
+	if s.updates.depth() != 0 {
+		t.Fatalf("invalid updates occupied the queue: %d", s.updates.depth())
+	}
 	if rec := post(`{"message":{},"callback_query":{}}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("ambiguous update status = %d, want 400", rec.Code)
 	}
