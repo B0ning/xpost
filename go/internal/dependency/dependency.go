@@ -13,6 +13,13 @@ import (
 
 var ErrLimit = errors.New("dependency capacity exhausted")
 
+func (k Kind) String() string {
+	if int(k) >= 0 && int(k) < len(names) {
+		return names[k]
+	}
+	return "unknown"
+}
+
 type backgroundKey struct{}
 
 func Background(ctx context.Context) context.Context {

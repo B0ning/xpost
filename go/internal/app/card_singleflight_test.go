@@ -31,6 +31,31 @@ func (c *observingContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
+func TestFinishCardReleasesFairnessBeforeWakingWaiters(t *testing.T) {
+	s := &server{
+		flights:  map[string]*cardCall{},
+		cards:    map[string]*cardEntry{},
+		cardFair: newIPConcurrency(cardPerIPLimit),
+	}
+	release, ok := s.cardFair.acquire("client-a")
+	if !ok {
+		t.Fatal("initial card fairness slot rejected")
+	}
+	call := &cardCall{done: make(chan struct{}), releaseFair: release}
+	s.flights["123"] = call
+	s.finishCard("123", call, s.cards, 4, 1<<20, &cardEntry{image: []byte{1}}, nil, false)
+	select {
+	case <-call.done:
+	case <-time.After(time.Second):
+		t.Fatal("card flight did not finish")
+	}
+	next, ok := s.cardFair.acquire("client-a")
+	if !ok {
+		t.Fatal("cover waiter saw predecessor fairness token after flight completion")
+	}
+	next()
+}
+
 func TestEnsureCardFlightSurvivesLeaderCancelAndServesWaiters(t *testing.T) {
 	started := make(chan struct{}, 1)
 	var releaseOnce sync.Once

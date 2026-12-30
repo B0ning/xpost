@@ -2,6 +2,7 @@ package card
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -18,9 +19,21 @@ import (
 // CoverPNG crops the top 1080x566 area of a card and fades its bottom edge
 // into the card background. Telegram uses it as the inline thumbnail.
 func CoverPNG(data []byte) ([]byte, error) {
-	if _, _, err := imageutil.CheckBytes(data); err != nil {
+	return CoverPNGWithBudget(data, nil)
+}
+
+func CoverPNGWithBudget(data []byte, budget *imageutil.Budget) ([]byte, error) {
+	config, _, err := imageutil.CheckBytes(data)
+	if err != nil {
 		return nil, fmt.Errorf("decode card: %w", err)
 	}
+	// Cover resampling can retain multiple RGBA surfaces and scratch rows.
+	pixels := int64(config.Width) * int64(config.Height)
+	reserve, err := budget.Reserve(context.Background(), pixels*3)
+	if err != nil {
+		return nil, fmt.Errorf("decode card: %w", err)
+	}
+	defer reserve()
 	src, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("decode card: %w", err)

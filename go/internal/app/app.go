@@ -27,6 +27,7 @@ import (
 	"xpost/internal/admin"
 	"xpost/internal/card"
 	"xpost/internal/clientip"
+	"xpost/internal/imageutil"
 	"xpost/internal/logging"
 	"xpost/internal/mediahttp"
 	"xpost/internal/model"
@@ -97,6 +98,7 @@ type Config struct {
 	Translator                           *translate.Translator
 	Providers                            provider.ProviderStore
 	Cards                                *card.Renderer
+	DecodeBudget                         *imageutil.Budget
 	CardTimeout                          time.Duration
 	PublicBase                           string
 	TelegramToken                        string
@@ -123,6 +125,7 @@ type Config struct {
 
 func ConfigFromEnv() Config {
 	hosts := defaultImageHosts()
+	decodeBudget := imageutil.NewBudget(256 << 20)
 	upstreamClient, videoClient := defaultMediaClients()
 	port := env("PORT", "3000")
 	adminPassword := admin.PasswordFromEnv()
@@ -163,7 +166,9 @@ func ConfigFromEnv() Config {
 			FallbackFiles:    fallbackFonts(),
 			AllowedHosts:     hosts,
 			FetchConcurrency: 4,
+			DecodeBudget:     decodeBudget,
 		}),
+		DecodeBudget:                         decodeBudget,
 		CardTimeout:                          durationEnv("CARD_TIMEOUT_MS", defaultCardTimeout),
 		PublicBase:                           env("PUBLIC_ASSET_BASE", env("TELEGRAM_PUBLIC_BASE", "http://127.0.0.1:"+port)),
 		TelegramToken:                        strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
@@ -210,8 +215,13 @@ func New(cfg Config) *server {
 		})
 	}
 	mediaPolicy := configureMedia(&cfg)
+	if cfg.DecodeBudget == nil {
+		cfg.DecodeBudget = imageutil.NewBudget(256 << 20)
+	}
 	if cfg.Cards == nil {
-		cfg.Cards = card.New(card.Config{AllowedHosts: cfg.AllowedHosts})
+		cfg.Cards = card.New(card.Config{AllowedHosts: cfg.AllowedHosts, DecodeBudget: cfg.DecodeBudget})
+	} else {
+		cfg.Cards.SetDecodeBudget(cfg.DecodeBudget)
 	}
 	if cfg.Traces == nil {
 		cfg.Traces = trace.NewStore(400, 128)
@@ -226,6 +236,9 @@ func New(cfg Config) *server {
 		cfg.TelegramTextTranslateQueueLen = fyTranslateQueueLen
 	}
 	cfg.Build = sanitizeBuild(cfg.Build)
+	if cfg.DecodeBudget == nil {
+		cfg.DecodeBudget = imageutil.NewBudget(256 << 20)
+	}
 	s := &server{
 		cfg: cfg, translator: cfg.Translator, cards: map[string]*cardEntry{}, flights: map[string]*cardCall{},
 		linkPanels: map[string]*cardEntry{}, covers: map[string]coverEntry{},
@@ -237,6 +250,9 @@ func New(cfg Config) *server {
 		imageSlots:     make(chan struct{}, imageSlots),
 		videoSlots:     make(chan struct{}, videoSlots),
 		mediaPolicy:    mediaPolicy,
+		decodeBudget:   cfg.DecodeBudget,
+		mediaFair:      newIPConcurrency(mediaPerIPLimit),
+		cardFair:       newIPConcurrency(cardPerIPLimit),
 	}
 	if cfg.TelegramToken != "" {
 		tg := telegram.New(telegram.Config{
@@ -361,6 +377,9 @@ type server struct {
 	imageSlots     chan struct{}
 	videoSlots     chan struct{}
 	mediaPolicy    mediahttp.Policy
+	decodeBudget   *imageutil.Budget
+	mediaFair      *ipConcurrency
+	cardFair       *ipConcurrency
 	rejectionLogs  rejectionSampler
 
 	// cardFullTimeoutOverride shortens the Full parse budget in tests.
@@ -409,10 +428,11 @@ type failureEntry struct {
 }
 
 type cardCall struct {
-	done   chan struct{}
-	cancel context.CancelFunc
-	entry  *cardEntry
-	err    error
+	done        chan struct{}
+	cancel      context.CancelFunc
+	releaseFair func()
+	entry       *cardEntry
+	err         error
 }
 
 type coverEntry struct {
@@ -890,6 +910,7 @@ func (s *server) cardGet(w http.ResponseWriter, r *http.Request) {
 		policy = requestCardPolicy(r)
 	}
 	ctx := s.cfg.Traces.Track(r.Context())
+	ctx = context.WithValue(ctx, cardClientContextKey{}, s.clientIP(r))
 	entry, err := s.ensureCard(ctx, id, view, policy, root)
 	if err != nil {
 		writeCardError(w, err)
@@ -897,6 +918,12 @@ func (s *server) cardGet(w http.ResponseWriter, r *http.Request) {
 	}
 	imageBytes, mediaType, noStore := entry.image, entry.mediaType, entry.noStore
 	if policy != linkPanel && query.Get("cover") == "1" {
+		coverRelease, coverOK := s.cardFair.acquire(cardClient(ctx))
+		if !coverOK {
+			writeError(w, http.StatusServiceUnavailable, "BUSY", "媒体队列已满，请稍后重试")
+			return
+		}
+		defer coverRelease()
 		imageBytes, mediaType, noStore = s.cover(ctx, cardKey(id, view, policy), entry)
 	}
 	writeCardImage(w, r, imageBytes, mediaType, noStore)
@@ -982,13 +1009,20 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 			return nil, waitCtx.Err()
 		}
 	}
+	fairRelease, fairOK := s.cardFair.acquire(cardClient(parent))
+	if !fairOK {
+		s.cardMu.Unlock()
+		return nil, errCardBusy
+	}
 	if !s.tryAdmission(s.cardAdmission) {
+		fairRelease()
 		s.cardMu.Unlock()
 		return nil, errCardBusy
 	}
 	work, finished, accepted := s.admitBackground(parent)
 	if !accepted {
 		s.releaseAdmission(s.cardAdmission)
+		fairRelease()
 		s.cardMu.Unlock()
 		return nil, errCardBusy
 	}
@@ -996,7 +1030,7 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 	// overall deadline can still stop stale work.
 	opCtx, opCancel := workctx.WithTimeout(work, s.cardTimeout())
 	opCtx = logging.WithOperationID(opCtx, newHTTPID())
-	call := &cardCall{done: make(chan struct{}), cancel: opCancel}
+	call := &cardCall{done: make(chan struct{}), cancel: opCancel, releaseFair: fairRelease}
 	s.flights[key] = call
 	s.cardMu.Unlock()
 	cardEvent(opCtx, "cache", "miss", "", 0)
@@ -1006,6 +1040,12 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 		defer finished()
 		defer opCancel()
 		defer s.releaseAdmission(s.cardAdmission)
+		defer func() {
+			if call.releaseFair != nil {
+				call.releaseFair()
+				call.releaseFair = nil
+			}
+		}()
 		start := time.Now()
 		if err := s.acquireCardSlot(opCtx); err != nil {
 			s.metrics.cardsFailed.Add(1)
@@ -1369,7 +1409,7 @@ func (s *server) cover(ctx context.Context, key string, entry *cardEntry) ([]byt
 		}
 	}
 	s.cardMu.Unlock()
-	cover, err := card.CoverPNG(entry.image)
+	cover, err := card.CoverPNGWithBudget(entry.image, s.decodeBudget)
 	if err != nil {
 		cardEvent(ctx, "cover", "fallback", "COVER_ENCODE", time.Since(started))
 		return entry.image, entry.mediaType, true
@@ -1394,16 +1434,31 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid webhook secret")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil {
+	body, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+	if err != nil || len(body) > 1<<20 {
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid body")
 		return
 	}
-	var update map[string]any
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	if err := decoder.Decode(&update); err != nil {
-		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid json")
+	decoded, err := telegram.DecodeUpdate(bytes.NewReader(body))
+	if err != nil {
+		if errors.Is(err, telegram.ErrTrailingUpdateData) {
+			writeError(w, http.StatusBadRequest, "BAD_REQUEST", "trailing json")
+		} else {
+			writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid update")
+		}
+		return
+	}
+	update := map[string]any{
+		"update_id": json.Number(strconv.FormatInt(decoded.ID, 10)),
+	}
+	if decoded.Kind != telegram.UpdateUnknown {
+		update[string(decoded.Kind)] = decoded.Payload
+	}
+	if decoded.Kind == telegram.UpdateUnknown {
+		markHTTPOutcome(w, "ignored")
+		w.Header().Set("content-type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
 		return
 	}
 	queue := s.queueFor(update)

@@ -37,67 +37,113 @@ var (
 	ErrUpdateReplay  = errors.New("update replayed")
 )
 
+const maxUpdateJSONDepth = 128
+
 // DecodeUpdate accepts one JSON object with a positive integer update_id and
 // at most one supported update type. Unknown fields are accepted so Telegram
 // can add update types and payload fields independently of this bot.
 func DecodeUpdate(r io.Reader) (Update, error) {
 	decoder := json.NewDecoder(r)
 	decoder.UseNumber()
-	first, err := decoder.Token()
+	rootValue, err := decodeUniqueJSON(decoder, 0)
 	if err != nil {
 		return Update{}, ErrInvalidUpdateJSON
 	}
-	if first != json.Delim('{') {
+	root, ok := rootValue.(map[string]any)
+	if !ok {
 		return Update{}, ErrInvalidUpdate
 	}
+	if token, err := decoder.Token(); err != io.EOF {
+		if err == nil || token != nil {
+			return Update{}, ErrTrailingUpdateData
+		}
+		return Update{}, ErrInvalidUpdateJSON
+	}
+
 	update := Update{Kind: UpdateUnknown}
-	seen := make(map[string]bool)
 	valid := true
-	for decoder.More() {
-		key, err := decoder.Token()
-		if err != nil {
-			return Update{}, ErrInvalidUpdateJSON
-		}
-		field := key.(string) // Token inside an object returns a key or an error.
-		if seen[field] {
-			valid = false
-		}
-		seen[field] = true
+	for field, value := range root {
 		switch field {
 		case "update_id":
-			var value any
-			if err := decoder.Decode(&value); err != nil {
-				return Update{}, ErrInvalidUpdateJSON
-			}
 			update.ID = updateInteger(value)
 		case string(UpdateMessage), string(UpdateGuestMessage), string(UpdateInlineQuery),
 			string(UpdateCallbackQuery), string(UpdateChosenInlineResult):
 			if update.Kind != UpdateUnknown {
 				valid = false
 			}
-			var value any
-			if err := decoder.Decode(&value); err != nil {
-				return Update{}, ErrInvalidUpdateJSON
-			}
 			update.Kind = UpdateKind(field)
 			update.Payload, _ = value.(map[string]any)
-		default:
-			var unused json.RawMessage
-			if err := decoder.Decode(&unused); err != nil {
-				return Update{}, ErrInvalidUpdateJSON
-			}
 		}
-	}
-	if _, err := decoder.Token(); err != nil {
-		return Update{}, ErrInvalidUpdateJSON
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return Update{}, ErrTrailingUpdateData
 	}
 	if !valid || update.ID <= 0 || !validUpdatePayload(update) {
 		return Update{}, ErrInvalidUpdate
 	}
 	return update, nil
+}
+
+// decodeUniqueJSON mirrors json.Decoder's value grammar while rejecting a
+// repeated key at every object depth. Telegram payloads are later adapted to
+// maps, so checking only the envelope would otherwise let nested keys collapse.
+func decodeUniqueJSON(decoder *json.Decoder, depth int) (any, error) {
+	if depth > maxUpdateJSONDepth {
+		return nil, ErrInvalidUpdateJSON
+	}
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, ErrInvalidUpdateJSON
+	}
+	delim, isDelim := token.(json.Delim)
+	if !isDelim {
+		return token, nil
+	}
+	switch delim {
+	case '{':
+		if depth == maxUpdateJSONDepth {
+			return nil, ErrInvalidUpdateJSON
+		}
+		object := make(map[string]any)
+		seen := make(map[string]struct{})
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			key, ok := keyToken.(string)
+			if err != nil || !ok {
+				return nil, ErrInvalidUpdateJSON
+			}
+			if _, exists := seen[key]; exists {
+				return nil, ErrInvalidUpdateJSON
+			}
+			seen[key] = struct{}{}
+			value, err := decodeUniqueJSON(decoder, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			object[key] = value
+		}
+		closing, err := decoder.Token()
+		if err != nil || closing != json.Delim('}') {
+			return nil, ErrInvalidUpdateJSON
+		}
+		return object, nil
+	case '[':
+		if depth == maxUpdateJSONDepth {
+			return nil, ErrInvalidUpdateJSON
+		}
+		array := make([]any, 0)
+		for decoder.More() {
+			value, err := decodeUniqueJSON(decoder, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			array = append(array, value)
+		}
+		closing, err := decoder.Token()
+		if err != nil || closing != json.Delim(']') {
+			return nil, ErrInvalidUpdateJSON
+		}
+		return array, nil
+	default:
+		return nil, ErrInvalidUpdateJSON
+	}
 }
 
 func validUpdatePayload(update Update) bool {

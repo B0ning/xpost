@@ -19,13 +19,13 @@ func newManualQueue(size int, metrics *serverMetrics) *updateQueue {
 }
 
 func fyChosenUpdate(resultID, query string) map[string]any {
-	return map[string]any{"chosen_inline_result": map[string]any{
+	return map[string]any{"update_id": json.Number("100"), "chosen_inline_result": map[string]any{
 		"result_id": resultID, "query": query, "inline_message_id": "im-fy-routing",
 	}}
 }
 
 func xChosenUpdate() map[string]any {
-	return map[string]any{"chosen_inline_result": map[string]any{
+	return map[string]any{"update_id": json.Number("101"), "chosen_inline_result": map[string]any{
 		"result_id": "xpost-s123456", "query": "https://x.com/alice/status/123456", "inline_message_id": "im-x-routing",
 	}}
 }
@@ -307,12 +307,75 @@ func TestWebhookQueueFullIsolationForTextTranslation(t *testing.T) {
 	if xRec.Code != http.StatusOK {
 		t.Fatalf("X chosen with full fyTranslate status = %d body=%s, want 200", xRec.Code, xRec.Body.String())
 	}
-	inlineRec := post(map[string]any{"inline_query": map[string]any{"id": "q", "query": "fy hello"}})
+	inlineRec := post(map[string]any{"update_id": json.Number("103"), "inline_query": map[string]any{"id": "q", "query": "fy hello"}})
 	if inlineRec.Code != http.StatusOK {
 		t.Fatalf("inline query with full fyTranslate status = %d body=%s, want 200", inlineRec.Code, inlineRec.Body.String())
 	}
 	if fy.depth() != 1 || chosen.depth() != 1 || fast.depth() != 1 {
 		t.Fatalf("queue depths fy=%d chosen=%d fast=%d", fy.depth(), chosen.depth(), fast.depth())
+	}
+}
+
+func TestWebhookRejectsTrailingAndInvalidKnownUpdates(t *testing.T) {
+	const token = "{{SECRET_webhook_contract}}"
+	tg := telegram.New(telegram.Config{Token: token}, nil)
+	metrics := &serverMetrics{}
+	s := &server{cfg: Config{TelegramToken: token}, telegram: tg, metrics: metrics,
+		updates: newManualQueue(2, metrics), fastUpdates: newManualQueue(2, metrics),
+		chosen: newManualQueue(2, metrics), guestUpdates: newManualQueue(2, metrics), fyTranslate: newManualQueue(2, metrics)}
+	post := func(raw string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/tg/webhook", strings.NewReader(raw))
+		req.Header.Set("x-telegram-bot-api-secret-token", tg.Secret())
+		rec := httptest.NewRecorder()
+		s.webhook(rec, req)
+		return rec
+	}
+	if rec := post(`{"message":{}} {}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON status = %d, want 400", rec.Code)
+	}
+	if rec := post(`{"message":null}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid known update status = %d, want 400", rec.Code)
+	}
+	if rec := post(`{"message":{"message_id":1,"chat":{"id":42}}}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing update_id status = %d, want 400", rec.Code)
+	}
+	if rec := post(`{"update_id":6,"message":{"message_id":1,"message_id":2,"chat":{"id":42}}}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("nested duplicate key status = %d, want 400", rec.Code)
+	}
+	if s.updates.depth() != 0 {
+		t.Fatalf("invalid updates occupied the queue: %d", s.updates.depth())
+	}
+	atLimit := `{"update_id":7,"message":{"message_id":1,"chat":{"id":42},"future":` + strings.Repeat("[", 126) + "0" + strings.Repeat("]", 126) + `}}`
+	if rec := post(atLimit); rec.Code != http.StatusOK {
+		t.Fatalf("update at 128 levels status = %d, want 200", rec.Code)
+	}
+	if s.updates.depth() != 1 {
+		t.Fatalf("accepted boundary update queue depth = %d, want 1", s.updates.depth())
+	}
+	tooDeep := `{"update_id":8,"message":{"message_id":2,"chat":{"id":42},"future":` + strings.Repeat("[", 127) + "0" + strings.Repeat("]", 127) + `}}`
+	if rec := post(tooDeep); rec.Code != http.StatusBadRequest {
+		t.Fatalf("update beyond 128 levels status = %d, want 400", rec.Code)
+	}
+	if s.updates.depth() != 1 {
+		t.Fatalf("too-deep invalid update changed queue depth: %d", s.updates.depth())
+	}
+	if rec := post(`{"message":{},"callback_query":{}}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("ambiguous update status = %d, want 400", rec.Code)
+	}
+	if rec := post(`{"message":{},"message":{}}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate update status = %d, want 400", rec.Code)
+	}
+	if rec := post(`{"update_id":3,"edited_message":{"message_id":1}}`); rec.Code != http.StatusOK {
+		t.Fatalf("unknown update status = %d", rec.Code)
+	}
+	if s.updates.depth() != 1 || s.fastUpdates.depth() != 0 {
+		t.Fatalf("unknown update changed queues: regular=%d fast=%d", s.updates.depth(), s.fastUpdates.depth())
+	}
+	if rec := post(`{"update_id":4,"message":{"message_id":1,"chat":{"id":42}}}`); rec.Code != http.StatusOK {
+		t.Fatalf("valid message status = %d, want 200", rec.Code)
+	}
+	if s.updates.depth() != 2 {
+		t.Fatalf("valid update queue depth = %d, want 2 including accepted depth-boundary update", s.updates.depth())
 	}
 }
 
