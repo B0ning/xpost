@@ -19,13 +19,13 @@ func newManualQueue(size int, metrics *serverMetrics) *updateQueue {
 }
 
 func fyChosenUpdate(resultID, query string) map[string]any {
-	return map[string]any{"chosen_inline_result": map[string]any{
+	return map[string]any{"update_id": json.Number("100"), "chosen_inline_result": map[string]any{
 		"result_id": resultID, "query": query, "inline_message_id": "im-fy-routing",
 	}}
 }
 
 func xChosenUpdate() map[string]any {
-	return map[string]any{"chosen_inline_result": map[string]any{
+	return map[string]any{"update_id": json.Number("101"), "chosen_inline_result": map[string]any{
 		"result_id": "xpost-s123456", "query": "https://x.com/alice/status/123456", "inline_message_id": "im-x-routing",
 	}}
 }
@@ -307,7 +307,7 @@ func TestWebhookQueueFullIsolationForTextTranslation(t *testing.T) {
 	if xRec.Code != http.StatusOK {
 		t.Fatalf("X chosen with full fyTranslate status = %d body=%s, want 200", xRec.Code, xRec.Body.String())
 	}
-	inlineRec := post(map[string]any{"inline_query": map[string]any{"id": "q", "query": "fy hello"}})
+	inlineRec := post(map[string]any{"update_id": json.Number("103"), "inline_query": map[string]any{"id": "q", "query": "fy hello"}})
 	if inlineRec.Code != http.StatusOK {
 		t.Fatalf("inline query with full fyTranslate status = %d body=%s, want 200", inlineRec.Code, inlineRec.Body.String())
 	}
@@ -336,17 +336,26 @@ func TestWebhookRejectsTrailingAndInvalidKnownUpdates(t *testing.T) {
 	if rec := post(`{"message":null}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid known update status = %d, want 400", rec.Code)
 	}
+	if rec := post(`{"message":{"message_id":1,"chat":{"id":42}}}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing update_id status = %d, want 400", rec.Code)
+	}
 	if rec := post(`{"message":{},"callback_query":{}}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("ambiguous update status = %d, want 400", rec.Code)
 	}
 	if rec := post(`{"message":{},"message":{}}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("duplicate update status = %d, want 400", rec.Code)
 	}
-	if rec := post(`{"edited_message":{"message_id":1}}`); rec.Code != http.StatusOK {
-		t.Fatalf("unknown update status = %d, want 200", rec.Code)
+	if rec := post(`{"update_id":3,"edited_message":{"message_id":1}}`); rec.Code != http.StatusOK {
+		t.Fatalf("unknown update status = %d", rec.Code)
 	}
 	if s.updates.depth() != 0 || s.fastUpdates.depth() != 0 {
 		t.Fatal("unknown update occupied a queue")
+	}
+	if rec := post(`{"update_id":4,"message":{"message_id":1,"chat":{"id":42}}}`); rec.Code != http.StatusOK {
+		t.Fatalf("valid message status = %d, want 200", rec.Code)
+	}
+	if s.updates.depth() != 1 {
+		t.Fatalf("valid update queue depth = %d, want 1", s.updates.depth())
 	}
 }
 

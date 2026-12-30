@@ -14,7 +14,7 @@ import (
 )
 
 func guestTestUpdate() map[string]any {
-	return map[string]any{"guest_message": map[string]any{
+	return map[string]any{"update_id": json.Number("102"), "guest_message": map[string]any{
 		"guest_query_id": "guest-queue-query",
 		"message_id":     json.Number("50"),
 		"chat":           map[string]any{"id": json.Number("-1001")},
@@ -89,11 +89,11 @@ func TestGuestQueueWebhookFullReturns503AndIsolatesOtherLanes(t *testing.T) {
 	if full.Header().Get("Retry-After") != "1" {
 		t.Fatalf("full guest queue Retry-After = %q", full.Header().Get("Retry-After"))
 	}
-	member := post(map[string]any{"message": map[string]any{"message_id": json.Number("1")}})
+	member := post(map[string]any{"update_id": json.Number("104"), "message": map[string]any{"message_id": json.Number("1"), "chat": map[string]any{"id": json.Number("42")}}})
 	if member.Code != http.StatusOK {
 		t.Fatalf("member message blocked by full guest queue: %d body=%s", member.Code, member.Body.String())
 	}
-	inline := post(map[string]any{"inline_query": map[string]any{"id": "q", "query": "fy hello"}})
+	inline := post(map[string]any{"update_id": json.Number("105"), "inline_query": map[string]any{"id": "q", "query": "fy hello"}})
 	if inline.Code != http.StatusOK {
 		t.Fatalf("inline blocked by full guest queue: %d body=%s", inline.Code, inline.Body.String())
 	}

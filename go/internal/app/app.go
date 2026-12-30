@@ -1439,31 +1439,22 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid body")
 		return
 	}
-	if err := rejectDuplicateWebhookKinds(body); err != nil {
-		if errors.Is(err, errWebhookTrailingJSON) {
+	decoded, err := telegram.DecodeUpdate(bytes.NewReader(body))
+	if err != nil {
+		if errors.Is(err, telegram.ErrTrailingUpdateData) {
 			writeError(w, http.StatusBadRequest, "BAD_REQUEST", "trailing json")
 		} else {
-			writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid json")
+			writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid update")
 		}
 		return
 	}
-	var update map[string]any
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	if err := decoder.Decode(&update); err != nil {
-		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid json")
-		return
+	update := map[string]any{
+		"update_id": json.Number(strconv.FormatInt(decoded.ID, 10)),
 	}
-	if extra := decoder.Decode(new(any)); extra != io.EOF {
-		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "trailing json")
-		return
+	if decoded.Kind != telegram.UpdateUnknown {
+		update[string(decoded.Kind)] = decoded.Payload
 	}
-	kind, valid := webhookUpdateKind(update)
-	if !valid {
-		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid update")
-		return
-	}
-	if kind == "unknown" {
+	if decoded.Kind == telegram.UpdateUnknown {
 		markHTTPOutcome(w, "ignored")
 		w.Header().Set("content-type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
@@ -1480,79 +1471,6 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("content-type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
-}
-
-var (
-	errWebhookDuplicateKind = errors.New("duplicate webhook update kind")
-	errWebhookTrailingJSON  = errors.New("trailing webhook JSON")
-)
-
-func rejectDuplicateWebhookKinds(body []byte) error {
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	first, err := decoder.Token()
-	if err != nil || first != json.Delim('{') {
-		return errWebhookDuplicateKind
-	}
-	seen := make(map[string]bool, 1)
-	for decoder.More() {
-		key, err := decoder.Token()
-		if err != nil {
-			return errWebhookDuplicateKind
-		}
-		name, ok := key.(string)
-		if !ok {
-			return errWebhookDuplicateKind
-		}
-		var value json.RawMessage
-		if err := decoder.Decode(&value); err != nil {
-			return errWebhookDuplicateKind
-		}
-		if isKnownWebhookKind(name) {
-			if seen[name] {
-				return errWebhookDuplicateKind
-			}
-			seen[name] = true
-		}
-	}
-	if _, err := decoder.Token(); err != nil {
-		return errWebhookDuplicateKind
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return errWebhookTrailingJSON
-	}
-	return nil
-}
-
-func isKnownWebhookKind(value string) bool {
-	switch value {
-	case "callback_query", "chosen_inline_result", "inline_query", "message", "guest_message":
-		return true
-	default:
-		return false
-	}
-}
-
-func webhookUpdateKind(update map[string]any) (string, bool) {
-	if update == nil {
-		return "", false
-	}
-	kind, recognized := "unknown", 0
-	for _, candidate := range []string{"callback_query", "chosen_inline_result", "inline_query", "message", "guest_message"} {
-		value, ok := update[candidate]
-		if !ok {
-			continue
-		}
-		recognized++
-		if _, ok := value.(map[string]any); !ok || value == nil {
-			return "", false
-		}
-		kind = candidate
-	}
-	if recognized > 1 {
-		return "", false
-	}
-	return kind, true
 }
 
 // updateHandler is the slice of the Telegram handler the webhook needs. Keeping
