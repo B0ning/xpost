@@ -103,6 +103,11 @@ func (s *server) finishCard(key string, call *cardCall, cache map[string]*cardEn
 	if s.flights[key] != call {
 		// The predecessor still wakes its own waiters, never the successor's.
 		call.err = context.Canceled
+		if call.releaseFair != nil {
+			call.releaseFair()
+			call.releaseFair = nil
+		}
+		close(call.done)
 		return
 	}
 	delete(s.flights, key)
@@ -111,11 +116,17 @@ func (s *server) finishCard(key string, call *cardCall, cache map[string]*cardEn
 		if coolDown {
 			s.rememberFailure(key, err)
 		}
-		return
-	}
-	if !entry.noStore {
+	} else if !entry.noStore {
 		putCardCacheEntry(cache, key, entry, maxEntries, maxBytes, time.Now())
 	}
+	// Publish the completed cache/result and release the card fairness token
+	// before waking waiters. A waiter can immediately request cover=1 and must
+	// not see the predecessor's token as still occupied.
+	if call.releaseFair != nil {
+		call.releaseFair()
+		call.releaseFair = nil
+	}
+	close(call.done)
 }
 
 func cardOutcome(err error) string {

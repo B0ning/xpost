@@ -339,6 +339,9 @@ func TestWebhookRejectsTrailingAndInvalidKnownUpdates(t *testing.T) {
 	if rec := post(`{"message":{},"callback_query":{}}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("ambiguous update status = %d, want 400", rec.Code)
 	}
+	if rec := post(`{"message":{},"message":{}}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate update status = %d, want 400", rec.Code)
+	}
 	if rec := post(`{"edited_message":{"message_id":1}}`); rec.Code != http.StatusOK {
 		t.Fatalf("unknown update status = %d, want 200", rec.Code)
 	}
