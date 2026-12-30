@@ -98,7 +98,6 @@ func (s *server) cardVersion(id string) string {
 func (s *server) finishCard(key string, call *cardCall, cache map[string]*cardEntry, maxEntries int, maxBytes int64, entry *cardEntry, err error, coolDown bool) {
 	s.cardMu.Lock()
 	defer s.cardMu.Unlock()
-	defer close(call.done)
 	s.syncCardRevisionLocked()
 	if s.flights[key] != call {
 		// The predecessor still wakes its own waiters, never the successor's.
