@@ -37,13 +37,15 @@ var (
 	ErrUpdateReplay  = errors.New("update replayed")
 )
 
+const maxUpdateJSONDepth = 128
+
 // DecodeUpdate accepts one JSON object with a positive integer update_id and
 // at most one supported update type. Unknown fields are accepted so Telegram
 // can add update types and payload fields independently of this bot.
 func DecodeUpdate(r io.Reader) (Update, error) {
 	decoder := json.NewDecoder(r)
 	decoder.UseNumber()
-	rootValue, err := decodeUniqueJSON(decoder)
+	rootValue, err := decodeUniqueJSON(decoder, 0)
 	if err != nil {
 		return Update{}, ErrInvalidUpdateJSON
 	}
@@ -82,7 +84,10 @@ func DecodeUpdate(r io.Reader) (Update, error) {
 // decodeUniqueJSON mirrors json.Decoder's value grammar while rejecting a
 // repeated key at every object depth. Telegram payloads are later adapted to
 // maps, so checking only the envelope would otherwise let nested keys collapse.
-func decodeUniqueJSON(decoder *json.Decoder) (any, error) {
+func decodeUniqueJSON(decoder *json.Decoder, depth int) (any, error) {
+	if depth > maxUpdateJSONDepth {
+		return nil, ErrInvalidUpdateJSON
+	}
 	token, err := decoder.Token()
 	if err != nil {
 		return nil, ErrInvalidUpdateJSON
@@ -93,6 +98,9 @@ func decodeUniqueJSON(decoder *json.Decoder) (any, error) {
 	}
 	switch delim {
 	case '{':
+		if depth == maxUpdateJSONDepth {
+			return nil, ErrInvalidUpdateJSON
+		}
 		object := make(map[string]any)
 		seen := make(map[string]struct{})
 		for decoder.More() {
@@ -105,7 +113,7 @@ func decodeUniqueJSON(decoder *json.Decoder) (any, error) {
 				return nil, ErrInvalidUpdateJSON
 			}
 			seen[key] = struct{}{}
-			value, err := decodeUniqueJSON(decoder)
+			value, err := decodeUniqueJSON(decoder, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -117,9 +125,12 @@ func decodeUniqueJSON(decoder *json.Decoder) (any, error) {
 		}
 		return object, nil
 	case '[':
+		if depth == maxUpdateJSONDepth {
+			return nil, ErrInvalidUpdateJSON
+		}
 		array := make([]any, 0)
 		for decoder.More() {
-			value, err := decodeUniqueJSON(decoder)
+			value, err := decodeUniqueJSON(decoder, depth+1)
 			if err != nil {
 				return nil, err
 			}

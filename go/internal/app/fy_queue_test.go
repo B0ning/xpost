@@ -345,6 +345,13 @@ func TestWebhookRejectsTrailingAndInvalidKnownUpdates(t *testing.T) {
 	if s.updates.depth() != 0 {
 		t.Fatalf("invalid updates occupied the queue: %d", s.updates.depth())
 	}
+	deep := `{"update_id":7,"message":{"message_id":1,"chat":{"id":42},"future":` + strings.Repeat("[", 130) + "0" + strings.Repeat("]", 130) + `}}`
+	if rec := post(deep); rec.Code != http.StatusBadRequest {
+		t.Fatalf("deep update status = %d, want 400", rec.Code)
+	}
+	if s.updates.depth() != 0 {
+		t.Fatalf("deep invalid update occupied the queue: %d", s.updates.depth())
+	}
 	if rec := post(`{"message":{},"callback_query":{}}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("ambiguous update status = %d, want 400", rec.Code)
 	}
