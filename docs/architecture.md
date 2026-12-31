@@ -26,7 +26,7 @@ flowchart LR
 
 ## 数据模型与视图
 
-`internal/model` 把 FxTwitter/vxTwitter 的字段统一为 `Tweet`：正文、译文、作者、媒体（最多 20 项）、引用/父帖、投票、文章、链接卡、社区笔记与敏感标记。引用最多 3 层、父帖最多 6 层，循环会断开。`model.View` 表达线程裁剪和仅译文视图：`NoFather`（`f`/`noFather`）、`NoSon`（`s`/`noSon`）、`TranslationOnly`（`t`/`translationOnly`）；隐藏父帖/引用不改变 `standalone` 判定。网页和导出卡都按视图投影，但 Base/Full 缓存保留完整数据供其他读者复用。
+`internal/model` 把 FxTwitter/vxTwitter 的字段统一为 `Tweet`：正文、译文、作者、媒体（最多 20 项）、引用/父帖、投票、文章、链接卡、社区笔记与敏感标记。引用最多 3 层、父帖最多 6 层，循环会断开。`model.View` 表达线程裁剪、仅译文与卡片无图偏好：`NoFather`（`f`/`noFather`）、`NoSon`（`s`/`noSon`）、`TranslationOnly`（`t`/`translationOnly`）、`NoMedia`（`n`/`noMedia`，仅用于卡片与 Rich 渲染，不裁剪缓存数据）；隐藏父帖/引用不改变 `standalone` 判定。网页和导出卡都按视图投影，但 Base/Full 缓存保留完整数据供其他读者复用。
 
 ## 上游抓取
 
@@ -85,9 +85,9 @@ flowchart LR
 
 ## 导出卡
 
-- 浏览器导出：`public/tweet.js` Canvas 输出 PNG/JPEG 并本地下载；网页/OG 预览统一由服务端 `/api/card/:id` 渲染，`POST /api/card/:id` 已关闭（`404`），避免未鉴权客户端写入共享缓存。
+- 浏览器导出：`public/tweet.js` Canvas 输出 PNG/JPEG 并本地下载，导出预览提供“无图模式”开关并实时重绘；网页/OG 预览统一由服务端 `/api/card/:id` 渲染，`POST /api/card/:id` 已关闭（`404`），避免未鉴权客户端写入共享缓存。
 - 服务端兜底：`internal/card` 输出 1080px 宽、动态高度（≤6000px），PingFang Medium/Semibold + 多语言 fallback，支持 RTL、X 矢量尾注图标、透明反色二维码、链接/文章面板；PNG 超过 1.5MB 或高度超限时整体缩放保留比例。独立纯图帖（无附加块且媒体 ≤3）等比横排原图；独立帖媒体总数 >3 时不画媒体，按类型提示查看折叠回复/原帖；带父帖/引用的多图不在卡片重复展示。
-- `/api/card/:id` 支持 `?cover=1`（顶部 1080×566 封面，底部渐隐）、`?telegram=album`、`?noFold=1`、`?panel=link&root=` 与线程视图 flags；各策略独立缓存键。
+- `/api/card/:id` 支持 `?cover=1`（顶部 1080×566 封面，底部渐隐）、`?telegram=album`、`?noFold=1`、`?panel=link&root=` 与视图 flags；卡片专用 `?noMedia=1`（或 `n=1` / `flags` 含 `n`）不下载或绘制帖子媒体、外链卡封面与文章封面，保留文字、外链/文章文字面板、头像和二维码；各策略独立缓存键。
 
 ## 可观测性
 

@@ -26,10 +26,10 @@ import (
 )
 
 var (
-	// callback: parse:<kind>:<id>[-fs][.trace][:comment-token]
-	callbackPattern      = regexp.MustCompile(`^parse:(status|article):(\d{1,20})(-[fstpr]{1,5})?(?:\.([0-9A-HJKMNP-TV-Z]{8}))?(?::([0-9a-f]{12}))?$`)
-	statusResultPattern  = regexp.MustCompile(`^xpost-s(\d{1,20})(-[fstpr]{1,5})?(?:\.([0-9A-HJKMNP-TV-Z]{8}))?$`)
-	articleResultPattern = regexp.MustCompile(`^xpost-a(\d{5,20})(-[fstpr]{1,5})?(?:\.([0-9A-HJKMNP-TV-Z]{8}))?$`)
+	// callback: parse:<kind>:<id>[-fstprn][.trace][:comment-token]
+	callbackPattern      = regexp.MustCompile(`^parse:(status|article):(\d{1,20})(-[fstprn]{1,6})?(?:\.([0-9A-HJKMNP-TV-Z]{8}))?(?::([0-9a-f]{12}))?$`)
+	statusResultPattern  = regexp.MustCompile(`^xpost-s(\d{1,20})(-[fstprn]{1,6})?(?:\.([0-9A-HJKMNP-TV-Z]{8}))?$`)
+	articleResultPattern = regexp.MustCompile(`^xpost-a(\d{5,20})(-[fstprn]{1,6})?(?:\.([0-9A-HJKMNP-TV-Z]{8}))?$`)
 	tracePattern         = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{8}$`)
 	legacyResultPattern  = regexp.MustCompile(`^xpost-(\d{1,20})$`)
 	numericResultPattern = regexp.MustCompile(`^(\d{1,20})$`)
@@ -467,6 +467,7 @@ type inlineTarget struct {
 	noFather        bool
 	noSon           bool
 	translationOnly bool
+	noMedia         bool
 	photo           bool
 	refresh         bool
 }
@@ -474,7 +475,7 @@ type inlineTarget struct {
 // view maps the query flags onto the thread view the card and the rich message
 // share, so both drop exactly the same parts.
 func (t inlineTarget) view() model.View {
-	return model.View{NoFather: t.noFather, NoSon: t.noSon, TranslationOnly: t.translationOnly}
+	return model.View{NoFather: t.noFather, NoSon: t.noSon, TranslationOnly: t.translationOnly, NoMedia: t.noMedia}
 }
 
 // cardURL points at the card variant matching this target; the query string is
@@ -498,6 +499,9 @@ func (h *Handler) cardURL(id string, view model.View) string {
 	}
 	if view.TranslationOnly {
 		params = append(params, "translationOnly=1")
+	}
+	if view.NoMedia {
+		params = append(params, "noMedia=1")
 	}
 	if len(params) == 0 {
 		return url
@@ -588,6 +592,9 @@ func (t inlineTarget) flagSuffix() string {
 	if t.refresh {
 		suffix += "r"
 	}
+	if t.noMedia {
+		suffix += "n"
+	}
 
 	if suffix == "" {
 		return ""
@@ -597,7 +604,7 @@ func (t inlineTarget) flagSuffix() string {
 
 func (t inlineTarget) callbackData() string {
 	data := "parse:" + t.kind + ":" + t.id
-	if t.noFather || t.noSon || t.translationOnly || t.photo || t.refresh {
+	if t.noFather || t.noSon || t.translationOnly || t.photo || t.refresh || t.noMedia {
 		data += t.flagSuffix()
 	}
 	if validTraceID(t.trace) {
@@ -610,7 +617,8 @@ func parseInlineTarget(raw string) (inlineTarget, bool) {
 	query, comment, flags := splitQueryFlags(raw)
 	target := inlineTarget{
 		comment: comment, noFather: flags.noFather, noSon: flags.noSon,
-		translationOnly: flags.translationOnly, photo: flags.photo, refresh: flags.refresh,
+		translationOnly: flags.translationOnly, noMedia: flags.noMedia,
+		photo: flags.photo, refresh: flags.refresh,
 	}
 	if match := statusLinkPattern.FindStringSubmatch(query); len(match) == 2 {
 		target.kind, target.id = "status", match[1]
@@ -698,7 +706,8 @@ func (h *Handler) handleCallback(ctx context.Context, callback map[string]any) e
 	flags := parseFlagSuffix(match[3])
 	target := inlineTarget{kind: match[1], id: match[2], comment: comment, trace: match[4],
 		noFather: flags.noFather, noSon: flags.noSon,
-		translationOnly: flags.translationOnly, photo: flags.photo, refresh: flags.refresh}
+		translationOnly: flags.translationOnly, noMedia: flags.noMedia,
+		photo: flags.photo, refresh: flags.refresh}
 	resolvedCtx, resolvedComment, resolved := h.resolveTrace(ctx, match[4], target, comment, inlineMessageID)
 	ctx = resolvedCtx
 	if resolved {
@@ -741,6 +750,7 @@ func (h *Handler) handleCallback(ctx context.Context, callback map[string]any) e
 		noFather:        target.noFather,
 		noSon:           target.noSon,
 		translationOnly: target.translationOnly,
+		noMedia:         target.noMedia,
 		photo:           target.photo,
 		refresh:         target.refresh,
 		quiet:           true,
@@ -779,8 +789,8 @@ func (h *Handler) handleChosen(ctx context.Context, chosen map[string]any) error
 	return h.deliver(ctx, deliveryTarget{
 		inlineMessageID: inlineMessageID, kind: target.kind, id: target.id,
 		comment: target.comment, noFather: target.noFather, noSon: target.noSon,
-		translationOnly: target.translationOnly, photo: target.photo,
-		refresh: target.refresh, link: link,
+		translationOnly: target.translationOnly, noMedia: target.noMedia,
+		photo: target.photo, refresh: target.refresh, link: link,
 	})
 }
 
@@ -860,8 +870,8 @@ func (h *Handler) deliverMessageQuery(ctx context.Context, chatID, replyTo, quer
 	target := deliveryTarget{
 		chatID: chatID, messageID: placeholderID, kind: input.Kind, id: input.ID,
 		comment: comment, noFather: flags.noFather, noSon: flags.noSon,
-		translationOnly: flags.translationOnly, photo: flags.photo,
-		refresh: flags.refresh, link: query,
+		translationOnly: flags.translationOnly, noMedia: flags.noMedia,
+		photo: flags.photo, refresh: flags.refresh, link: query,
 	}
 	return h.deliver(ctx, target)
 }
@@ -879,6 +889,7 @@ type deliveryTarget struct {
 	noFather        bool
 	noSon           bool
 	translationOnly bool
+	noMedia         bool
 	photo           bool
 	refresh         bool
 	// quiet updates an already delivered message in place: no progress
@@ -892,13 +903,14 @@ type deliveryTarget struct {
 func targetFlagSuffix(t deliveryTarget) string {
 	return inlineTarget{
 		noFather: t.noFather, noSon: t.noSon, translationOnly: t.translationOnly,
-		photo: t.photo, refresh: t.refresh,
+		noMedia: t.noMedia, photo: t.photo, refresh: t.refresh,
 	}.flagSuffix()
 }
 
 func (t deliveryTarget) view() model.View {
 	return model.View{
 		NoFather: t.noFather, NoSon: t.noSon, TranslationOnly: t.translationOnly,
+		NoMedia: t.noMedia,
 	}
 }
 
@@ -927,11 +939,12 @@ func helpText() string {
 		"  -f  不取父帖（father）",
 		"  -s  不取引用子帖（son）",
 		"  -t  仅显示译文（translation，-T 同义，不区分大小写）",
+		"  -n  无图模式，不显示帖子配图与预览图（no-media）",
 		"  -p  只发送图片卡片（photo）",
 		"  -r  跳过缓存重新解析（refresh）",
 		"",
 		"参数放在链接前或后都可以，空格分隔；不区分大小写，",
-		"可以任意组合、顺序无关：-fs、-ft、-pt、-fst、-fpst、-r。",
+		"可以任意组合、顺序无关：-fs、-ft、-fn、-pt、-fst、-fpst、-r。",
 		"",
 		"长文章会显示折叠摘要和全文链接。",
 		"链接后面的文字会成为评论，显示在消息末尾。",
@@ -1545,7 +1558,7 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 			logging.Warn(ctx, "photo card rejected, falling back")
 		}
 	}
-	multiAlbum := tweetHasMultiAlbumMedia(tweet)
+	multiAlbum := !view.NoMedia && tweetHasMultiAlbumMedia(tweet)
 	// Telegram fetches every remote rich-media URL and silently rejects the whole
 	// message when one is too large or unavailable. Try progressively safer
 	// variants instead of dropping straight to a failure message.
@@ -1568,39 +1581,50 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		options.CardURL, options.NoFoldCardURL = albumCardURL, noFoldURL
 		return options
 	}
-	variants := []rich.Options{
-		withCard(tier(rich.Options{IncludeMedia: true, DirectVideo: true})),
-		// A 400 on one rendition says nothing about the export card: degrade the
-		// media and keep it. Only a timeout drops the card (see cardlessStart).
-		withCard(tier(rich.Options{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 480})),
-		// Some clients/Telegram fetchers reject X's CDN even when the API
-		// accepts the URL. The proxy streams the same 480p rendition; it does
-		// not store the bytes.
-		withCard(tier(rich.Options{IncludeMedia: true, VideoMaxHeight: 480})),
-		withCard(tier(rich.Options{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 360})),
-		withCard(tier(rich.Options{IncludeMedia: true, VideoMaxHeight: 360})),
-		withCard(tier(rich.Options{IncludeMedia: true, VideoAsCover: true})),
-		withCard(tier(rich.Options{IncludeMedia: true, AllowMedia: photosOnly(tweet)})),
-	}
-	// Cardless tiers keep every album photo and the fold.
-	cardless := []rich.Options{
-		{IncludeMedia: true, DirectVideo: true},
-		{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 480},
-		{IncludeMedia: true, VideoMaxHeight: 480},
-		{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 360},
-		{IncludeMedia: true, VideoMaxHeight: 360},
-		{IncludeMedia: true, VideoAsCover: true},
-		{IncludeMedia: true, AllowMedia: photosOnly(tweet)},
-		// Safe keeps original photos as plain <img> (no tg-slideshow).
-		{IncludeMedia: true, AllowMedia: photosOnly(tweet), Safe: true},
-		// The fold has no photos in these tiers, so card omissions point to the source.
-		{CardURL: noFoldURL},
-		{CardURL: coverURL},
-		{},
-	}
-	cardlessStart := len(variants)
-	for _, options := range cardless {
-		variants = append(variants, tier(options))
+	var variants []rich.Options
+	cardlessStart := 1
+	if view.NoMedia {
+		// No-media mode is already text-only: one card variant and one
+		// cardless fallback, without retrying media tiers.
+		variants = []rich.Options{
+			withCard(tier(rich.Options{})),
+			tier(rich.Options{}),
+		}
+	} else {
+		variants = []rich.Options{
+			withCard(tier(rich.Options{IncludeMedia: true, DirectVideo: true})),
+			// A 400 on one rendition says nothing about the export card: degrade the
+			// media and keep it. Only a timeout drops the card (see cardlessStart).
+			withCard(tier(rich.Options{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 480})),
+			// Some clients/Telegram fetchers reject X's CDN even when the API
+			// accepts the URL. The proxy streams the same 480p rendition; it does
+			// not store the bytes.
+			withCard(tier(rich.Options{IncludeMedia: true, VideoMaxHeight: 480})),
+			withCard(tier(rich.Options{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 360})),
+			withCard(tier(rich.Options{IncludeMedia: true, VideoMaxHeight: 360})),
+			withCard(tier(rich.Options{IncludeMedia: true, VideoAsCover: true})),
+			withCard(tier(rich.Options{IncludeMedia: true, AllowMedia: photosOnly(tweet)})),
+		}
+		// Cardless tiers keep every album photo and the fold.
+		cardless := []rich.Options{
+			{IncludeMedia: true, DirectVideo: true},
+			{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 480},
+			{IncludeMedia: true, VideoMaxHeight: 480},
+			{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 360},
+			{IncludeMedia: true, VideoMaxHeight: 360},
+			{IncludeMedia: true, VideoAsCover: true},
+			{IncludeMedia: true, AllowMedia: photosOnly(tweet)},
+			// Safe keeps original photos as plain <img> (no tg-slideshow).
+			{IncludeMedia: true, AllowMedia: photosOnly(tweet), Safe: true},
+			// The fold has no photos in these tiers, so card omissions point to the source.
+			{CardURL: noFoldURL},
+			{CardURL: coverURL},
+			{},
+		}
+		cardlessStart = len(variants)
+		for _, options := range cardless {
+			variants = append(variants, tier(options))
+		}
 	}
 	var editErr error
 	sent := false
@@ -1814,28 +1838,37 @@ func (h *Handler) sendDirectRich(ctx context.Context, chatID, replyTo, kind, id,
 		options.CardURL, options.NoFoldCardURL = albumCardURL, noFoldURL
 		return options
 	}
-	variants := []rich.Options{
-		withCard(tier(rich.Options{IncludeMedia: true})),
-		withCard(tier(rich.Options{IncludeMedia: true, VideoMaxHeight: 480})),
-		withCard(tier(rich.Options{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 360})),
-		withCard(tier(rich.Options{IncludeMedia: true, VideoMaxHeight: 360})),
-		withCard(tier(rich.Options{IncludeMedia: true, VideoAsCover: true})),
-		withCard(tier(rich.Options{IncludeMedia: true, AllowMedia: photosOnly(tweet)})),
-	}
-	cardlessStart := len(variants)
-	for _, options := range []rich.Options{
-		{IncludeMedia: true},
-		{IncludeMedia: true, VideoMaxHeight: 480},
-		{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 360},
-		{IncludeMedia: true, VideoMaxHeight: 360},
-		{IncludeMedia: true, VideoAsCover: true},
-		{IncludeMedia: true, AllowMedia: photosOnly(tweet)},
-		{IncludeMedia: true, Safe: true},
-		{CardURL: noFoldURL},
-		{CardURL: withQuery(noFoldURL, "cover=1")},
-		{},
-	} {
-		variants = append(variants, tier(options))
+	var variants []rich.Options
+	cardlessStart := 1
+	if view.NoMedia {
+		variants = []rich.Options{
+			withCard(tier(rich.Options{})),
+			tier(rich.Options{}),
+		}
+	} else {
+		variants = []rich.Options{
+			withCard(tier(rich.Options{IncludeMedia: true})),
+			withCard(tier(rich.Options{IncludeMedia: true, VideoMaxHeight: 480})),
+			withCard(tier(rich.Options{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 360})),
+			withCard(tier(rich.Options{IncludeMedia: true, VideoMaxHeight: 360})),
+			withCard(tier(rich.Options{IncludeMedia: true, VideoAsCover: true})),
+			withCard(tier(rich.Options{IncludeMedia: true, AllowMedia: photosOnly(tweet)})),
+		}
+		cardlessStart = len(variants)
+		for _, options := range []rich.Options{
+			{IncludeMedia: true},
+			{IncludeMedia: true, VideoMaxHeight: 480},
+			{IncludeMedia: true, DirectVideo: true, VideoMaxHeight: 360},
+			{IncludeMedia: true, VideoMaxHeight: 360},
+			{IncludeMedia: true, VideoAsCover: true},
+			{IncludeMedia: true, AllowMedia: photosOnly(tweet)},
+			{IncludeMedia: true, Safe: true},
+			{CardURL: noFoldURL},
+			{CardURL: withQuery(noFoldURL, "cover=1")},
+			{},
+		} {
+			variants = append(variants, tier(options))
+		}
 	}
 	var lastErr error
 	seen := map[string]bool{}
@@ -2208,13 +2241,15 @@ func chosenTarget(chosen map[string]any) (inlineTarget, bool) {
 		flags := parseFlagSuffix(match[2])
 		return inlineTarget{kind: "status", id: match[1], comment: comment, trace: match[3],
 			noFather: flags.noFather, noSon: flags.noSon,
-			translationOnly: flags.translationOnly, photo: flags.photo, refresh: flags.refresh}, true
+			translationOnly: flags.translationOnly, noMedia: flags.noMedia,
+			photo: flags.photo, refresh: flags.refresh}, true
 	}
 	if match := articleResultPattern.FindStringSubmatch(resultID); match != nil {
 		flags := parseFlagSuffix(match[2])
 		return inlineTarget{kind: "article", id: match[1], comment: comment, trace: match[3],
 			noFather: flags.noFather, noSon: flags.noSon,
-			translationOnly: flags.translationOnly, photo: flags.photo, refresh: flags.refresh}, true
+			translationOnly: flags.translationOnly, noMedia: flags.noMedia,
+			photo: flags.photo, refresh: flags.refresh}, true
 	}
 	if match := legacyResultPattern.FindStringSubmatch(resultID); len(match) == 2 {
 		return inlineTarget{kind: "status", id: match[1], comment: comment}, true
@@ -2283,6 +2318,7 @@ type queryFlags struct {
 	noFather        bool
 	noSon           bool
 	translationOnly bool
+	noMedia         bool
 	photo           bool
 	refresh         bool
 }
@@ -2290,7 +2326,7 @@ type queryFlags struct {
 // isViewFlagLetters reports whether every byte is a known view flag letter.
 func isViewFlagLetters(letters string) bool {
 	for _, ch := range letters {
-		if ch != 'f' && ch != 's' && ch != 't' && ch != 'p' && ch != 'r' {
+		if ch != 'f' && ch != 's' && ch != 't' && ch != 'p' && ch != 'r' && ch != 'n' {
 			return false
 		}
 	}
@@ -2313,6 +2349,8 @@ func parseFlagSuffix(suffix string) queryFlags {
 			flags.photo = true
 		case 'r':
 			flags.refresh = true
+		case 'n':
+			flags.noMedia = true
 		}
 	}
 	return flags
@@ -2321,6 +2359,7 @@ func parseFlagSuffix(suffix string) queryFlags {
 func queryFlagsView(flags queryFlags) model.View {
 	return model.View{
 		NoFather: flags.noFather, NoSon: flags.noSon, TranslationOnly: flags.translationOnly,
+		NoMedia: flags.noMedia,
 	}
 }
 
@@ -2356,6 +2395,9 @@ func splitQueryFlags(raw string) (string, string, queryFlags) {
 				}
 				if strings.ContainsRune(lower, 'r') {
 					flags.refresh = true
+				}
+				if strings.ContainsRune(lower, 'n') {
+					flags.noMedia = true
 				}
 				continue
 			}

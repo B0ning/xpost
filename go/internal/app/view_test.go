@@ -26,6 +26,10 @@ func TestCardViewReadsFlags(t *testing.T) {
 		{"?f=1&t=1", model.View{NoFather: true, TranslationOnly: true}},
 		{"?flags=fst", model.View{NoFather: true, NoSon: true, TranslationOnly: true}},
 		{"?flags=fsT", model.View{NoFather: true, NoSon: true, TranslationOnly: true}},
+		{"?noMedia=1", model.View{NoMedia: true}},
+		{"?n=1", model.View{NoMedia: true}},
+		{"?flags=n", model.View{NoMedia: true}},
+		{"?flags=fnt", model.View{NoFather: true, TranslationOnly: true, NoMedia: true}},
 	}
 	for _, tc := range cases {
 		r := httptest.NewRequest("GET", "/api/card/123"+tc.query, nil)
@@ -37,11 +41,12 @@ func TestCardViewReadsFlags(t *testing.T) {
 
 func TestCardKeySeparatesViews(t *testing.T) {
 	seen := map[string]bool{}
-	for mask := range 8 {
+	for mask := range 16 {
 		view := model.View{
 			NoFather:        mask&1 != 0,
 			NoSon:           mask&2 != 0,
 			TranslationOnly: mask&4 != 0,
+			NoMedia:         mask&8 != 0,
 		}
 		key := cardKey("123", view, webCard)
 		if seen[key] {
@@ -55,13 +60,24 @@ func TestCardKeySeparatesViews(t *testing.T) {
 	if key := cardKey("123", model.View{NoFather: true, TranslationOnly: true}, webCard); key != "123#ft" {
 		t.Fatalf("combined key = %q", key)
 	}
+	if key := cardKey("123", model.View{NoMedia: true}, webCard); key != "123#n" {
+		t.Fatalf("no-media key = %q", key)
+	}
+}
+
+func TestTweetViewIgnoresCardOnlyNoMedia(t *testing.T) {
+	r := httptest.NewRequest("GET", "/api/tweet?url=123&noMedia=1&flags=fn", nil)
+	view := viewFromQuery(r.URL.Query())
+	if view.NoMedia || !view.NoFather {
+		t.Fatalf("tweet view = %#v, want card-only no-media parameter ignored", view)
+	}
 }
 
 func TestCardKeySeparatesTelegramAlbumCardKey(t *testing.T) {
 	seen := map[string]bool{}
-	for mask := range 8 {
+	for mask := range 16 {
 		view := model.View{
-			NoFather: mask&1 != 0, NoSon: mask&2 != 0, TranslationOnly: mask&4 != 0,
+			NoFather: mask&1 != 0, NoSon: mask&2 != 0, TranslationOnly: mask&4 != 0, NoMedia: mask&8 != 0,
 		}
 		for _, policy := range []cardPolicy{
 			webCard, telegramFold, telegramNoFold,

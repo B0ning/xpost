@@ -69,7 +69,7 @@ func TestHelpCommandListsFlags(t *testing.T) {
 		t.Fatal("non-command text must not trigger help")
 	}
 	text := helpText()
-	for _, want := range []string{"-f", "-s", "-t", "-p", "-r", "仅显示译文", "图片卡片", "256", "回复", "fy",
+	for _, want := range []string{"-f", "-s", "-t", "-n", "-p", "-r", "仅显示译文", "无图模式", "图片卡片", "256", "回复", "fy",
 		"Guest Mode", "Fragment 用户名", "无需入群", "群/超级群", "纯文字", "单个 X 链接", "统一提示"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("help text lacks %q: %s", want, text)
@@ -84,7 +84,7 @@ func TestHelpCommandListsFlags(t *testing.T) {
 	sent := fake.last("sendMessage")
 	body, _ := sent["text"].(string)
 	if !strings.Contains(body, "-T") || !strings.Contains(body, "-t") ||
-		!strings.Contains(body, "-f") || !strings.Contains(body, "-p") || !strings.Contains(body, "-r") {
+		!strings.Contains(body, "-f") || !strings.Contains(body, "-n") || !strings.Contains(body, "-p") || !strings.Contains(body, "-r") {
 		t.Fatalf("help not updated: %#v", sent)
 	}
 }

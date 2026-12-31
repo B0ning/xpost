@@ -168,6 +168,9 @@ type RenderOptions struct {
 	// NoFold redirects omissions to the source when a Telegram fallback has
 	// no media fold. Web/OG cards always use the source hint.
 	NoFold bool
+	// NoMedia omits post media and link/article visual thumbnails while
+	// keeping avatars, QR and all text panels.
+	NoMedia bool
 }
 
 const emojiWeight = 1000
@@ -262,6 +265,7 @@ func (r *Renderer) RenderWithOptions(ctx context.Context, tweet *model.Tweet, qr
 	for _, node := range nodes {
 		node.telegramAlbum = options.TelegramAlbum
 		node.noFold = options.NoFold
+		node.noMedia = options.NoMedia
 	}
 	nodes[len(nodes)-1].standalone = options.Standalone
 	// Fetch selected images concurrently: serial downloads with a 5s dial timeout
@@ -715,6 +719,7 @@ type cardNode struct {
 	omittedMedia  mediaCounts
 	telegramAlbum bool
 	noFold        bool
+	noMedia       bool
 	standalone    bool
 	photoRow      bool
 	name          string
@@ -831,6 +836,9 @@ func (n *cardNode) mediaHint() string {
 		return ""
 	}
 	summary := n.omittedMedia.summary()
+	if n.noMedia {
+		return "无图模式：已省略 " + summary
+	}
 	if !n.telegramAlbum || n.noFold {
 		notShown := summary + "未显示"
 		if strings.HasSuffix(summary, "GIF") {
@@ -961,34 +969,36 @@ func (r *Renderer) prepareNodes(ctx context.Context, nodes []*cardNode) (err err
 			var inner sync.WaitGroup
 			targets := make([]string, slots)
 			targets[0] = avatarImageURL(node.tweet.Author.Avatar)
-			// Row selection precedes decoding so hidden originals and thumbnail
-			// alternatives are never downloaded. A standalone post over the
-			// media cap draws nothing, so none of its media is fetched either;
-			// the avatar, link card and article cover below still load.
 			limit, row := 0, false
-			if !standaloneMediaOverflow(node) {
-				limit, row = node.photoRowLimit()
-				if row {
-					for m, item := range node.tweet.Media[:limit] {
-						targets[m+1] = item.URL
-					}
-				} else if len(node.tweet.Media) <= maxMedia {
-					omitPhotos, omitGIFs := omittedMediaClasses(node.tweet, node.telegramAlbum)
-					for m, item := range node.tweet.Media {
-						if (omitPhotos && isPostPhoto(item)) || (omitGIFs && isPostGIF(item)) {
-							continue
+			if !node.noMedia {
+				// Row selection precedes decoding so hidden originals and thumbnail
+				// alternatives are never downloaded. A standalone post over the
+				// media cap draws nothing, so none of its media is fetched either;
+				// the avatar, link card and article cover below still load.
+				if !standaloneMediaOverflow(node) {
+					limit, row = node.photoRowLimit()
+					if row {
+						for m, item := range node.tweet.Media[:limit] {
+							targets[m+1] = item.URL
 						}
-						targets[m+1] = mediaURL(item)
+					} else if len(node.tweet.Media) <= maxMedia {
+						omitPhotos, omitGIFs := omittedMediaClasses(node.tweet, node.telegramAlbum)
+						for m, item := range node.tweet.Media {
+							if (omitPhotos && isPostPhoto(item)) || (omitGIFs && isPostGIF(item)) {
+								continue
+							}
+							targets[m+1] = mediaURL(item)
+						}
 					}
 				}
-			}
-			next := 1 + len(node.tweet.Media)
-			if linkURL != "" {
-				targets[next] = linkURL
-				next++
-			}
-			if coverURL != "" {
-				targets[next] = coverURL
+				next := 1 + len(node.tweet.Media)
+				if linkURL != "" {
+					targets[next] = linkURL
+					next++
+				}
+				if coverURL != "" {
+					targets[next] = coverURL
+				}
 			}
 			for t, target := range targets {
 				t := t
@@ -1437,14 +1447,19 @@ func (r *Renderer) prepareNode(ctx context.Context, node *cardNode, images []ima
 	}
 	next := len(node.tweet.Media) + 1
 	var linkImage, articleCover image.Image
-	if linkImageURL(node.tweet) != "" {
-		if next < len(images) {
-			linkImage = images[next]
+	if node.noMedia {
+		// No-media mode keeps all text panels but never uses their visual
+		// thumbnails. Do not read the skipped download slots.
+	} else {
+		if linkImageURL(node.tweet) != "" {
+			if next < len(images) {
+				linkImage = images[next]
+			}
+			next++
 		}
-		next++
-	}
-	if articleCoverURL(node.tweet) != "" && next < len(images) {
-		articleCover = images[next]
+		if articleCoverURL(node.tweet) != "" && next < len(images) {
+			articleCover = images[next]
+		}
 	}
 	if article := node.tweet.Article; article != nil && strings.TrimSpace(article.Title) != "" {
 		r.prepareArticlePreview(node, article, bodyWidthForNode(node), articleCover)
@@ -1482,7 +1497,12 @@ func (r *Renderer) prepareNode(ctx context.Context, node *cardNode, images []ima
 	// Non-row nodes keep the old count/height/ratio rules. Past the count
 	// limit, they show no partial grid. Standalone posts over the media cap
 	// skip every media item (and every type) before any other rule.
-	if standaloneMediaOverflow(node) {
+	if node.noMedia {
+		for _, item := range node.tweet.Media {
+			omittedMedia.add(item)
+			omitted++
+		}
+	} else if standaloneMediaOverflow(node) {
 		for _, item := range node.tweet.Media {
 			omittedMedia.add(item)
 			omitted++

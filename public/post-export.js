@@ -119,6 +119,11 @@ function mediaOmissionHint(omitted, remaining) {
   return remaining > 0 ? `另有 ${notShown}` : notShown;
 }
 
+function noMediaOmissionHint(items) {
+  const summary = omittedMediaSummary(items);
+  return summary ? `无图模式：已省略 ${summary}` : '';
+}
+
 function drawAvatar(ctx, image, author, x, y, size) {
   const radius = size / 2;
   if (image) {
@@ -514,7 +519,7 @@ function drawNotePanel(ctx, layout, x, y, width) {
 
 async function renderBounded(tweet, {
   mime = 'image/png', quality = 0.94, paginate = false, sliceHeight = 1600, scale = 3,
-  signal, mediaFetch, onMediaError, preview = false,
+  signal, mediaFetch, onMediaError, preview = false, noMedia = false,
 }) {
   const width = WIDTH;
   const pixelWidth = Math.round(width * scale);
@@ -572,7 +577,10 @@ async function renderBounded(tweet, {
   const allPhotos = media.length > 0 && mediaKinds.every((kind) => kind === 'photo');
   let exportMedia;
   let omittedMedia = [];
-  if (standalone && media.length > 3) {
+  if (noMedia) {
+    exportMedia = [];
+    omittedMedia = media.slice();
+  } else if (standalone && media.length > 3) {
     exportMedia = [];
     omittedMedia = media.slice();
   } else if (standalone && media.length <= 3 && gifCount > 1) {
@@ -583,24 +591,25 @@ async function renderBounded(tweet, {
   } else {
     exportMedia = media.slice(0, 4);
   }
-  const photoRow = cleanStandalone && allPhotos && media.length <= 3;
+  const photoRow = !noMedia && cleanStandalone && allPhotos && media.length <= 3;
   const mainImages = exportMedia.map((item) => imageFor(photoRow ? item.url : mediaImageUrl(item), 12000));
   for (const item of [tweet, ...chain, ...quoteItems]) {
     imageFor(item.author?.avatar);
+    if (noMedia) continue;
     if (item !== tweet) {
       const mediaItem = (item.media ?? []).find((media) => mediaImageUrl(media) || media.videoUrl);
       if (mediaItem) imageFor(mediaImageUrl(mediaItem), 12000);
     }
     imageFor(cardOf(item)?.image, 12000);
   }
-  imageFor(tweet.article?.cover, 12000);
+  if (!noMedia) imageFor(tweet.article?.cover, 12000);
   await Promise.all(assets.values());
   signal.throwIfAborted();
   const mainTranslation = tweet.translation
     ? stripLinkCardUrl(decodeEntities(tweet.translation), mainLink)
     : '';
   const avatar = await imageFor(tweet.author?.avatar);
-  const linkImage = mainLink?.image ? await imageFor(mainLink.image, 12000) : null;
+  const linkImage = !noMedia && mainLink?.image ? await imageFor(mainLink.image, 12000) : null;
 
   const timeline = quoteItems.length > 0;
   const mainTextX = padding;
@@ -618,7 +627,7 @@ async function renderBounded(tweet, {
   const images = await Promise.all(mainImages);
   const usable = exportMedia.map((item, index) => ({ item, image: images[index] }))
     .filter((entry) => entry.image || canvasMediaKind(entry.item) !== 'photo');
-  const mediaHint = omittedMedia.length ? mediaOmissionHint(omittedMedia, usable.length) : '';
+  const mediaHint = noMedia ? noMediaOmissionHint(media) : omittedMedia.length ? mediaOmissionHint(omittedMedia, usable.length) : '';
   const gap = 12;
   const mediaWidth = mainTextW;
   const maxMediaH = 1400;
@@ -667,11 +676,11 @@ async function renderBounded(tweet, {
     measure.font = fontSub;
     const lines = wrapBody(measure, text, parentInner).slice(0, 4);
     const transLines = translation ? wrapBody(measure, translation, parentInner).slice(0, 3) : [];
-    const mediaItem = (item.media ?? []).find((media) => mediaImageUrl(media) || media.videoUrl);
+    const mediaItem = noMedia ? null : (item.media ?? []).find((media) => mediaImageUrl(media) || media.videoUrl);
     const [pAvatar, pMediaImage, pCardImage] = await Promise.all([
       imageFor(item.author?.avatar),
-      imageFor(mediaItem ? mediaImageUrl(mediaItem) : '', 12000),
-      imageFor(card?.image, 12000),
+      mediaItem ? imageFor(mediaImageUrl(mediaItem), 12000) : null,
+      !noMedia && card?.image ? imageFor(card.image, 12000) : null,
     ]);
     const ratio = pMediaImage
       ? pMediaImage.height / pMediaImage.width
@@ -704,11 +713,11 @@ async function renderBounded(tweet, {
     measure.font = fontSub;
     const lines = wrapBody(measure, text, inner).slice(0, index === 0 ? 12 : 8);
     const transLines = translation ? wrapBody(measure, translation, inner).slice(0, 4) : [];
-    const mediaItem = (item.media ?? []).find((media) => mediaImageUrl(media) || media.videoUrl);
+    const mediaItem = noMedia ? null : (item.media ?? []).find((media) => mediaImageUrl(media) || media.videoUrl);
     const [qAvatar, qMediaImage, qCardImage] = await Promise.all([
       imageFor(item.author?.avatar),
-      imageFor(mediaItem ? mediaImageUrl(mediaItem) : '', 12000),
-      imageFor(card?.image, 12000),
+      mediaItem ? imageFor(mediaImageUrl(mediaItem), 12000) : null,
+      !noMedia && card?.image ? imageFor(card.image, 12000) : null,
     ]);
     const ratio = qMediaImage
       ? qMediaImage.height / qMediaImage.width
@@ -734,7 +743,7 @@ async function renderBounded(tweet, {
   const article = tweet.article?.title ? tweet.article : null;
   let articleLayout = null;
   if (article) {
-    const articleCover = article.cover ? await imageFor(article.cover, 12000) : null;
+    const articleCover = !noMedia && article.cover ? await imageFor(article.cover, 12000) : null;
     const articleInner = parentWidth - 20;
     const coverWidth = 160;
     const coverHeight = 84;

@@ -244,11 +244,12 @@ func (t *Tweet) IsStandalone() bool {
 		t.Quote == nil && !t.HadQuote && !t.QuoteUnavailable && t.QuoteOmitted == 0
 }
 
-// View selects which thread nodes and body text are presented.
+// View selects which thread nodes, body text and media are presented.
 type View struct {
 	NoFather        bool
 	NoSon           bool
 	TranslationOnly bool
+	NoMedia         bool
 }
 
 // Flags is the canonical view suffix shared by message ids and card caches.
@@ -262,6 +263,9 @@ func (v View) Flags() string {
 	}
 	if v.TranslationOnly {
 		flags = append(flags, 't')
+	}
+	if v.NoMedia {
+		flags = append(flags, 'n')
 	}
 	return string(flags)
 }

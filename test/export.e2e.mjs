@@ -209,6 +209,22 @@ try {
     return { complete: img.complete, width: img.naturalWidth, height: img.naturalHeight };
   });
   if (!preview.complete || preview.width < 600) throw new Error(`预览图未渲染：${JSON.stringify(preview)}`);
+  if (!(await page.locator('.export-no-media').count())) throw new Error('导出预览缺少无图模式开关');
+  const previewSrc = await page.locator('.viewer-image').getAttribute('src');
+  await page.check('.export-no-media');
+  await page.waitForFunction((previous) => {
+    const img = document.querySelector('.viewer-image');
+    return img?.complete && img.naturalWidth > 0 && img.src !== previous &&
+      !document.querySelector('.export-no-media')?.disabled;
+  }, previewSrc);
+  const noMediaPreview = await page.locator('.viewer-image[src]').evaluate(async (img) => {
+    await img.decode();
+    return { complete: img.complete, width: img.naturalWidth, height: img.naturalHeight };
+  });
+  if (!noMediaPreview.complete || noMediaPreview.width !== preview.width ||
+      !(await page.locator('.export-no-media').isChecked())) {
+    throw new Error(`无图模式预览未重绘：${JSON.stringify({ preview, noMediaPreview })}`);
+  }
 
   await page.selectOption('.export-format', 'image/jpeg');
   await page.check('.export-paginate');
@@ -317,7 +333,7 @@ try {
   console.log('三图导出 OK（3 张全部加载，DOM 照片保留）');
 
   let rowCase = 0;
-  const readPhotoPng = (target, fixture) => target.evaluate(async (fixture) => {
+  const readPhotoPng = (target, fixture, options = {}) => target.evaluate(async ({ fixture, options }) => {
     const { renderImage } = await import('/post-export.js');
     const texts = [];
     const proto = CanvasRenderingContext2D.prototype;
@@ -328,7 +344,7 @@ try {
     };
     const render = async (source) => {
       texts.length = 0;
-      const bitmap = await createImageBitmap(await renderImage(source));
+      const bitmap = await createImageBitmap(await renderImage(source, options));
       const canvas = document.createElement('canvas');
       canvas.width = bitmap.width; canvas.height = bitmap.height;
       const context = canvas.getContext('2d');
@@ -352,7 +368,7 @@ try {
     } finally {
       proto.fillText = originalFillText;
     }
-  }, fixture);
+  }, { fixture, options });
 
   const photoFixture = (count, { tall = false, ...fields } = {}) => {
     const caseId = ++rowCase;
@@ -422,6 +438,33 @@ try {
 
   const empty = await checkPhotoExport(page, mediaRequests, photoFixture(0), 0);
   if (empty.bounds.some(Boolean)) throw new Error('无媒体导出出现了照片');
+  const noMediaBefore = mediaRequests.length;
+  const noMedia = await readPhotoPng(page, mediaFixture(['photo', 'photo', 'video', 'gif']), { noMedia: true });
+  const noMediaRequests = mediaRequests.slice(noMediaBefore).filter((url) => url.includes('/media/export-row-'));
+  if (noMedia.bounds.some(Boolean) || noMediaRequests.length ||
+      !noMedia.texts.includes('无图模式：已省略 2 张图片、1 个视频、1 个 GIF')) {
+    throw new Error(`无图模式仍显示或请求配图：${JSON.stringify({ noMedia, noMediaRequests })}`);
+  }
+  const noMediaPreviewBefore = mediaRequests.length;
+  const noMediaText = await readPhotoPng(page, photoFixture(1, {
+    standalone: false,
+    linkCard: {
+      url: 'https://example.com/no-media', domain: 'example.com', title: 'Link title',
+      description: 'Link description', image: 'https://pbs.twimg.com/media/export-nomedia-link.jpg',
+    },
+    article: {
+      title: 'Article title', url: 'https://x.com/i/article/1',
+      cover: 'https://pbs.twimg.com/media/export-nomedia-cover.jpg',
+      previewText: 'Article preview', body: [{ text: 'Article body' }],
+    },
+  }), { noMedia: true });
+  const previewRequests = mediaRequests.slice(noMediaPreviewBefore)
+    .filter((url) => url.includes('/media/export-row-') || url.includes('/media/export-nomedia-'));
+  if (previewRequests.length || noMediaText.bounds.some(Boolean) ||
+      !noMediaText.texts.some((text) => text.includes('Link title')) ||
+      !noMediaText.texts.some((text) => text.includes('Article title'))) {
+    throw new Error(`无图模式丢失文字预览卡或仍请求图片：${JSON.stringify({ noMediaText, previewRequests })}`);
+  }
   for (const count of [1, 2, 3]) assertRow(await checkPhotoExport(page, mediaRequests, photoFixture(count), count), count);
   const overflow = await checkPhotoExport(page, mediaRequests, photoFixture(4), 0);
   if (overflow.bounds.some(Boolean) || overflow.height - empty.height !== 31 * 3
@@ -581,7 +624,8 @@ try {
       throw new Error('移动端预览图无法放大');
     }
     await mobilePage.locator('.viewer-image').click();
-    if (await mobilePage.locator('.export-option').count() !== 2) throw new Error('移动端导出选项缺失');
+    if (await mobilePage.locator('.export-option').count() !== 3 ||
+        await mobilePage.locator('.export-no-media').count() !== 1) throw new Error('移动端导出选项缺失');
     // Response numbers stay in the side rail and do not affect export pixels.
     const mobileRender = await mobilePage.evaluate(async (tweet) => {
       const { renderImage } = await import('/post-export.js');

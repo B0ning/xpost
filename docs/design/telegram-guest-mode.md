@@ -55,7 +55,7 @@
 4. 触发消息 `sender_chat` 非空（匿名管理员/频道身份）时，V1 与 #45 保持一致：拒绝（固定错误），不进入解析；不新增匿名管理员解析路径。
 5. 不支持直接 `@BOT <X link>`（无回复）：guest V1 返回固定错误，不作为 guest 解析入口；触发消息自身即使带 X 链接也不提取。
 
-满足条件后，以被回复目标的链接构造 `deliveryTarget`：`kind`/`id`/`link` 来自 #45 的 `supportedXLink`；默认视图（含推文翻译），不解析触发消息的 `-f/-s/-t/-p/-r`（guest 无 flags）。
+满足条件后，以被回复目标的链接构造 `deliveryTarget`：`kind`/`id`/`link` 来自 #45 的 `supportedXLink`；默认视图（含推文翻译），不解析触发消息的 `-f/-s/-t/-n/-p/-r`（guest 无 flags）。
 
 ### 3.3 消息类型矩阵与拒绝文本
 
