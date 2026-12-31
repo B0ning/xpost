@@ -717,7 +717,7 @@ func TestAllProvidersFailedSanitizedAndTraceMetrics(t *testing.T) {
 			continue
 		}
 		attemptEvents++
-		for _, field := range []string{"group_id=", "group_name=", "provider_id=", "provider_name=", "provider_revision=", "chain_index=", "attempt=", "error_class=", "error_detail=", "duration_ms=", "outcome=", "fallback=", "selected="} {
+		for _, field := range []string{"group_id=", "group_name=", "provider_id=", "provider_name=", "provider_revision=", "chain_index=", "attempt=", "error_class=", "error_detail=", "duration_ms=", "outcome=", "fallback=", "selected=", "unit=", "unit_code="} {
 			if !strings.Contains(event.Detail, field) {
 				t.Fatalf("trace event missing %s: %s", field, event.Detail)
 			}
@@ -730,6 +730,13 @@ func TestAllProvidersFailedSanitizedAndTraceMetrics(t *testing.T) {
 				t.Fatalf("trace leaked %q: %s", forbidden, event.Detail)
 			}
 		}
+	}
+	logText := logs.String()
+	if !strings.Contains(logText, `"unit":`) {
+		t.Fatalf("legacy unit field missing from structured diagnostics: %s", logText)
+	}
+	if !strings.Contains(logText, `"unit_code":0`) && !strings.Contains(logText, `"unit_code":4`) {
+		t.Fatalf("numeric unit_code missing from structured diagnostics: %s", logText)
 	}
 	if attemptEvents != 3 {
 		t.Fatalf("attempt trace events = %d, want 3 (a retried once + b)", attemptEvents)
@@ -750,7 +757,7 @@ func TestAllProvidersFailedSanitizedAndTraceMetrics(t *testing.T) {
 			t.Fatalf("unbounded failure class label %q", class)
 		}
 	}
-	logText := logs.String()
+	logText = logs.String()
 	for _, want := range []string{
 		`"msg":"translate attempt failed"`,
 		`"provider_revision"`,

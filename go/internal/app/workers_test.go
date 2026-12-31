@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -79,7 +80,7 @@ func (failHandler) Handle(context.Context, map[string]any) error { return errors
 
 func TestUpdateQueueRejectsWhenFull(t *testing.T) {
 	metrics := &serverMetrics{}
-	q := &updateQueue{ch: make(chan map[string]any, 1), metrics: metrics}
+	q := &updateQueue{ch: make(chan queuedUpdate, 1), metrics: metrics}
 	if !q.submit(map[string]any{"update_id": 1}) {
 		t.Fatal("first submit must be accepted")
 	}
@@ -94,6 +95,118 @@ func TestUpdateQueueRejectsWhenFull(t *testing.T) {
 	}
 }
 
+type traceQueueHandler struct {
+	seen chan string
+}
+
+func (h traceQueueHandler) Handle(ctx context.Context, update map[string]any) error {
+	id := trace.ID(ctx)
+	trace.Log(ctx, "queue-test", "handled")
+	h.seen <- id + ":" + trace.Retention(ctx)
+	return nil
+}
+
+func TestWebhookWorkerSharesTransportCorrelation(t *testing.T) {
+	t.Setenv(logging.LevelEnv, "debug")
+	t.Setenv(logging.FormatEnv, "json")
+	previous := logging.Default()
+	var logs bytes.Buffer
+	logging.SetDefault(logging.New(&logs))
+	t.Cleanup(func() { logging.SetDefault(previous) })
+	const token = "{{SECRET_telegram_worker_contract}}"
+	store := trace.NewStore(10, 30)
+	h := New(Config{TelegramToken: token, Traces: store})
+	seen := make(chan string, 1)
+	h.updates.handler = traceQueueHandler{seen: seen}
+	request := httptest.NewRequest(http.MethodPost, "/tg/webhook", strings.NewReader(`{"update_id":31,"message":{"message_id":5,"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"private body"}}`))
+	request.Header.Set("x-telegram-bot-api-secret-token", h.telegram.Secret())
+	response := httptest.NewRecorder()
+	h.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("webhook = %d, want 200: %s", response.Code, response.Body.String())
+	}
+	select {
+	case got := <-seen:
+		if !strings.HasSuffix(got, ":not_tracked") {
+			t.Fatalf("worker transport trace retention = %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("webhook worker did not handle update")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := h.Shutdown(ctx); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(logs.Bytes()))
+	var enqueue, terminal, httpEvent map[string]any
+	for {
+		var row map[string]any
+		if err := decoder.Decode(&row); err != nil {
+			break
+		}
+		if row["event"] == "telegram_update" && row["stage"] == "enqueue" {
+			enqueue = row
+		}
+		if row["event"] == "telegram_update" && row["stage"] == "worker" {
+			terminal = row
+		}
+		if row["event"] == "http_request" && row["path"] == "/tg/webhook" {
+			httpEvent = row
+		}
+	}
+	if enqueue == nil || terminal == nil || httpEvent == nil {
+		t.Fatalf("missing webhook/worker lifecycle records: %s", logs.String())
+	}
+	for _, field := range []string{"trace_id", "request_id", "operation_id"} {
+		if enqueue[field] == nil || terminal[field] != enqueue[field] {
+			t.Fatalf("%s not joined across enqueue and worker: enqueue=%#v worker=%#v", field, enqueue, terminal)
+		}
+	}
+	if httpEvent["trace_id"] != enqueue["trace_id"] || httpEvent["request_id"] != enqueue["request_id"] {
+		t.Fatalf("HTTP response and queue lifecycle not joined: http=%#v enqueue=%#v", httpEvent, enqueue)
+	}
+}
+
+func TestQueuedUpdateKeepsTransportIDUntrackedUntilBusinessWork(t *testing.T) {
+	store := trace.NewStore(10, 20)
+	seen := make(chan string, 1)
+	metrics := &serverMetrics{}
+	q := &updateQueue{
+		ch: make(chan queuedUpdate, 1), handler: traceQueueHandler{seen: seen},
+		metrics: metrics, name: "webhook",
+	}
+	id := trace.NewID()
+	parent := trace.WithID(context.Background(), id)
+	if !q.submitContext(parent, map[string]any{"message": map[string]any{}}) {
+		t.Fatal("submit rejected")
+	}
+	close(q.ch)
+	workerDone := make(chan struct{})
+	go func() {
+		q.work()
+		close(workerDone)
+	}()
+	select {
+	case got := <-seen:
+		if got != id+":not_tracked" {
+			t.Fatalf("worker transport trace = %q, want %q", got, id+":not_tracked")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("worker did not handle queued update")
+	}
+	select {
+	case <-workerDone:
+	case <-time.After(time.Second):
+		t.Fatal("queue worker did not exit")
+	}
+	if _, tracked := store.Snapshot(id); tracked {
+		t.Fatal("queue transport allocated a business trace before handler classification")
+	}
+	if metrics.updatesDone.Load() != 1 {
+		t.Fatalf("done=%d want 1", metrics.updatesDone.Load())
+	}
+}
 func TestHandleUpdateCountsFailures(t *testing.T) {
 	metrics := &serverMetrics{}
 	handleUpdate(context.Background(), map[string]any{"update_id": 1}, failHandler{}, timeSecond(), metrics)
@@ -113,18 +226,64 @@ func TestHandleUpdateRecoversPanic(t *testing.T) {
 	}
 }
 
+type failedOutcomeHandler struct{}
+
+func (failedOutcomeHandler) Handle(context.Context, map[string]any) error {
+	return context.DeadlineExceeded
+}
+func (failedOutcomeHandler) HandleWithOutcome(context.Context, map[string]any) (error, string) {
+	return context.DeadlineExceeded, "failed"
+}
+
+type deadlineNilHandler struct{}
+
+func (deadlineNilHandler) Handle(ctx context.Context, _ map[string]any) error {
+	<-ctx.Done()
+	return nil
+}
+
+func TestHandleUpdateDeadlineWinsAfterHandlerReturnsNil(t *testing.T) {
+	previous := logging.Default()
+	var logs bytes.Buffer
+	logging.SetDefault(logging.New(&logs))
+	t.Cleanup(func() { logging.SetDefault(previous) })
+	metrics := &serverMetrics{}
+	handleUpdate(context.Background(), map[string]any{"update_id": 1}, deadlineNilHandler{}, 10*time.Millisecond, metrics)
+	if metrics.updatesDone.Load() != 0 || metrics.updatesFailed.Load() != 1 {
+		t.Fatalf("done=%d failed=%d, want 0/1", metrics.updatesDone.Load(), metrics.updatesFailed.Load())
+	}
+	if !strings.Contains(logs.String(), `"outcome":"timeout"`) {
+		t.Fatalf("timeout terminal missing: %s", logs.String())
+	}
+}
+
+func TestHandleUpdateClassifiesFailedOutcomeTimeout(t *testing.T) {
+	previous := logging.Default()
+	var logs bytes.Buffer
+	logging.SetDefault(logging.New(&logs))
+	t.Cleanup(func() { logging.SetDefault(previous) })
+	metrics := &serverMetrics{}
+	handleUpdate(context.Background(), map[string]any{"update_id": 1}, failedOutcomeHandler{}, time.Second, metrics)
+	if got := metrics.updatesFailed.Load(); got != 1 {
+		t.Fatalf("failed=%d, want 1", got)
+	}
+	if !strings.Contains(logs.String(), `"outcome":"timeout"`) {
+		t.Fatalf("timeout outcome missing from worker terminal: %s", logs.String())
+	}
+}
+
 func TestMetricsExposesQueueAndWorkerCounters(t *testing.T) {
 	metrics := &serverMetrics{}
 	metrics.updatesQueued.Add(2)
 	metrics.cardsDone.Add(3)
 	s := &server{
 		metrics:     metrics,
-		updates:     &updateQueue{ch: make(chan map[string]any, 4), metrics: metrics},
-		fastUpdates: &updateQueue{ch: make(chan map[string]any, 4), metrics: metrics},
-		chosen:      &updateQueue{ch: make(chan map[string]any, 4), metrics: metrics},
+		updates:     &updateQueue{ch: make(chan queuedUpdate, 4), metrics: metrics},
+		fastUpdates: &updateQueue{ch: make(chan queuedUpdate, 4), metrics: metrics},
+		chosen:      &updateQueue{ch: make(chan queuedUpdate, 4), metrics: metrics},
 	}
-	s.updates.ch <- map[string]any{}
-	s.chosen.ch <- map[string]any{}
+	s.updates.ch <- queuedUpdate{update: map[string]any{}}
+	s.chosen.ch <- queuedUpdate{update: map[string]any{}}
 	rec := &responseRecorder{}
 	s.metricsHandler(rec, nil)
 	body := rec.body.String()
@@ -146,9 +305,9 @@ func TestMetricsExposesFailureCounters(t *testing.T) {
 	sm := &serverMetrics{}
 	s := &server{
 		metrics:     sm,
-		updates:     &updateQueue{ch: make(chan map[string]any, 4)},
-		fastUpdates: &updateQueue{ch: make(chan map[string]any, 4)},
-		chosen:      &updateQueue{ch: make(chan map[string]any, 4)},
+		updates:     &updateQueue{ch: make(chan queuedUpdate, 4)},
+		fastUpdates: &updateQueue{ch: make(chan queuedUpdate, 4)},
+		chosen:      &updateQueue{ch: make(chan queuedUpdate, 4)},
 	}
 	upstreamBefore := metrics.UpstreamFailureCount(metrics.UpstreamStatus, metrics.ReasonError)
 	translateBefore := metrics.TranslateFailureCount(metrics.TranslateTweet, metrics.ReasonError)
@@ -184,9 +343,9 @@ func TestMetricsExposesTranslationFallbackCounters(t *testing.T) {
 	fallbackMetrics := &serverMetrics{}
 	s := &server{
 		metrics: fallbackMetrics, translator: translator,
-		updates:     &updateQueue{ch: make(chan map[string]any, 1), metrics: fallbackMetrics},
-		fastUpdates: &updateQueue{ch: make(chan map[string]any, 1), metrics: fallbackMetrics},
-		chosen:      &updateQueue{ch: make(chan map[string]any, 1), metrics: fallbackMetrics},
+		updates:     &updateQueue{ch: make(chan queuedUpdate, 1), metrics: fallbackMetrics},
+		fastUpdates: &updateQueue{ch: make(chan queuedUpdate, 1), metrics: fallbackMetrics},
+		chosen:      &updateQueue{ch: make(chan queuedUpdate, 1), metrics: fallbackMetrics},
 	}
 	rec := &responseRecorder{}
 	s.metricsHandler(rec, nil)
@@ -228,9 +387,9 @@ func (r *responseRecorder) Write(b []byte) (int, error) { return r.body.Write(b)
 func (r *responseRecorder) WriteHeader(code int)        { r.code = code }
 
 func TestQueueForSeparatesInlineQueries(t *testing.T) {
-	slow := &updateQueue{ch: make(chan map[string]any, 1)}
-	fast := &updateQueue{ch: make(chan map[string]any, 1)}
-	chosen := &updateQueue{ch: make(chan map[string]any, 1)}
+	slow := &updateQueue{ch: make(chan queuedUpdate, 1)}
+	fast := &updateQueue{ch: make(chan queuedUpdate, 1)}
+	chosen := &updateQueue{ch: make(chan queuedUpdate, 1)}
 	s := &server{updates: slow, fastUpdates: fast, chosen: chosen}
 	if got := s.queueFor(map[string]any{"inline_query": map[string]any{}}); got != fast {
 		t.Fatal("inline_query must use the fast queue")
@@ -243,6 +402,22 @@ func TestQueueForSeparatesInlineQueries(t *testing.T) {
 	}
 	if got := s.queueFor(map[string]any{"message": map[string]any{}}); got != slow {
 		t.Fatal("message must use the slow queue")
+	}
+}
+
+func TestStoppedQueueAdmissionIsNotBufferedAbandonment(t *testing.T) {
+	life := newLifecycle()
+	metrics := &serverMetrics{}
+	queue := &updateQueue{ch: make(chan queuedUpdate, 1), metrics: metrics, life: life, name: "webhook"}
+	queue.stop()
+	if queue.submit(map[string]any{"message": map[string]any{}}) {
+		t.Fatal("stopped queue accepted work")
+	}
+	if got := metrics.updatesDropped.Load(); got != 1 {
+		t.Fatalf("dropped=%d, want 1", got)
+	}
+	if got := metrics.updatesAbandoned.Load(); got != 0 {
+		t.Fatalf("abandoned=%d, want 0 for rejected admission", got)
 	}
 }
 
@@ -271,6 +446,9 @@ func TestLifecycleQueueDiscardsBufferedUpdatesAfterStop(t *testing.T) {
 	}
 	if got := metrics.updatesDropped.Load(); got != 1 {
 		t.Fatalf("dropped updates = %d, want 1", got)
+	}
+	if got := metrics.updatesAbandoned.Load(); got != 1 {
+		t.Fatalf("abandoned updates = %d, want 1", got)
 	}
 }
 

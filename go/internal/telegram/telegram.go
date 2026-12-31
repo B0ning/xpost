@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -91,6 +92,9 @@ type Config struct {
 	// DisableGuestQueries opts out of Telegram Guest Mode
 	// (TELEGRAM_GUEST_QUERIES=0). The zero value keeps guest mode enabled.
 	DisableGuestQueries bool
+	// DisablePrivateAutoTranslate disables only implicit private-chat text and
+	// caption translation. Explicit inline fy, /fy replies, and X parsing stay enabled.
+	DisablePrivateAutoTranslate bool
 	// InlineReassertDelay schedules one delayed edit of a successful inline
 	// final rich message with an invisible marker at the start of its footer.
 	// Telegram occasionally acknowledges the first edit while the client still
@@ -131,6 +135,7 @@ type traceBinding struct {
 	id        string
 	flags     string
 	comment   string
+	actor     string
 	messageID string
 	at        time.Time
 }
@@ -174,6 +179,9 @@ func (h *Handler) Secret() string {
 
 func (h *Handler) ensureTrace(ctx context.Context) (context.Context, string) {
 	if id := trace.ID(ctx); id != "" {
+		if h.cfg.Traces != nil && trace.Retention(ctx) == "not_tracked" {
+			ctx = h.cfg.Traces.Track(ctx)
+		}
 		return ctx, id
 	}
 	if h.cfg.Traces == nil {
@@ -181,6 +189,15 @@ func (h *Handler) ensureTrace(ctx context.Context) (context.Context, string) {
 	}
 	id := h.cfg.Traces.Start()
 	return h.cfg.Traces.ToContext(ctx, id), id
+}
+
+func updateActorKey(object map[string]any) string {
+	from := mapField(object["from"])
+	id := botID(from["id"])
+	if id == "" {
+		return ""
+	}
+	return botFingerprint("actor", id, "")
 }
 
 func (h *Handler) bindTrace(ctx context.Context, target inlineTarget) {
@@ -208,48 +225,60 @@ func (h *Handler) bindTrace(ctx context.Context, target inlineTarget) {
 	}
 	h.traceBindings[id] = traceBinding{
 		kind: target.kind, id: target.id, flags: target.flagSuffix(),
-		comment: target.comment, at: time.Now(),
+		comment: target.comment, actor: target.actor, at: time.Now(),
 	}
 }
 
 // resolveTrace accepts an embedded trace only when it is live and bound to the
-// same kind/id/flags/comment. A stale, forged, or cross-message id falls back
-// to a fresh trace instead of attaching the wrong history.
-func (h *Handler) resolveTrace(ctx context.Context, id string, target inlineTarget, tokenComment, messageID string) (context.Context, string, bool) {
+// same actor, target, flags, comment and inline message. Rejected bindings do
+// not mutate stored state; callers log only the bounded reason category.
+func (h *Handler) resolveTrace(ctx context.Context, id string, target inlineTarget, tokenComment, messageID string) (context.Context, string, bool, string) {
 	id = strings.TrimSpace(id)
 	if !validTraceID(id) {
 		ctx, _ = h.ensureTrace(ctx)
-		return ctx, "", false
+		return ctx, "", false, "invalid_reference"
 	}
 	h.traceMu.Lock()
 	binding, ok := h.traceBindings[id]
-	if ok && binding.messageID == "" && messageID != "" {
-		binding.messageID = messageID
-		h.traceBindings[id] = binding
+	reason := ""
+	switch {
+	case !ok:
+		reason = "binding_missing"
+	case target.actor == "" || binding.actor == "" || binding.actor != target.actor:
+		reason = "actor_mismatch"
+	case binding.kind != target.kind || binding.id != target.id || binding.flags != target.flagSuffix():
+		reason = "target_mismatch"
+	case binding.messageID != "" && (messageID == "" || binding.messageID != messageID):
+		reason = "message_mismatch"
+	case tokenComment != "" && binding.comment != "" && tokenComment != binding.comment:
+		reason = "comment_mismatch"
+	}
+	if reason == "" && h.cfg.Traces != nil {
+		if _, live := h.cfg.Traces.Lookup(id); !live {
+			reason = "expired"
+		}
+	}
+	if reason == "" && binding.messageID == "" {
+		if messageID == "" {
+			reason = "message_missing"
+		} else {
+			binding.messageID = messageID
+			h.traceBindings[id] = binding
+		}
 	}
 	h.traceMu.Unlock()
-	if !ok || binding.kind != target.kind || binding.id != target.id ||
-		binding.flags != target.flagSuffix() ||
-		(binding.messageID != "" && messageID != "" && binding.messageID != messageID) {
+	if reason != "" {
 		ctx, _ = h.ensureTrace(ctx)
-		return ctx, "", false
-	}
-	if tokenComment != "" && binding.comment != "" && tokenComment != binding.comment {
-		ctx, _ = h.ensureTrace(ctx)
-		return ctx, "", false
+		return ctx, "", false, reason
 	}
 	if h.cfg.Traces != nil {
-		if _, live := h.cfg.Traces.Lookup(id); !live {
-			ctx, _ = h.ensureTrace(ctx)
-			return ctx, "", false
-		}
 		ctx = h.cfg.Traces.ToContext(ctx, id)
 	}
 	comment := binding.comment
 	if tokenComment != "" {
 		comment = tokenComment
 	}
-	return ctx, comment, true
+	return ctx, comment, true, ""
 }
 
 func (h *Handler) beginRecoveryOwner(key string) bool {
@@ -291,18 +320,37 @@ func (h *Handler) beginRecovery(key string) bool {
 // Handle accepts the map format used by direct callers. Webhook workers call
 // HandleUpdate with the envelope selected by DecodeUpdate.
 func (h *Handler) Handle(ctx context.Context, raw map[string]any) error {
+	err, outcome := h.HandleWithOutcome(ctx, raw)
+	if outcome == "ignored" || outcome == "replayed" || outcome == "guest_answer_failed" {
+		return nil
+	}
+	return err
+}
+
+// HandleWithOutcome preserves intentional worker outcomes for queue telemetry;
+// Handle keeps the historical nil result for direct callers of ignored/replayed
+// updates.
+func (h *Handler) HandleWithOutcome(ctx context.Context, raw map[string]any) (error, string) {
 	kinds := [...]UpdateKind{UpdateGuestMessage, UpdateMessage, UpdateCallbackQuery, UpdateChosenInlineResult, UpdateInlineQuery}
 	for _, kind := range kinds {
 		payload, _ := raw[string(kind)].(map[string]any)
 		if payload != nil {
 			err := h.handleUpdate(ctx, text(raw["update_id"]), kind, payload)
-			if err == ErrUpdateIgnored || err == ErrUpdateReplay {
-				return nil
+			switch err {
+			case nil:
+				return nil, "completed"
+			case ErrUpdateIgnored:
+				return err, "ignored"
+			case ErrUpdateReplay:
+				return err, "replayed"
+			case errGuestPlaceholderFailed:
+				return err, "guest_answer_failed"
+			default:
+				return err, "failed"
 			}
-			return err
 		}
 	}
-	return nil
+	return ErrUpdateIgnored, "ignored"
 }
 
 func (h *Handler) HandleUpdate(ctx context.Context, update Update) error {
@@ -336,17 +384,14 @@ func (h *Handler) handleUpdate(ctx context.Context, id string, kind UpdateKind, 
 		ctx, _ = h.ensureTrace(ctx)
 		logUpdateDetail(ctx, kind, payload)
 		return h.handleMessage(ctx, payload, plan)
-	case UpdateCallbackQuery, UpdateChosenInlineResult, UpdateInlineQuery:
+	case UpdateCallbackQuery:
+		return h.handleCallback(ctx, payload)
+	case UpdateChosenInlineResult:
+		return h.handleChosen(ctx, payload)
+	case UpdateInlineQuery:
 		ctx, _ = h.ensureTrace(ctx)
 		logUpdateDetail(ctx, kind, payload)
-		switch kind {
-		case UpdateCallbackQuery:
-			return h.handleCallback(ctx, payload)
-		case UpdateChosenInlineResult:
-			return h.handleChosen(ctx, payload)
-		default:
-			return h.handleInline(ctx, payload)
-		}
+		return h.handleInline(ctx, payload)
 	default:
 		return ErrUpdateIgnored
 	}
@@ -390,6 +435,7 @@ func (h *Handler) handleInline(ctx context.Context, inline map[string]any) error
 	}
 	inlineTrace := trace.ID(ctx)
 	target.trace = inlineTrace
+	target.actor = updateActorKey(inline)
 	h.bindTrace(ctx, target)
 	// Telegram truncates the query at 256 characters before we ever see it. Say
 	// so instead of silently rendering a clipped comment.
@@ -463,6 +509,7 @@ type inlineTarget struct {
 	id              string
 	comment         string
 	trace           string
+	actor           string
 	textSource      string
 	noFather        bool
 	noSon           bool
@@ -682,16 +729,24 @@ func (h *Handler) lookupComment(token string) string {
 
 func (h *Handler) handleCallback(ctx context.Context, callback map[string]any) error {
 	callbackID := text(callback["id"])
-	if callbackID != "" {
-		_ = h.request(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": callbackID})
+	ack := func() {
+		if callbackID != "" {
+			_ = h.request(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": callbackID})
+		}
 	}
 	match := callbackPattern.FindStringSubmatch(text(callback["data"]))
 	if len(match) < 3 {
+		ctx, _ = h.ensureTrace(ctx)
+		logUpdateDetail(ctx, UpdateCallbackQuery, callback)
+		ack()
 		trace.Log(ctx, "callback", "ignored invalid callback data")
 		return nil
 	}
 	inlineMessageID := text(callback["inline_message_id"])
 	if inlineMessageID == "" {
+		ctx, _ = h.ensureTrace(ctx)
+		logUpdateDetail(ctx, UpdateCallbackQuery, callback)
+		ack()
 		trace.Log(ctx, "callback", "ignored without inline message id")
 		return nil
 	}
@@ -708,7 +763,8 @@ func (h *Handler) handleCallback(ctx context.Context, callback map[string]any) e
 		noFather: flags.noFather, noSon: flags.noSon,
 		translationOnly: flags.translationOnly, noMedia: flags.noMedia,
 		photo: flags.photo, refresh: flags.refresh}
-	resolvedCtx, resolvedComment, resolved := h.resolveTrace(ctx, match[4], target, comment, inlineMessageID)
+	target.actor = updateActorKey(callback)
+	resolvedCtx, resolvedComment, resolved, lineageReason := h.resolveTrace(ctx, match[4], target, comment, inlineMessageID)
 	ctx = resolvedCtx
 	if resolved {
 		target.comment = resolvedComment
@@ -717,6 +773,13 @@ func (h *Handler) handleCallback(ctx context.Context, callback map[string]any) e
 		target.trace = trace.ID(ctx)
 		h.bindTrace(ctx, target)
 	}
+	lineage := "fresh"
+	if resolved {
+		lineage = "bound"
+	}
+	trace.Log(ctx, "callback", "lineage=%s reason=%s", lineage, lineageReason)
+	logUpdateDetail(ctx, UpdateCallbackQuery, callback)
+	ack()
 	// A button carrying a comment token that has expired must not silently
 	// rebuild the post without the user's comment. If the binding kept it, use
 	// it; otherwise leave the existing message alone.
@@ -763,6 +826,8 @@ func (h *Handler) handleCallback(ctx context.Context, callback map[string]any) e
 func (h *Handler) handleChosen(ctx context.Context, chosen map[string]any) error {
 	inlineMessageID := text(chosen["inline_message_id"])
 	if inlineMessageID == "" {
+		ctx, _ = h.ensureTrace(ctx)
+		logUpdateDetail(ctx, UpdateChosenInlineResult, chosen)
 		trace.Log(ctx, "chosen", "ignored without inline message id")
 		return nil // Inline messages without a keyboard cannot be edited.
 	}
@@ -771,12 +836,15 @@ func (h *Handler) handleChosen(ctx context.Context, chosen map[string]any) error
 	}
 	target, ok := chosenTarget(chosen)
 	if !ok {
+		ctx, _ = h.ensureTrace(ctx)
+		logUpdateDetail(ctx, UpdateChosenInlineResult, chosen)
 		trace.Log(ctx, "chosen", "ignored invalid result id")
 		return nil
 	}
 	query, _ := splitQuery(text(chosen["query"]))
 	link := linkOnly(query)
-	resolvedCtx, resolvedComment, resolved := h.resolveTrace(ctx, target.trace, target, target.comment, inlineMessageID)
+	target.actor = updateActorKey(chosen)
+	resolvedCtx, resolvedComment, resolved, lineageReason := h.resolveTrace(ctx, target.trace, target, target.comment, inlineMessageID)
 	ctx = resolvedCtx
 	if resolved {
 		target.comment = resolvedComment
@@ -785,7 +853,12 @@ func (h *Handler) handleChosen(ctx context.Context, chosen map[string]any) error
 		target.trace = trace.ID(ctx)
 		h.bindTrace(ctx, target)
 	}
-	trace.Log(ctx, "chosen", "flags=%s comment_len=%d", target.flagSuffix(), len([]rune(target.comment)))
+	logUpdateDetail(ctx, UpdateChosenInlineResult, chosen)
+	lineage := "fresh"
+	if resolved {
+		lineage = "bound"
+	}
+	trace.Log(ctx, "chosen", "lineage=%s reason=%s flags=%s comment_len=%d", lineage, lineageReason, target.flagSuffix(), len([]rune(target.comment)))
 	return h.deliver(ctx, deliveryTarget{
 		inlineMessageID: inlineMessageID, kind: target.kind, id: target.id,
 		comment: target.comment, noFather: target.noFather, noSon: target.noSon,
@@ -848,8 +921,9 @@ func (h *Handler) deliverMessageQuery(ctx context.Context, chatID, replyTo, quer
 			if h.cfg.Traces != nil && trace.ID(ctx) == "" {
 				ctx = h.cfg.Traces.ToContext(ctx, h.cfg.Traces.Start())
 			}
-			_, _ = h.sendRich(ctx, chatID, replyTo,
-				failureText(ctx, deliveryTarget{kind: kind, link: query}, reason))
+			result, noticeErr := h.sendRich(ctx, chatID, replyTo,
+				failureTextWithCode(ctx, deliveryTarget{kind: kind, link: query}, reason))
+			logTelegramNotice(ctx, failureCode(reason), result, noticeErr)
 		}
 		return nil
 	}
@@ -952,8 +1026,9 @@ func helpText() string {
 		"回复一条含单个 X 链接的纯文字消息并 @我（私聊可省略 @），即可解析被回复的消息；",
 		"群/超级群必须显式 @我；Guest Mode 需已开启且 Bot 已绑定 Fragment 用户名，开启后无需入群也能同样解析。",
 		"直接 @我发链接、无回复，或空消息/非 X/多链接/媒体/转发/机器人等不支持的消息会返回统一提示。",
-		"私聊直接发送或转发的文本/媒体说明（caption）会自动翻译为简体中文，无需加 fy；",
+		"私聊直接发送或转发的文本/媒体说明（caption）默认自动翻译为简体中文，无需加 fy；部署者可用 TELEGRAM_PRIVATE_AUTO_TRANSLATE=0 关闭该隐式入口。",
 		"群组里回复一条消息并发送 /fy（或 /fy@bot）即可翻译被回复的文本/说明。",
+		"翻译正文会发送给部署者配置的第三方 Provider 回退链；各 Provider 的处理与留存按相应服务条款。服务只在进程内存保留翻译缓存、失败冷却和诊断事件，重启后清空。显式 fy、/fy 与 X 链接解析不受私聊开关影响。",
 		"inline 输入 @我 <文本> 直接翻译为简体中文（fy <文本> 仍兼容）；",
 		"inline 输入 @我 X 链接（可带 -T/-P 等参数，前置/后置均可）仍解析为卡片。",
 		"inline 输入框最多 256 字符，超长评论会被截断，请缩短后再发；",
@@ -1007,9 +1082,12 @@ type editGate struct {
 }
 
 type deliverySession struct {
-	gate       *editGate
-	generation uint64
-	key        string
+	gate          *editGate
+	generation    uint64
+	key           string
+	stateMu       sync.Mutex
+	finalAttempts int
+	failureNotice string
 }
 
 // newSession claims the current generation for a delivery. A later delivery
@@ -1080,6 +1158,9 @@ func (s *deliverySession) final(ctx context.Context, fn func(context.Context) er
 	}
 	s.gate.finalizing = true
 	s.gate.mu.Unlock()
+	s.stateMu.Lock()
+	s.finalAttempts++
+	s.stateMu.Unlock()
 	return fn(ctx)
 }
 
@@ -1127,6 +1208,33 @@ func (s *deliverySession) release(h *Handler) {
 
 func isSessionClosed(err error) bool {
 	return errors.Is(err, errSessionClosed)
+}
+
+func (s *deliverySession) attempts() int {
+	if s == nil {
+		return 0
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.finalAttempts
+}
+
+func (s *deliverySession) setFailureNotice(outcome string) {
+	if s == nil {
+		return
+	}
+	s.stateMu.Lock()
+	s.failureNotice = outcome
+	s.stateMu.Unlock()
+}
+
+func (s *deliverySession) noticeOutcome() string {
+	if s == nil {
+		return ""
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.failureNotice
 }
 
 func (h *Handler) editRichForSession(ctx context.Context, session *deliverySession, target deliveryTarget, html string) error {
@@ -1378,6 +1486,8 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		}
 	}()
 	success := false
+	superseded := false
+	terminalStatus := "accepted"
 	defer func() {
 		if !target.quiet {
 			h.end(key, success)
@@ -1391,10 +1501,40 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 	started := time.Now()
 	variant, size := -1, 0
 	finalHTML := ""
+	fallbackReason := ""
 	logging.Info(ctx, "deliver started", "kind", target.kind, "mode", deliveryMode(target),
 		"flags", targetFlagSuffix(target), "photo", target.photo, "refresh", target.refresh,
 		"quiet", target.quiet, "comment_runes", len([]rune(target.comment)))
 	defer func() {
+		notice := session.noticeOutcome()
+		noticeAttempted := notice != ""
+		if notice == "" && !success && !superseded {
+			notice = "unknown"
+		}
+		outcome, code := "failed", "DELIVERY_FAILED"
+		if superseded {
+			outcome, code = "superseded", "DELIVERY_SUPERSEDED"
+		} else if success {
+			outcome, code = terminalStatus, ""
+		} else if notice == "sent" || notice == "not_modified" {
+			outcome, code = "error_notified", "DELIVERY_FAILED"
+		} else if notice == "unknown" {
+			outcome, code = "delivery_unknown", "DELIVERY_UNKNOWN"
+		}
+		trace.Log(ctx, "delivery", "terminal outcome=%s variant=%d attempts=%d fallback_reason=%s notice=%s", outcome, variant, session.attempts(), fallbackReason, notice)
+		attrs := []slog.Attr{
+			slog.String("kind", target.kind), slog.String("mode", deliveryMode(target)),
+			slog.Int("variant", variant), slog.Int("attempts", session.attempts()),
+			slog.Bool("fallback", fallbackReason != "" || variant > 0 || (success && variant == -1)),
+			slog.String("fallback_reason", fallbackReason), slog.String("client_result", "unknown"),
+		}
+		if noticeAttempted {
+			attrs = append(attrs, slog.String("error_notice", notice))
+		}
+		logging.Emit(ctx, slog.LevelInfo, "telegram delivery terminal", logging.Event{
+			Name: "telegram_delivery", Stage: "terminal", Outcome: outcome, ErrorCode: code,
+			Duration: time.Since(started),
+		}, attrs...)
 		logging.Info(ctx, "deliver finished", "kind", target.kind, "mode", deliveryMode(target),
 			"ok", success, "variant", variant, "bytes", size, "duration_ms", time.Since(started).Milliseconds())
 	}()
@@ -1497,6 +1637,7 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		editErr := h.editRichForSession(attemptCtx, session, target, html)
 		attemptCancel()
 		if isSessionClosed(editErr) {
+			superseded = true
 			trace.Log(ctx, "article", "superseded before final edit")
 			return nil
 		}
@@ -1509,6 +1650,7 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 				editErr = h.editRichForSession(attemptCtx, session, target, html)
 				attemptCancel()
 				if isSessionClosed(editErr) {
+					superseded = true
 					trace.Log(ctx, "article", "superseded after rate limit")
 					return nil
 				}
@@ -1518,6 +1660,9 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 			trace.Log(ctx, "article", "edit failed outcome=%s", botOutcome(0, nil, editErr))
 			h.failure(ctx, target, "Telegram 拒绝富文本，请稍后重试或查看网页", session)
 			return editErr
+		}
+		if isNotModified(editErr) {
+			terminalStatus = "already_applied"
 		}
 		success = true
 		variant, size = 0, len(html)
@@ -1543,10 +1688,14 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		})
 		attemptCancel()
 		if isSessionClosed(photoErr) {
+			superseded = true
 			trace.Log(ctx, "photo", "superseded before final edit")
 			return nil
 		}
-		if photoErr == nil {
+		if photoErr == nil || isNotModified(photoErr) {
+			if isNotModified(photoErr) {
+				terminalStatus = "already_applied"
+			}
 			success = true
 			variant, size = 0, len(photoURL)
 			trace.Log(ctx, "photo", "card sent")
@@ -1554,6 +1703,11 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		} else {
 			// A cold card endpoint can miss Telegram's fetch deadline. Keep the
 			// rich fallback instead of turning -P into a hard failure.
+			if timedOut(photoErr) {
+				fallbackReason = "photo_card_timeout"
+			} else {
+				fallbackReason = "photo_card_rejected"
+			}
 			trace.Log(ctx, "photo", "card rejected outcome=%s", botOutcome(0, nil, photoErr))
 			logging.Warn(ctx, "photo card rejected, falling back")
 		}
@@ -1658,12 +1812,17 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		seen[html] = true
 		editErr = h.editRichAttempt(finalCtx, attemptLimit, session, target, html)
 		if isSessionClosed(editErr) {
+			superseded = true
 			trace.Log(ctx, "rich", "variant %d superseded before edit", index)
 			return nil
 		}
 		if editErr == nil {
 			trace.Log(ctx, "rich", "variant %d sent: %d bytes", index, len(html))
+			if index > 0 && fallbackReason == "" {
+				fallbackReason = "variant_degraded"
+			}
 			if options.VideoAsCover && playableRejected {
+				fallbackReason = "playable_media_rejected"
 				trace.Log(ctx, "rich", "cover_fallback reason=playable_media_rejected variant=%d error_class=%s", index, lastPlayableErrorClass)
 				logging.Warn(ctx, "rich cover fallback", "variant", index, "error_class", lastPlayableErrorClass,
 					"video_blocks", videoBlocks, "direct", options.DirectVideo, "cover", options.VideoAsCover, "video_max_height", options.VideoMaxHeight)
@@ -1676,8 +1835,13 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		}
 		if isNotModified(editErr) {
 			// The message already shows this exact content: a duplicate update.
+			terminalStatus = "already_applied"
 			trace.Log(ctx, "rich", "variant %d already applied (not modified) %s", index, richVariantDiagnostics(index, options, videoBlocks, "none"))
+			if index > 0 && fallbackReason == "" {
+				fallbackReason = "variant_degraded"
+			}
 			if options.VideoAsCover && playableRejected {
+				fallbackReason = "playable_media_rejected"
 				trace.Log(ctx, "rich", "cover_fallback reason=playable_media_rejected variant=%d error_class=%s", index, lastPlayableErrorClass)
 				logging.Warn(ctx, "rich cover fallback", "variant", index, "error_class", lastPlayableErrorClass,
 					"video_blocks", videoBlocks, "direct", options.DirectVideo, "cover", options.VideoAsCover, "video_max_height", options.VideoMaxHeight)
@@ -1705,9 +1869,14 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 				trace.Log(ctx, "rich", "variant %d timed out; recovering with card", index)
 				cardErr := h.editPhotoAttempt(finalCtx, attemptLimit, session, target, noFoldURL)
 				if isSessionClosed(cardErr) {
+					superseded = true
 					return nil
 				}
 				if cardErr == nil || isNotModified(cardErr) {
+					if isNotModified(cardErr) {
+						terminalStatus = "already_applied"
+					}
+					fallbackReason = "card_timeout_recovery"
 					sent = true
 					variant, size = -1, len(noFoldURL)
 					trace.Log(ctx, "rich", "card recovery sent after variant %d timeout", index)
@@ -1721,6 +1890,7 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 			// The timed-out card (or the fetch it caused) is the suspect: skip
 			// the remaining card-bearing downgrades to the cardless tiers.
 			if index < cardlessStart {
+				fallbackReason = "card_timeout"
 				index = cardlessStart - 1
 			}
 			continue
@@ -1736,11 +1906,18 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 			// context from the still-valid final budget.
 			editErr = h.editRichAttempt(finalCtx, attemptLimit, session, target, html)
 			if isSessionClosed(editErr) {
+				superseded = true
 				trace.Log(ctx, "rich", "variant %d superseded after rate limit", index)
 				return nil
 			}
 			if editErr == nil || isNotModified(editErr) {
+				if isNotModified(editErr) {
+					terminalStatus = "already_applied"
+				}
 				trace.Log(ctx, "rich", "variant %d sent after rate limit", index)
+				if index > 0 && fallbackReason == "" {
+					fallbackReason = "variant_degraded"
+				}
 				if options.VideoAsCover && playableRejected {
 					trace.Log(ctx, "rich", "cover_fallback reason=playable_media_rejected variant=%d error_class=%s", index, lastPlayableErrorClass)
 					logging.Warn(ctx, "rich cover fallback", "variant", index, "error_class", lastPlayableErrorClass,
@@ -1783,13 +1960,47 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 }
 
 func (h *Handler) sendDirectRich(ctx context.Context, chatID, replyTo, kind, id, comment string, view model.View) error {
+	started := time.Now()
+	variant, attempts := -1, 0
+	success, notice := false, "unknown"
+	noticeAttempted := false
+	fallbackReason := ""
+	defer func() {
+		outcome, code := "failed", "DELIVERY_FAILED"
+		if success {
+			outcome, code = "accepted", ""
+		} else if notice == "sent" {
+			outcome = "error_notified"
+		} else if notice == "unknown" {
+			outcome, code = "delivery_unknown", "DELIVERY_UNKNOWN"
+		}
+		noticeDetail := notice
+		if success && !noticeAttempted {
+			noticeDetail = ""
+		}
+		trace.Log(ctx, "delivery", "terminal outcome=%s variant=%d attempts=%d fallback_reason=%s notice=%s", outcome, variant, attempts, fallbackReason, noticeDetail)
+		attrs := []slog.Attr{
+			slog.String("kind", kind), slog.String("mode", "chat"), slog.Int("variant", variant),
+			slog.Int("attempts", attempts), slog.Bool("fallback", fallbackReason != "" || variant > 0 || (success && variant == -1)),
+			slog.String("fallback_reason", fallbackReason), slog.String("client_result", "unknown"),
+		}
+		if noticeAttempted {
+			attrs = append(attrs, slog.String("error_notice", notice))
+		}
+		logging.Emit(ctx, slog.LevelInfo, "telegram delivery terminal", logging.Event{
+			Name: "telegram_delivery", Stage: "terminal", Outcome: outcome, ErrorCode: code,
+			Duration: time.Since(started),
+		}, attrs...)
+	}()
 	if h.cfg.Traces != nil && trace.ID(ctx) == "" {
 		ctx = h.cfg.Traces.ToContext(ctx, h.cfg.Traces.Start())
 	}
 	tweet, _, err := h.svc.FullWithView(ctx, id, view)
 	if err != nil || tweet == nil {
-		_, _ = h.sendRich(ctx, chatID, replyTo,
-			failureText(ctx, deliveryTarget{kind: kind, id: id}, "推文不存在或暂时不可见"))
+		result, noticeErr := h.sendRich(ctx, chatID, replyTo,
+			failureTextWithCode(ctx, deliveryTarget{kind: kind, id: id}, "推文不存在或暂时不可见"))
+		notice = sentNoticeOutcome(result, noticeErr)
+		noticeAttempted = true
 		return nil
 	}
 	if view.TranslationOnly && tweet.Article != nil {
@@ -1812,16 +2023,23 @@ func (h *Handler) sendDirectRich(ctx context.Context, chatID, replyTo, kind, id,
 			html = rich.BuildArticleOnly(tweet, rich.Options{Comment: comment, TraceID: trace.ID(ctx)})
 		}
 		if html == "" || len([]rune(html)) > maxRichChars {
-			_, _ = h.sendRich(ctx, chatID, replyTo,
-				failureText(ctx, deliveryTarget{kind: kind, id: id}, "文章内容为空或过长"))
+			result, noticeErr := h.sendRich(ctx, chatID, replyTo,
+				failureTextWithCode(ctx, deliveryTarget{kind: kind, id: id}, "文章内容为空或过长"))
+			notice = sentNoticeOutcome(result, noticeErr)
+			noticeAttempted = true
 			return nil
 		}
 		payload["rich_message"] = map[string]any{"html": html}
+		attempts++
 		if err := h.request(ctx, "sendRichMessage", payload); err != nil {
-			_, _ = h.sendRich(ctx, chatID, replyTo,
-				failureText(ctx, deliveryTarget{kind: kind, id: id},
+			result, noticeErr := h.sendRich(ctx, chatID, replyTo,
+				failureTextWithCode(ctx, deliveryTarget{kind: kind, id: id},
 					"Telegram 无法发送富文本，请稍后重试或查看网页"))
+			notice = sentNoticeOutcome(result, noticeErr)
+			noticeAttempted = true
+			return nil
 		}
+		success, variant = true, 0
 		return nil
 	}
 	// The direct-send fallback is also a rich message; use the same Telegram
@@ -1890,14 +2108,20 @@ func (h *Handler) sendDirectRich(ctx context.Context, chatID, replyTo, kind, id,
 		}
 		seen[html] = true
 		payload["rich_message"] = map[string]any{"html": html}
+		attempts++
 		lastErr = h.request(ctx, "sendRichMessage", payload)
 		if lastErr == nil {
 			trace.Log(ctx, "send", "variant %d ok: %d bytes", index, len(html))
+			if index > 0 && fallbackReason == "" {
+				fallbackReason = "variant_degraded"
+			}
 			if options.VideoAsCover && playableRejected {
+				fallbackReason = "playable_media_rejected"
 				trace.Log(ctx, "send", "cover_fallback reason=playable_media_rejected variant=%d error_class=%s", index, lastPlayableErrorClass)
 				logging.Warn(ctx, "rich cover fallback", "variant", index, "error_class", lastPlayableErrorClass,
 					"video_blocks", videoBlocks, "direct", options.DirectVideo, "cover", options.VideoAsCover, "video_max_height", options.VideoMaxHeight)
 			}
+			success, variant = true, index
 			return nil
 		}
 		errorClass := richErrorClass(lastErr)
@@ -1909,6 +2133,7 @@ func (h *Handler) sendDirectRich(ctx context.Context, chatID, replyTo, kind, id,
 		// A timeout is charged to the card: skip the rest of the card-bearing
 		// tiers the same way the edit ladder does.
 		if timedOut(lastErr) && index < cardlessStart {
+			fallbackReason = "card_timeout"
 			index = cardlessStart - 1
 			continue
 		}
@@ -1916,9 +2141,11 @@ func (h *Handler) sendDirectRich(ctx context.Context, chatID, replyTo, kind, id,
 			break
 		}
 	}
-	_, _ = h.sendRich(ctx, chatID, replyTo,
-		failureText(ctx, deliveryTarget{kind: "status", id: id},
+	result, noticeErr := h.sendRich(ctx, chatID, replyTo,
+		failureTextWithCode(ctx, deliveryTarget{kind: "status", id: id},
 			"Telegram 无法发送富文本，请稍后重试或查看网页"))
+	notice = sentNoticeOutcome(result, noticeErr)
+	noticeAttempted = true
 	return nil
 }
 
@@ -2013,6 +2240,56 @@ func linkKind(raw string) string {
 	return "status"
 }
 
+func failureCode(message string) string {
+	switch {
+	case strings.Contains(message, "翻译请求过于频繁"):
+		return "TRANSLATE_RATE_LIMITED"
+	case strings.Contains(message, "翻译失败"):
+		return "TRANSLATE_FAILED"
+	case strings.Contains(message, "Telegram"):
+		return "TELEGRAM_DELIVERY_FAILED"
+	case strings.Contains(message, "文章") || strings.Contains(message, "推文"):
+		return "PARSE_FAILED"
+	default:
+		return "DELIVERY_FAILED"
+	}
+}
+
+func sentNoticeOutcome(result map[string]any, err error) string {
+	if err != nil {
+		if timedOut(err) || errors.Is(err, context.Canceled) {
+			return "unknown"
+		}
+		return "failed"
+	}
+	if botID(result["message_id"]) == "" {
+		return "unknown"
+	}
+	return "sent"
+}
+
+func logTelegramNotice(ctx context.Context, code string, result map[string]any, err error) string {
+	outcome := sentNoticeOutcome(result, err)
+	trace.Log(ctx, "delivery", "error notice outcome=%s code=%s", outcome, code)
+	logging.Emit(ctx, slog.LevelInfo, "telegram delivery error notice", logging.Event{
+		Name: "telegram_delivery", Stage: "error_notice", Outcome: outcome, ErrorCode: code,
+	})
+	terminalOutcome, terminalCode := "failed", code
+	if outcome == "sent" || outcome == "not_modified" {
+		terminalOutcome = "error_notified"
+	} else if outcome == "unknown" {
+		terminalOutcome, terminalCode = "delivery_unknown", "DELIVERY_UNKNOWN"
+	}
+	logging.Emit(ctx, slog.LevelInfo, "telegram delivery terminal", logging.Event{
+		Name: "telegram_delivery", Stage: "terminal", Outcome: terminalOutcome, ErrorCode: terminalCode,
+	}, slog.String("client_result", "unknown"))
+	return outcome
+}
+
+func failureTextWithCode(ctx context.Context, target deliveryTarget, message string) string {
+	return failureText(ctx, target, message+"（错误码："+failureCode(message)+"）")
+}
+
 func failureText(ctx context.Context, target deliveryTarget, message string) string {
 	var out strings.Builder
 	out.WriteString("<p>❌ ")
@@ -2067,9 +2344,10 @@ func (h *Handler) failure(ctx context.Context, target deliveryTarget, message st
 	if h.cfg.Traces != nil && trace.ID(ctx) == "" {
 		ctx = h.cfg.Traces.ToContext(ctx, h.cfg.Traces.Start())
 	}
+	started := time.Now()
 	logging.Warn(ctx, "delivery failed", "kind", target.kind, "mode", deliveryMode(target),
 		"reason", message)
-	value := failureText(ctx, target, message)
+	value := failureTextWithCode(ctx, target, message)
 	timeout := h.cfg.FailureReserve
 	if timeout <= 0 {
 		timeout = failureSendTimeout
@@ -2079,16 +2357,29 @@ func (h *Handler) failure(ctx context.Context, target deliveryTarget, message st
 	// and trace id instead of silence.
 	failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
+	notice := "unknown"
 	if target.inlineMessageID != "" || target.messageID != "" {
-		_ = session.final(failCtx, func(editCtx context.Context) error {
+		err := session.final(failCtx, func(editCtx context.Context) error {
 			if target.inlineMessageID != "" {
 				return h.editInlineRich(editCtx, target.inlineMessageID, value)
 			}
 			return h.editChatRich(editCtx, target.chatID, target.messageID, value)
 		})
-		return
+		if err == nil {
+			notice = "sent"
+		} else if isNotModified(err) {
+			notice = "not_modified"
+		}
+	} else if target.chatID != "" {
+		result, err := h.sendRich(failCtx, target.chatID, "", value)
+		notice = sentNoticeOutcome(result, err)
 	}
-	_, _ = h.sendRich(failCtx, target.chatID, "", value)
+	session.setFailureNotice(notice)
+	trace.Log(ctx, "delivery", "error notice outcome=%s code=%s", notice, failureCode(message))
+	logging.Emit(ctx, slog.LevelWarn, "telegram delivery error notice", logging.Event{
+		Name: "telegram_delivery", Stage: "error_notice", Outcome: notice, ErrorCode: failureCode(message),
+		Duration: time.Since(started),
+	})
 }
 
 func emptyMarkup() map[string]any {

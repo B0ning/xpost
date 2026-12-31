@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -259,8 +260,9 @@ func TestGuestStatusSuccessAndSharedDedup(t *testing.T) {
 		t.Fatalf("guest trace %q not found", match[1])
 	}
 	traceText := string(rawTrace)
-	if !strings.Contains(traceText, "kind=guest_message") {
-		t.Fatalf("guest trace missing update kind: %s", traceText)
+	if !strings.Contains(traceText, "kind=guest_message") || !strings.Contains(traceText, "answerGuestQuery") ||
+		!strings.Contains(traceText, "terminal outcome=accepted") {
+		t.Fatalf("guest trace missing placeholder or delivery terminal: %s", traceText)
 	}
 	for _, forbidden := range []string{queryID, "hello world", "https://x.com/alice/status/123456", "-1001"} {
 		if strings.Contains(traceText, forbidden) {
@@ -739,6 +741,23 @@ func TestGuestRejectedMatrix(t *testing.T) {
 	}
 }
 
+func TestRejectedGuestKeepsTransportTraceUntracked(t *testing.T) {
+	env := newReplyTestEnv(t)
+	traceID := trace.NewID()
+	ctx := trace.WithID(context.Background(), traceID)
+	trigger := guestMentionTrigger("2001", "-1001", "supergroup", "@"+guestTestUsername,
+		replyTarget("1001", "-1001", "https://example.com/not-a-post"))
+	if err := env.handler.Handle(ctx, guestUpdate("1449", "guest-reject-trace", trigger)); err != nil {
+		t.Fatal(err)
+	}
+	if _, tracked := env.store.Snapshot(traceID); tracked {
+		t.Fatal("rejected Guest update allocated a business trace")
+	}
+	if calls := guestCalls(env.fake); len(calls) != 1 || calls[0].method != "answerGuestQuery" {
+		t.Fatalf("rejected Guest answer calls = %#v", calls)
+	}
+}
+
 func TestGuestRejectMaterialAndNoSideEffects(t *testing.T) {
 	env := newReplyTestEnv(t)
 	queryID := "guest-reject-final"
@@ -771,8 +790,8 @@ func TestGuestAnswerFailuresAreNotRetried(t *testing.T) {
 		if err != nil {
 			t.Fatalf("expired answer returned error: %v", err)
 		}
-		if events != 0 {
-			t.Fatalf("expired answer wrote %d trace event(s)", events)
+		if events == 0 {
+			t.Fatalf("expired answer wrote no trace events")
 		}
 		calls := guestCalls(env.fake)
 		if len(calls) != 1 || calls[0].method != "answerGuestQuery" {
@@ -800,6 +819,34 @@ func TestGuestAnswerFailuresAreNotRetried(t *testing.T) {
 		}
 	})
 
+	t.Run("worker outcome reports one-shot placeholder failure", func(t *testing.T) {
+		env := newReplyTestEnv(t)
+		env.fake.guestResponse = `{"ok":true,"result":{}}`
+		traceID := env.store.Start()
+		ctx := env.store.ToContext(context.Background(), traceID)
+		trigger := guestValidTrigger("2001", "-1001", "supergroup", "guest-missing-inline-worker")
+		err, outcome := env.handler.HandleWithOutcome(ctx, guestUpdate("1512", "", trigger))
+		if !errors.Is(err, errGuestPlaceholderFailed) || outcome != "guest_answer_failed" {
+			t.Fatalf("HandleWithOutcome = (%v,%q), want guest placeholder failure", err, outcome)
+		}
+		calls := guestCalls(env.fake)
+		if len(calls) != 1 || calls[0].method != "answerGuestQuery" {
+			t.Fatalf("guest answer calls = %#v, want one answer", calls)
+		}
+		events, ok := env.store.Snapshot(traceID)
+		if !ok {
+			t.Fatalf("trace %s missing", traceID)
+		}
+		var answer, placeholderFailure bool
+		for _, event := range events {
+			answer = answer || event.Bot != nil && event.Bot.Method == "answerGuestQuery"
+			placeholderFailure = placeholderFailure || event.Stage == "guest" && strings.Contains(event.Detail, "placeholder failed outcome=missing_inline_message_id")
+		}
+		if !answer || !placeholderFailure {
+			t.Fatalf("answer and failure not correlated: %#v", events)
+		}
+	})
+
 	t.Run("missing inline_message_id", func(t *testing.T) {
 		env := newReplyTestEnv(t)
 		env.fake.guestResponse = `{"ok":true,"result":{}}`
@@ -809,8 +856,8 @@ func TestGuestAnswerFailuresAreNotRetried(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if events != 0 {
-			t.Fatalf("missing inline id wrote %d trace event(s)", events)
+		if events == 0 {
+			t.Fatalf("missing inline id wrote no trace events")
 		}
 		if got := env.fake.find("answerGuestQuery"); len(got) != 1 {
 			t.Fatalf("missing inline id answers = %d, want 1", len(got))

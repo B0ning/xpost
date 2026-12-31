@@ -5,6 +5,8 @@
 ## Unreleased
 
 - 新增导出无图模式：网页导出预览增加“无图模式”复选框并实时重绘；Telegram 链接/纯 ID 支持 `-n`（可与 `-f/-s/-t/-p/-r` 组合，inline 与私聊生效），服务端 `/api/card/{id}` 支持 `noMedia=1`。无图模式省略主帖、父帖和引用帖的照片/视频/GIF、外链卡封面与文章封面，保留文字、投票、外链/文章信息、头像和二维码。
+- 为图片代理、卡片媒体解码和封面裁剪共享进程级内存预算，并对公开媒体和卡片请求增加 per-IP 并发公平额度；跨入口 Provider/Mirror 请求使用共享准入上限。Telegram webhook 在占用队列前校验完整更新、递归重复字段与 JSON 深度。
+- 私聊普通文本和 caption 自动翻译可由 `TELEGRAM_PRIVATE_AUTO_TRANSLATE=0` 关闭；inline `fy`、回复 `/fy` 与 X 解析保持可用。Telegram 失败提示和 webhook/投递终态增加安全错误码与诊断关联，拒绝的 Guest 请求不创建业务 trace。
 - 加强翻译提示词安全：把帖子正文作为不可信数据处理，领域术语可在中文译法后附原文（`中文术语（Original）`）；原文不存在或属于 URL、mention、hashtag、cashtag、代码、路径、Markdown/HTML 结构的括号术语会触发重试；legacy 翻译端点复用 HTTPS/URL 校验并脱敏 API key。（#139、#142）
 - 加固部署工具链：拒绝符号链接、junction/reparse point 和仓库外路径进入部署包；Cloady API 使用 HTTPS origin allowlist，S3 ProviderStore 备份只允许 HTTPS，禁止跨 origin 重定向。（#140、#141）
 - 修复网页端二维码预览绘制过小、侧栏操作样式不一致、日志编号位置错误及首页长链接输入框裁切；解析结果页新增可复用首页规则的“解析新链接”输入区，支持 x.com/twitter.com 推文和文章链接，并对非法输入给出提示。（#129、#130、#131）

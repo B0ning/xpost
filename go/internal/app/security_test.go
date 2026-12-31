@@ -55,9 +55,9 @@ func TestHealthSanitizesTelegramErrorsAndNoStore(t *testing.T) {
 	}, nil)
 	s := &server{
 		cfg:         Config{StartedAt: time.Now(), TelegramToken: secret, PublicBase: "https://xpost.test"},
-		updates:     &updateQueue{ch: make(chan map[string]any, 1)},
-		fastUpdates: &updateQueue{ch: make(chan map[string]any, 1)},
-		chosen:      &updateQueue{ch: make(chan map[string]any, 1)},
+		updates:     &updateQueue{ch: make(chan queuedUpdate, 1)},
+		fastUpdates: &updateQueue{ch: make(chan queuedUpdate, 1)},
+		chosen:      &updateQueue{ch: make(chan queuedUpdate, 1)},
 	}
 	s.configureTelegram(tg)
 	rec := httptest.NewRecorder()

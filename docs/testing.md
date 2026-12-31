@@ -88,6 +88,19 @@ Telegram Guest Mode 已实现并纳入常规测试：`cd go && go test -count=1 
 - Telegram 无法本机直连：单元用 fake Bot API/Update fixture；真实群隐私/客户端验收需线上执行并记录实际结果，不虚报。
 - 设计契约/验收/共享文件分别见 `docs/design/telegram-inline-fy.md`、`telegram-reply-trigger.md`、`provider-model-list.md`、`ui-read-frog-alignment.md`。
 
+## 诊断回归矩阵
+
+| 验收场景 | 本地替身/回归位置 |
+| --- | --- |
+| 输入拒绝、429、503、成功单终态、上游超时 | `go/internal/app/diagnostic_matrix_test.go`（`TestDiagnosticReferenceMatrixHTTPErrorAndAccessBoundary`、`TestDiagnosticMatrixSuccessSingleTerminalAndRetention`、`TestDiagnosticMatrixUpstreamTimeoutTerminal`） |
+| webhook 入队、worker 等待、完成/重放、队列满拒绝、超时分类与停机丢弃 | `TestDiagnosticMatrixWebhookQueueLifecycleAndReplay`、`TestDiagnosticMatrixQueueRejectAndTimeoutClassification`、`workers_test.go` 的 lifecycle 边界用例 |
+| quick/full、partial、后台共享与回退 | `TestWebQuickBackgroundFullAssociatesTrace`、`TestPartialFullCardAndCoverRecoverAfterProvider504`、`TestHTTPQuickFullContinuationAnd304` |
+| Telegram inline/chosen/callback 归属与 Guest 占位失败 | `telegram_test.go` 的 lineage 用例、`guest_test.go` 的 `TestGuestAnswerFailuresAreNotRetried` 与 `TestRejectedGuestKeepsTransportTraceUntracked` |
+| Provider 回退与脱敏 | `TestDiagnosticMatrixProviderFallbackTraceAndRedaction` 加 `internal/translate/fallback_test.go` |
+| 媒体流中断与错误分类 | `TestDiagnosticMatrixMediaInterruptionKeepsReference`、`media_test.go` |
+| 发布 run_id、build/产物/dist/私信关联 | `node --test test/deploy-lib.test.js` |
+| trace 淘汰、重启后不存在、匿名访问拒绝与授权日志回查 | `TestDiagnosticMatrixSuccessSingleTerminalAndRetention`；平台日志保留/跨实例证据见 [运维手册](operations.md)，不能由本地测试替代 |
+
 ## 新增测试约定
 
 - 默认不访问外网；上游用 `httptest` 或注入 `HTTPClient`/transport，翻译用假服务器，Telegram 用假 `request`/Bot API 替身，不要调用真实 Bot API。

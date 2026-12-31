@@ -3,12 +3,14 @@ package telegram
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
 
 	"xpost/internal/logging"
 	"xpost/internal/service"
+	"xpost/internal/trace"
 )
 
 func privateMessageUpdate(updateID, messageID, chatID, fromID, text string) map[string]any {
@@ -320,6 +322,25 @@ func TestPrivateHelpDoesNotTranslate(t *testing.T) {
 	}
 }
 
+func assertTranslationNoticeTerminal(t *testing.T, store *trace.Store, visible string) {
+	t.Helper()
+	at := strings.LastIndex(visible, "#")
+	if at < 0 || len(visible[at+1:]) < 8 {
+		t.Fatalf("visible failure lacks trace reference: %q", visible)
+	}
+	id := visible[at+1 : at+9]
+	events, ok := store.Snapshot(id)
+	if !ok {
+		t.Fatalf("visible trace %s is not retained", id)
+	}
+	for _, event := range events {
+		if event.Stage == "delivery" && strings.Contains(event.Detail, "terminal outcome=error_notified") {
+			return
+		}
+	}
+	t.Fatalf("visible trace %s has no error-notified terminal: %#v", id, events)
+}
+
 func TestPrivateTranslationFailureRateLimitAndUnavailable(t *testing.T) {
 	t.Run("provider failure", func(t *testing.T) {
 		env := newReplyTestEnv(t)
@@ -339,6 +360,7 @@ func TestPrivateTranslationFailureRateLimitAndUnavailable(t *testing.T) {
 			t.Fatalf("failure leaked source/secret: %q", html)
 		}
 		assertEmptyKeyboard(t, final)
+		assertTranslationNoticeTerminal(t, env.store, html)
 	})
 	t.Run("rate limited", func(t *testing.T) {
 		env := newReplyTestEnv(t)
@@ -357,9 +379,10 @@ func TestPrivateTranslationFailureRateLimitAndUnavailable(t *testing.T) {
 			t.Fatalf("rate-limited message sent %d placeholders, want 1", len(sends))
 		}
 		sent := env.fake.last("sendMessage")
-		if sent == nil || text(sent["text"]) != textTranslateRateLimited {
+		if sent == nil || !strings.Contains(text(sent["text"]), textTranslateRateLimited+"\n错误码：TRANSLATE_RATE_LIMITED\n\n#") {
 			t.Fatalf("rate-limited reply = %#v", sent)
 		}
+		assertTranslationNoticeTerminal(t, env.store, text(sent["text"]))
 	})
 	t.Run("translator unavailable", func(t *testing.T) {
 		env := newReplyTestEnv(t)
@@ -371,9 +394,10 @@ func TestPrivateTranslationFailureRateLimitAndUnavailable(t *testing.T) {
 			t.Fatal(err)
 		}
 		sent := env.fake.last("sendMessage")
-		if sent == nil || text(sent["text"]) != textTranslateFailed {
+		if sent == nil || !strings.Contains(text(sent["text"]), textTranslateFailed+"\n错误码：TRANSLATE_FAILED\n\n#") {
 			t.Fatalf("unavailable reply = %#v", sent)
 		}
+		assertTranslationNoticeTerminal(t, env.store, text(sent["text"]))
 		if len(env.fake.find("sendRichMessage")) != 0 || len(env.fake.find("editMessageText")) != 0 {
 			t.Fatalf("unavailable translator still sent placeholder: %#v", env.fake.calls)
 		}
@@ -420,10 +444,38 @@ func TestPrivateTranslationFailureRateLimitAndUnavailable(t *testing.T) {
 			t.Fatalf("over-limit source reached translation: %#v", env.fake.calls)
 		}
 		sent := env.fake.last("sendMessage")
-		if sent == nil || text(sent["text"]) != textTranslateInputTooLong {
+		if sent == nil || !strings.Contains(text(sent["text"]), textTranslateInputTooLong+"\n错误码：TRANSLATE_DELIVERY_FAILED\n\n#") {
 			t.Fatalf("over-limit reply = %#v", sent)
 		}
+		assertTranslationNoticeTerminal(t, env.store, text(sent["text"]))
 	})
+}
+
+func TestTranslationPlaceholderMissingMessageIDIsUnknown(t *testing.T) {
+	t.Setenv(logging.LevelEnv, "info")
+	previous := logging.Default()
+	var logs bytes.Buffer
+	logging.SetDefault(logging.New(&logs))
+	t.Cleanup(func() { logging.SetDefault(previous) })
+	env := newReplyTestEnv(t)
+	env.fake.sendRichResponse = `{"ok":true,"result":true}`
+	traceID := env.store.Start()
+	ctx := env.store.ToContext(context.Background(), traceID)
+	err := env.handler.handleMessageTranslate(ctx, "42", "77", "1001", "hello")
+	if !errors.Is(err, errTelegramMessageIDMissing) {
+		t.Fatalf("translation result = %v, want missing placeholder id", err)
+	}
+	if env.translatorProvider.calls.Load() != 0 {
+		t.Fatalf("translation ran without an editable placeholder: %d calls", env.translatorProvider.calls.Load())
+	}
+	if got := env.fake.find("editMessageText"); len(got) != 0 {
+		t.Fatalf("translation edited without a message id: %#v", got)
+	}
+	if !strings.Contains(logs.String(), `"stage":"terminal"`) ||
+		!strings.Contains(logs.String(), `"outcome":"delivery_unknown"`) ||
+		!strings.Contains(logs.String(), `"trace_id":"`+traceID+`"`) {
+		t.Fatalf("missing placeholder has no correlated unknown terminal: %s", logs.String())
+	}
 }
 
 func TestPrivateTranslationDedup(t *testing.T) {
@@ -551,7 +603,7 @@ func TestGroupFyReplyHintsAndIgnoredCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		sent := env.fake.last("sendMessage")
-		if sent == nil || text(sent["text"]) != textTranslateReplyEmpty {
+		if sent == nil || !strings.Contains(text(sent["text"]), textTranslateReplyEmpty+"\n错误码：TRANSLATE_DELIVERY_FAILED\n\n#") {
 			t.Fatalf("empty reply hint = %#v", sent)
 		}
 		assertNoRichSideEffects(t, env)
@@ -590,7 +642,7 @@ func TestGroupFyReplyHintsAndIgnoredCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		sent := env.fake.last("sendMessage")
-		if sent == nil || text(sent["text"]) != textTranslateExternalReply {
+		if sent == nil || !strings.Contains(text(sent["text"]), textTranslateExternalReply+"\n错误码：TRANSLATE_DELIVERY_FAILED\n\n#") {
 			t.Fatalf("external reply hint = %#v", sent)
 		}
 		assertNoRichSideEffects(t, env)
@@ -805,7 +857,7 @@ func TestPrivateCaptionBoundaryAndEmptyMedia(t *testing.T) {
 			t.Fatalf("over-limit caption entered translation: %#v", env.fake.calls)
 		}
 		sent := env.fake.last("sendMessage")
-		if sent == nil || text(sent["text"]) != textTranslateInputTooLong {
+		if sent == nil || !strings.Contains(text(sent["text"]), textTranslateInputTooLong+"\n错误码：TRANSLATE_DELIVERY_FAILED\n\n#") {
 			t.Fatalf("over-limit caption reply = %#v", sent)
 		}
 	})
@@ -851,7 +903,7 @@ func TestPrivateFyReplyEdgeCases(t *testing.T) {
 			t.Fatalf("over-limit /fy target entered translation: %#v", env.fake.calls)
 		}
 		sent := env.fake.last("sendMessage")
-		if sent == nil || text(sent["text"]) != textTranslateInputTooLong {
+		if sent == nil || !strings.Contains(text(sent["text"]), textTranslateInputTooLong+"\n错误码：TRANSLATE_DELIVERY_FAILED\n\n#") {
 			t.Fatalf("over-limit /fy reply = %#v", sent)
 		}
 	})

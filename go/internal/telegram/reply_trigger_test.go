@@ -964,6 +964,20 @@ func TestReplyTriggerBotSenderIgnored(t *testing.T) {
 	assertReplyIgnored(t, env, map[string]any{"message": trigger})
 }
 
+func TestQueueTransportTraceIsTrackedOnlyForAcceptedBusinessWork(t *testing.T) {
+	env := newReplyTestEnv(t)
+	traceID := trace.NewID()
+	ctx := trace.WithID(context.Background(), traceID)
+	message := replyMessage("2410", "42", "private", "1001", "https://x.com/alice/status/123456")
+	if err := env.handler.Handle(ctx, map[string]any{"message": message}); err != nil {
+		t.Fatal(err)
+	}
+	events, ok := env.store.Snapshot(traceID)
+	if !ok || len(events) == 0 {
+		t.Fatalf("accepted business update did not track transport trace: ok=%v events=%#v", ok, events)
+	}
+}
+
 func TestReplyTriggerRejectionDoesNotWriteSuppliedTrace(t *testing.T) {
 	env := newReplyTestEnv(t)
 	traceID := env.store.Start()
@@ -981,4 +995,60 @@ func TestReplyTriggerRejectionDoesNotWriteSuppliedTrace(t *testing.T) {
 		t.Fatalf("rejected reply wrote trace events: ok=%v events=%#v", ok, events)
 	}
 	assertNoRichSideEffects(t, env)
+}
+
+func TestPrivateAutoTranslateCanBeDisabled(t *testing.T) {
+	env := newReplyTestEnv(t)
+	env.handler.cfg.DisablePrivateAutoTranslate = true
+	message := replyMessage("900", "42", "private", "1001", "plain text that is not an X query")
+	if err := env.handler.Handle(context.Background(), map[string]any{"message": message}); err != nil {
+		t.Fatal(err)
+	}
+	caption := replyMessage("902", "42", "private", "1001", "")
+	caption["caption"] = "caption that must stay private"
+	caption["photo"] = []any{map[string]any{"file_id": "photo"}}
+	if err := env.handler.Handle(context.Background(), map[string]any{"message": caption}); err != nil {
+		t.Fatal(err)
+	}
+	forwarded := replyMessage("903", "42", "private", "1001", "forwarded text that must stay private")
+	forwarded["forward_origin"] = map[string]any{"type": "user"}
+	if err := env.handler.Handle(context.Background(), map[string]any{"message": forwarded}); err != nil {
+		t.Fatal(err)
+	}
+	forwardedCaption := replyMessage("904", "42", "private", "1001", "")
+	forwardedCaption["caption"] = "forwarded caption that must stay private"
+	forwardedCaption["forward_origin"] = map[string]any{"type": "user"}
+	forwardedCaption["photo"] = []any{map[string]any{"file_id": "forwarded-photo"}}
+	if err := env.handler.Handle(context.Background(), map[string]any{"message": forwardedCaption}); err != nil {
+		t.Fatal(err)
+	}
+	assertNoRichSideEffects(t, env)
+
+	explicit := newReplyTestEnv(t)
+	explicit.handler.cfg.DisablePrivateAutoTranslate = true
+
+	explicitReply := newReplyTestEnv(t)
+	explicitReply.handler.cfg.DisablePrivateAutoTranslate = true
+	reply := replyMessage("905", "42", "private", "1001", "/fy")
+	withReply(reply, replyTarget("904", "42", "Translate this explicitly."))
+	if err := explicitReply.handler.Handle(context.Background(), map[string]any{"message": reply}); err != nil {
+		t.Fatal(err)
+	}
+	if explicitReply.translatorProvider.calls.Load() != 1 || len(explicitReply.fake.find("sendRichMessage")) != 1 {
+		t.Fatalf("explicit private /fy was disabled: calls=%d telegram=%#v", explicitReply.translatorProvider.calls.Load(), explicitReply.fake.calls)
+	}
+	if err := explicit.handler.Handle(context.Background(), map[string]any{"inline_query": map[string]any{
+		"id": "explicit-fy", "query": "fy hello",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(explicit.fake.find("answerInlineQuery")) != 1 {
+		t.Fatal("explicit inline fy was disabled")
+	}
+	if err := explicit.handler.Handle(context.Background(), map[string]any{"message": replyMessage("901", "42", "private", "1001", "https://x.com/alice/status/123456")}); err != nil {
+		t.Fatal(err)
+	}
+	if explicit.upstreamHits.Load() == 0 {
+		t.Fatal("X parsing was disabled with private auto translation")
+	}
 }

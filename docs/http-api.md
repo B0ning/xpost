@@ -72,7 +72,7 @@
 
 Prometheus 文本（`text/plain; version=0.0.4`）。固定 label 组合始终输出（含 0）；翻译 Provider 按错误类别的序列在首次失败后出现，label 集合固定有界：
 
-- 更新队列：`xpost_updates_queued_total`、`xpost_updates_dropped_total`、`xpost_updates_done_total`、`xpost_updates_failed_total`、`xpost_updates_in_flight`、`xpost_webhook_queue_depth`、`xpost_inline_queue_depth`、`xpost_chosen_queue_depth`、`xpost_guest_queue_depth`、`xpost_fy_translate_queue_depth`
+- 更新队列：`xpost_updates_queued_total`、`xpost_updates_dropped_total`、`xpost_updates_done_total`、`xpost_updates_failed_total`、`xpost_updates_ignored_total`、`xpost_updates_replayed_total`、`xpost_updates_abandoned_total`、`xpost_updates_in_flight`、`xpost_webhook_queue_depth`、`xpost_inline_queue_depth`、`xpost_chosen_queue_depth`、`xpost_guest_queue_depth`、`xpost_fy_translate_queue_depth`
 - 卡片渲染：`xpost_cards_queued_total`、`xpost_card_wait_timeouts_total`、`xpost_cards_active`、`xpost_cards_done_total`、`xpost_cards_failed_total`
 - 上游失败：`xpost_upstream_failures_total{op,reason}`（`op=status|article`，`reason=not_found|timeout|canceled|error`）
 - 翻译失败：`xpost_translate_failures_total{stage,reason}`（`stage=tweet|quote|article`，`reason` 同上）
@@ -168,7 +168,7 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 ## `/tg/webhook`
 
 - 必须配置 `TELEGRAM_BOT_TOKEN`；头部 `x-telegram-bot-api-secret-token` 必须等于 `sha256(TELEGRAM_BOT_TOKEN)`（十六进制小写）；缺失/不匹配/未配置 token 返回 `401 UNAUTHORIZED`。
-- 最多读取 1 MiB 请求体，JSON 解析失败返回 `400 BAD_REQUEST`。按 update 类型入队：
+- 最多读取 1 MiB 请求体；必须是单个 JSON object，尾随数据、任意深度重复键、超过 128 层嵌套、缺失/非正整数 `update_id`、无效已知 payload 或多个已知 update kind 均返回 `400 BAD_REQUEST`，且不占用队列。已知 payload 的必需字段在入队前验证；额外未知字段保持兼容。合法未知 update 返回 `200` 并忽略，不入队。按 update 类型入队：
   - `inline_query`、`callback_query` → 快速队列（4 workers / 64 容量）
   - 非文本翻译的 `chosen_inline_result` → chosen 队列（2 workers / 32 容量）
   - 文本翻译的 `chosen_inline_result`（`result_id` 以 `xpost-t` 开头，或 `query` 以 `fy` 开头）→ 独立 `fyTranslate` 队列（默认 2 workers / 32 容量，环境变量可调）

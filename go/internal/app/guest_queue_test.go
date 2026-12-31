@@ -71,7 +71,7 @@ func TestGuestQueueWebhookFullReturns503AndIsolatesOtherLanes(t *testing.T) {
 		cfg: Config{TelegramToken: token}, telegram: tg, metrics: metrics,
 		updates: slow, fastUpdates: fast, chosen: chosen, guestUpdates: guest,
 	}
-	guest.ch <- map[string]any{} // guest queue is full
+	guest.ch <- queuedUpdate{update: map[string]any{}} // guest queue is full
 
 	post := func(update map[string]any) *httptest.ResponseRecorder {
 		body, _ := json.Marshal(update)
@@ -142,7 +142,7 @@ func TestGuestQueueHealthAndMetrics(t *testing.T) {
 		updates: newManualQueue(1, metrics), fastUpdates: newManualQueue(1, metrics),
 		chosen: newManualQueue(1, metrics), guestUpdates: newManualQueue(2, metrics),
 	}
-	s.guestUpdates.ch <- map[string]any{}
+	s.guestUpdates.ch <- queuedUpdate{update: map[string]any{}}
 
 	rec := &responseRecorder{}
 	s.metricsHandler(rec, nil)

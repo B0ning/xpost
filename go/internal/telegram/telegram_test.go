@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"xpost/internal/logging"
 	"xpost/internal/model"
 	"xpost/internal/rich"
 	"xpost/internal/service"
@@ -38,6 +41,7 @@ type telegramFake struct {
 	// tests can override either field to inject failures or missing ids.
 	guestInlineMessageID string
 	guestResponse        string
+	sendRichResponse     string
 }
 
 func (f *telegramFake) handler(w http.ResponseWriter, r *http.Request) {
@@ -51,6 +55,7 @@ func (f *telegramFake) handler(w http.ResponseWriter, r *http.Request) {
 	reject := f.reject
 	guestInlineID := f.guestInlineMessageID
 	guestResponse := f.guestResponse
+	sendRichResponse := f.sendRichResponse
 	f.mu.Unlock()
 	w.Header().Set("content-type", "application/json")
 	if reject != nil && reject(method, payload) {
@@ -72,6 +77,10 @@ func (f *telegramFake) handler(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 		_, _ = w.Write(response)
+		return
+	}
+	if method == "sendRichMessage" && sendRichResponse != "" {
+		_, _ = w.Write([]byte(sendRichResponse))
 		return
 	}
 	if method == "sendMessage" || method == "sendRichMessage" {
@@ -329,6 +338,47 @@ func TestCallbackKeepsInlineComment(t *testing.T) {
 	}
 }
 
+func TestInlineChosenSharesTraceLineage(t *testing.T) {
+	handler, fake := newTestHandler(t)
+	handler.cfg.Traces = trace.NewStore(10, 128)
+	query := "https://x.com/alice/status/123456"
+	if err := handler.Handle(context.Background(), map[string]any{"inline_query": map[string]any{
+		"id": "lineage-query", "query": query, "from": map[string]any{"id": json.Number("41")},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	answer := fake.last("answerInlineQuery")
+	results, _ := answer["results"].([]any)
+	candidate, _ := results[0].(map[string]any)
+	resultID, _ := candidate["id"].(string)
+	traceID := strings.TrimPrefix(resultID, "xpost-s123456.")
+	if !validTraceID(traceID) {
+		t.Fatalf("candidate trace = %q", traceID)
+	}
+	if err := handler.Handle(context.Background(), map[string]any{"chosen_inline_result": map[string]any{
+		"result_id": resultID, "inline_message_id": "lineage-inline", "query": query,
+		"from": map[string]any{"id": json.Number("41")},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	events, ok := handler.cfg.Traces.Snapshot(traceID)
+	if !ok {
+		t.Fatalf("trace %q was not retained", traceID)
+	}
+	var inlineUpdate, chosenUpdate, chosenDelivery bool
+	for _, event := range events {
+		if event.Stage != "update" && event.Stage != "chosen" {
+			continue
+		}
+		inlineUpdate = inlineUpdate || strings.Contains(event.Detail, "kind=inline_query")
+		chosenUpdate = chosenUpdate || strings.Contains(event.Detail, "kind=chosen_inline_result")
+		chosenDelivery = chosenDelivery || event.Stage == "chosen"
+	}
+	if !inlineUpdate || !chosenUpdate || !chosenDelivery {
+		t.Fatalf("lineage events missing: %#v", events)
+	}
+}
+
 func htmlFooter(html string) string {
 	_, after, ok := strings.Cut(html, "<footer>")
 	if !ok {
@@ -372,7 +422,7 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 			handler := newTestHandlerWithClient(t, mediaStatus, &http.Client{Transport: rt})
 			handler.cfg.InlineReassertDelay = 20 * time.Millisecond
 			if err := handler.Handle(ctx, map[string]any{"inline_query": map[string]any{
-				"id": "q-thumb", "query": tc.query,
+				"id": "q-thumb", "query": tc.query, "from": map[string]any{"id": json.Number("77")},
 			}}); err != nil {
 				t.Fatalf("inline query: %v", err)
 			}
@@ -396,6 +446,7 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 			const inlineID = "im-thumb"
 			if err := handler.Handle(ctx, map[string]any{"chosen_inline_result": map[string]any{
 				"result_id": result["id"], "inline_message_id": inlineID, "query": tc.query,
+				"from": map[string]any{"id": json.Number("77")},
 			}}); err != nil {
 				t.Fatalf("chosen inline: %v", err)
 			}
@@ -605,7 +656,9 @@ func TestChosenInlineClearsKeyboardThenFinal(t *testing.T) {
 		handler := newTestHandlerWithClient(t, mediaStatus, &http.Client{Transport: rt})
 		ctx := context.Background()
 		const query = "https://x.com/alice/status/123456"
-		if err := handler.Handle(ctx, map[string]any{"inline_query": map[string]any{"id": "q-final", "query": query}}); err != nil {
+		if err := handler.Handle(ctx, map[string]any{"inline_query": map[string]any{
+			"id": "q-final", "query": query, "from": map[string]any{"id": json.Number("77")},
+		}}); err != nil {
 			t.Fatal(err)
 		}
 		results := rt.last("answerInlineQuery")["results"].([]any)
@@ -616,6 +669,7 @@ func TestChosenInlineClearsKeyboardThenFinal(t *testing.T) {
 		}
 		if err := handler.Handle(ctx, map[string]any{"chosen_inline_result": map[string]any{
 			"result_id": candidate["id"], "inline_message_id": "im-final", "query": query,
+			"from": map[string]any{"id": json.Number("77")},
 		}}); err != nil {
 			t.Fatal(err)
 		}
@@ -662,13 +716,16 @@ func TestChosenInlineClearsKeyboardThenFinal(t *testing.T) {
 		handler := newTestHandlerWithClient(t, "not-json", &http.Client{Transport: rt})
 		ctx := context.Background()
 		const query = "https://x.com/alice/status/123456"
-		if err := handler.Handle(ctx, map[string]any{"inline_query": map[string]any{"id": "q-final", "query": query}}); err != nil {
+		if err := handler.Handle(ctx, map[string]any{"inline_query": map[string]any{
+			"id": "q-final", "query": query, "from": map[string]any{"id": json.Number("77")},
+		}}); err != nil {
 			t.Fatal(err)
 		}
 		results := rt.last("answerInlineQuery")["results"].([]any)
 		candidate := objectOf(results[0])
 		_ = handler.Handle(ctx, map[string]any{"chosen_inline_result": map[string]any{
 			"result_id": candidate["id"], "inline_message_id": "im-final", "query": query,
+			"from": map[string]any{"id": json.Number("77")},
 		}})
 		rt.mu.Lock()
 		defer rt.mu.Unlock()
@@ -1779,6 +1836,21 @@ func TestFinalTimeoutUsesFreshBudgetForNextVariant(t *testing.T) {
 	if cards := rt.find("editMessageMedia"); len(cards) != 0 {
 		t.Fatalf("photo-card recovery preempted cardless album: %d calls", len(cards))
 	}
+	match := traceRef.FindStringSubmatch(richHTML(last))
+	if len(match) != 2 {
+		t.Fatalf("final rich result has no trace: %s", richHTML(last))
+	}
+	events, ok := handler.cfg.Traces.Snapshot(match[1])
+	if !ok {
+		t.Fatalf("trace %s missing", match[1])
+	}
+	terminalFallback := false
+	for _, event := range events {
+		terminalFallback = terminalFallback || event.Stage == "delivery" && strings.Contains(event.Detail, "fallback_reason=card_timeout")
+	}
+	if !terminalFallback {
+		t.Fatalf("terminal summary missing card timeout fallback reason: %#v", events)
+	}
 }
 
 // A 429 retries the same HTML once with a fresh attempt context; it must not
@@ -2174,16 +2246,21 @@ func TestVideoCoverFallbackRecordsSafeDiagnostic(t *testing.T) {
 		t.Fatal("missing cover fallback trace")
 	}
 	found := false
+	terminalFallback := false
 	for _, event := range events {
 		if strings.Contains(event.Detail, "cover_fallback reason=playable_media_rejected") && strings.Contains(event.Detail, "error_class=http_url_content") {
 			found = true
 		}
+		terminalFallback = terminalFallback || event.Stage == "delivery" && strings.Contains(event.Detail, "terminal outcome=accepted") && strings.Contains(event.Detail, "fallback_reason=playable_media_rejected")
 		if strings.Contains(event.Detail, "failed to get HTTP URL") || strings.Contains(event.Detail, "video.twimg.com") {
 			t.Fatalf("trace leaked raw video failure: %s", event.Detail)
 		}
 	}
 	if !found {
 		t.Fatalf("cover fallback diagnostic missing: %#v", events)
+	}
+	if !terminalFallback {
+		t.Fatalf("delivery terminal missing bounded fallback reason: %#v", events)
 	}
 }
 
@@ -2501,9 +2578,9 @@ func TestInlineTraceUniqueAndChosenReusesIt(t *testing.T) {
 	handler, fake := newTestHandler(t)
 	handler.cfg.Traces = trace.NewStore(50, 20)
 	query := "https://x.com/alice/status/123456"
-	for _, id := range []string{"q-one", "q-two"} {
+	for index, id := range []string{"q-one", "q-two"} {
 		if err := handler.Handle(context.Background(), map[string]any{"inline_query": map[string]any{
-			"id": id, "query": query,
+			"id": id, "query": query, "from": map[string]any{"id": json.Number(strconv.Itoa(index + 1))},
 		}}); err != nil {
 			t.Fatal(err)
 		}
@@ -2548,6 +2625,7 @@ func TestInlineTraceUniqueAndChosenReusesIt(t *testing.T) {
 	if err := handler.Handle(context.Background(), map[string]any{
 		"chosen_inline_result": map[string]any{
 			"result_id": ids[1], "inline_message_id": "im-trace", "query": query,
+			"from": map[string]any{"id": json.Number("2")},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -2564,12 +2642,88 @@ func TestInlineTraceUniqueAndChosenReusesIt(t *testing.T) {
 	}
 }
 
+func TestInlineChosenDifferentActorStartsFreshTrace(t *testing.T) {
+	handler, fake := newTestHandler(t)
+	store := trace.NewStore(10, 128)
+	handler.cfg.Traces = store
+	query := "https://x.com/alice/status/123456"
+	if err := handler.Handle(context.Background(), map[string]any{"inline_query": map[string]any{
+		"id": "owner-query", "query": query, "from": map[string]any{"id": json.Number("41")},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	answer := fake.last("answerInlineQuery")
+	results, _ := answer["results"].([]any)
+	candidate, _ := results[0].(map[string]any)
+	resultID, _ := candidate["id"].(string)
+	originalID := strings.TrimPrefix(resultID, "xpost-s123456.")
+	if err := handler.Handle(context.Background(), map[string]any{"chosen_inline_result": map[string]any{
+		"result_id": resultID, "inline_message_id": "owner-inline", "query": query,
+		"from": map[string]any{"id": json.Number("42")},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	edit := fake.last("editMessageText")
+	if edit == nil {
+		t.Fatal("cross-actor chosen did not produce a fresh delivery")
+	}
+	chosenID := traceRef.FindStringSubmatch(richHTML(edit))
+	if len(chosenID) != 2 || chosenID[1] == originalID {
+		t.Fatalf("cross-actor chosen trace = %v, original=%s", chosenID, originalID)
+	}
+	originalEvents, ok := store.Snapshot(originalID)
+	if !ok {
+		t.Fatalf("original trace %s missing", originalID)
+	}
+	for _, event := range originalEvents {
+		if event.Stage == "chosen" || event.Stage == "delivery" {
+			t.Fatalf("cross-actor chosen contaminated original trace: %#v", event)
+		}
+	}
+	freshEvents, ok := store.Snapshot(chosenID[1])
+	if !ok {
+		t.Fatalf("fresh trace %s missing", chosenID[1])
+	}
+	foundReason := false
+	for _, event := range freshEvents {
+		foundReason = foundReason || event.Stage == "chosen" && strings.Contains(event.Detail, "reason=actor_mismatch")
+	}
+	if !foundReason {
+		t.Fatalf("fresh trace missing bounded actor mismatch reason: %#v", freshEvents)
+	}
+}
+
+func TestTraceBindingDoesNotMutateOnOwnerMismatch(t *testing.T) {
+	handler := New(Config{Traces: trace.NewStore(10, 20)}, nil)
+	id := handler.cfg.Traces.Start()
+	ctx := handler.cfg.Traces.ToContext(context.Background(), id)
+	handler.bindTrace(ctx, inlineTarget{kind: "status", id: "123456", actor: "actor/A"})
+	if _, _, ok, reason := handler.resolveTrace(context.Background(), id, inlineTarget{kind: "status", id: "123456", actor: "actor/B"}, "", "inline/B"); ok || reason != "actor_mismatch" {
+		t.Fatalf("owner mismatch resolution = ok:%v reason:%q", ok, reason)
+	}
+	handler.traceMu.Lock()
+	binding := handler.traceBindings[id]
+	handler.traceMu.Unlock()
+	if binding.messageID != "" {
+		t.Fatalf("owner mismatch mutated message binding: %#v", binding)
+	}
+	if _, _, ok, reason := handler.resolveTrace(context.Background(), id, inlineTarget{kind: "status", id: "123456", actor: "actor/A"}, "", "inline/A"); !ok || reason != "" {
+		t.Fatalf("matching owner resolution = ok:%v reason:%q", ok, reason)
+	}
+	handler.traceMu.Lock()
+	binding = handler.traceBindings[id]
+	handler.traceMu.Unlock()
+	if binding.messageID != "inline/A" {
+		t.Fatalf("matching owner did not bind message: %#v", binding)
+	}
+}
+
 func TestInlineTraceNotReusedAcrossInlineMessages(t *testing.T) {
 	handler, fake := newTestHandler(t)
 	handler.cfg.Traces = trace.NewStore(50, 20)
 	query := "https://x.com/alice/status/123456"
 	if err := handler.Handle(context.Background(), map[string]any{"inline_query": map[string]any{
-		"id": "q-shared", "query": query,
+		"id": "q-shared", "query": query, "from": map[string]any{"id": json.Number("31")},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -2583,6 +2737,7 @@ func TestInlineTraceNotReusedAcrossInlineMessages(t *testing.T) {
 		if err := handler.Handle(context.Background(), map[string]any{
 			"chosen_inline_result": map[string]any{
 				"result_id": id, "inline_message_id": inlineID, "query": query,
+				"from": map[string]any{"id": json.Number("31")},
 			},
 		}); err != nil {
 			t.Fatalf("%s: %v", inlineID, err)
@@ -2599,7 +2754,11 @@ func TestInlineTraceNotReusedAcrossInlineMessages(t *testing.T) {
 	first := traceRef.FindStringSubmatch(finals["im-one"])
 	second := traceRef.FindStringSubmatch(finals["im-two"])
 	if first == nil || first[1] != original || second == nil || second[1] == original {
-		t.Fatalf("want first final to inherit candidate trace and second to get a new trace: %#v %#v (original %s)", first, second, original)
+		var firstEvents []trace.Event
+		if first != nil {
+			firstEvents, _ = handler.cfg.Traces.Snapshot(first[1])
+		}
+		t.Fatalf("want first final to inherit candidate trace and second to get a new trace: %#v %#v (original %s, fresh events %#v)", first, second, original, firstEvents)
 	}
 }
 
@@ -3030,6 +3189,11 @@ func TestShortArticleStaysInline(t *testing.T) {
 	}
 }
 func TestArticleLinkFailureNamesThePostLink(t *testing.T) {
+	t.Setenv(logging.LevelEnv, "info")
+	previousLogger := logging.Default()
+	var logs bytes.Buffer
+	logging.SetDefault(logging.New(&logs))
+	t.Cleanup(func() { logging.SetDefault(previousLogger) })
 	handler, fake, traces := newArticleHandler(t, `<p>no results</p>`)
 	link := "https://x.com/i/article/" + testArticleID
 	err := handler.Handle(context.Background(), map[string]any{
@@ -3049,7 +3213,7 @@ func TestArticleLinkFailureNamesThePostLink(t *testing.T) {
 		t.Fatal("no failure message was sent")
 	}
 	text := richHTML(sent)
-	if !strings.Contains(text, "<p>❌ 文章链接无法解析，请发送文章所在帖子的链接</p>") ||
+	if !strings.Contains(text, "<p>❌ 文章链接无法解析，请发送文章所在帖子的链接（错误码：PARSE_FAILED）</p>") ||
 		!strings.Contains(text, `<footer>via: <a href="`+link+`">`) {
 		t.Fatalf("failure text wrong: %s", text)
 	}
@@ -3063,6 +3227,12 @@ func TestArticleLinkFailureNamesThePostLink(t *testing.T) {
 	}
 	if _, ok := traces.Lookup(code[1]); !ok {
 		t.Fatalf("trace %q is not queryable", code[1])
+	}
+	output := logs.String()
+	if !strings.Contains(output, `"event":"telegram_delivery"`) ||
+		!strings.Contains(output, `"stage":"terminal"`) || !strings.Contains(output, `"outcome":"error_notified"`) ||
+		!strings.Contains(output, `"trace_id":"`+code[1]+`"`) {
+		t.Fatalf("visible error reference has no correlated terminal log: %s", output)
 	}
 }
 

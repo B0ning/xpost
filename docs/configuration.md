@@ -30,6 +30,7 @@
 | `TELEGRAM_WEBHOOK_MANAGED` | 未设置 | `1` 由发布脚本独占 Telegram 配置写操作；Go 只读采样。生产须验收 `webhookManaged:true`。 |
 | `TELEGRAM_GUEST_QUERIES` | 开启 | `0`/`false`/`off`/`no`（忽略大小写/空白）禁用 Guest Mode：不订阅或处理 `guest_message`，不尝试开启能力，不因此降级。 |
 | `TELEGRAM_TEXT_TRANSLATE_USER_PER_MIN` | `6` | inline `fy` 文本翻译每 Telegram 用户（`from.id`）每分钟上限；`inline_query`/`chosen` 共享用户桶，超限不调用 Provider |
+| `TELEGRAM_PRIVATE_AUTO_TRANSLATE` | `1` | 设为 `0` 关闭私聊中无命令的普通文本/媒体 caption 自动翻译；显式 inline `fy`、群/私聊回复 `/fy` 和 X 链接解析仍启用 |
 | `TELEGRAM_TEXT_TRANSLATE_WORKERS` | `2` | `fy` chosen 专用 `fyTranslate` 队列 worker 数 |
 | `TELEGRAM_TEXT_TRANSLATE_QUEUE_LEN` | `32` | `fyTranslate` 队列容量；满时 `POST /tg/webhook` 返回 `503 BUSY`，不阻塞 inline/普通/chosen 队列 |
 
@@ -49,6 +50,10 @@ Go 服务不读取 `HOST`/`NODE_ENV`，端口由 `PORT` 控制。
 | `TWITTER_ARTICLE_BUDGET` | `15000`（15s） | `/api/tweet` 等入口解析文章 ID 的总预算，覆盖搜索、镜像和最多 4 个候选验证 |
 
 抓取规则：主接口返回 404 立即结束；主接口非 404 失败时同时启动 Fx 备用域和 vxTwitter；超过 `VX_FALLBACK_AFTER` 仍无结果时启动 vxTwitter hedge；先成功者获胜并取消其它任务。实际发起的每个 HTTP 请求在 `Do` 前计入 trace 的 `attempts`。
+
+### Telegram 自动翻译的数据边界
+
+私聊中直接发送、转发或媒体 caption 的普通文本会按当前 Provider 回退链发送给部署者配置的第三方翻译 Provider；inline `fy` 和回复 `/fy` 也使用同一链。各 Provider 的处理与留存按相应服务条款。X 链接、纯数字 ID 和带解析参数的消息优先走 X 解析，不会因为这个开关改成翻译。Provider 只收到待翻译文本和固定翻译提示，服务不会把 Telegram 聊天 ID、用户名、消息链接或原始更新作为翻译正文附加发送；翻译缓存、单飞结果、失败冷却和 trace 事件只保留在进程内存，重启清空。需要禁止私聊的隐式触发时设置 `TELEGRAM_PRIVATE_AUTO_TRANSLATE=0`；显式 `fy`、`/fy` 和 X 解析保持可用。
 
 ### 翻译（Provider 分组回退链 + 旧兼容）
 
