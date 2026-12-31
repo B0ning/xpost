@@ -878,8 +878,9 @@ export function classifyDeployFrame(frame, expectedId = '') {
 export function verifyRollbackTarget({ existing, deploy, version, baseline }) {
   if (!existing) return null;
   const safeID = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(value);
+  const appID = [existing.id, existing.namespace, existing.slug].find(safeID);
   const { source } = existing;
-  if (!safeID(existing.id) || !safeID(deploy?.id) || !classifyDeployFrame(deploy, deploy?.id).ok
+  if (!safeID(appID) || !safeID(deploy?.id) || !classifyDeployFrame(deploy, deploy?.id).ok
     || !/^[A-Za-z0-9._-]{1,64}$/.test(version?.build ?? '') || !Number.isFinite(Date.parse(version?.startedAt))) {
     throw new Error('未能确认运行中、可回退的上一平台发布');
   }
@@ -896,7 +897,7 @@ export function verifyRollbackTarget({ existing, deploy, version, baseline }) {
   } else {
     throw new Error('无法确认上一发布的上传 ID 或 Git SHA，未变更应用');
   }
-  return { appID: existing.id, deployID: deploy.id, source: previousSource,
+  return { appID, deployID: deploy.id, source: previousSource,
     canRollback: deploy.canRollback === true, commit: baseline, previousBuild: version.build,
     artifactDigest: /^[a-f0-9]{64}$/.test(version.artifactDigest ?? '') ? version.artifactDigest : undefined };
 }
