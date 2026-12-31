@@ -70,7 +70,8 @@ func TestHelpCommandListsFlags(t *testing.T) {
 	}
 	text := helpText()
 	for _, want := range []string{"-f", "-s", "-t", "-n", "-p", "-r", "仅显示译文", "无图模式", "图片卡片", "256", "回复", "fy",
-		"Guest Mode", "Fragment 用户名", "无需入群", "群/超级群", "纯文字", "单个 X 链接", "统一提示"} {
+		"Guest Mode", "Fragment 用户名", "无需入群", "群/超级群", "纯文字", "单个 X 链接", "统一提示",
+		"TELEGRAM_PRIVATE_AUTO_TRANSLATE", "Provider 回退链", "进程内存"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("help text lacks %q: %s", want, text)
 		}
@@ -130,6 +131,24 @@ func TestTraceIDRidesAlong(t *testing.T) {
 	html, _ := rich["html"].(string)
 	if !strings.Contains(html, "<br/>#") {
 		t.Fatalf("trace id missing from via line: %q", html)
+	}
+	match := traceRef.FindStringSubmatch(html)
+	if len(match) != 2 {
+		t.Fatalf("trace id missing from html: %q", html)
+	}
+	events, ok := store.Snapshot(match[1])
+	if !ok {
+		t.Fatalf("trace %q missing", match[1])
+	}
+	found := false
+	for _, event := range events {
+		if event.Stage == "delivery" && strings.Contains(event.Detail, "terminal outcome=accepted") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("delivery terminal event missing: %#v", events)
 	}
 }
 

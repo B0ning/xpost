@@ -194,9 +194,9 @@ func TestHealthDegradedOptionalSubsystems(t *testing.T) {
 	renderer := runtimeCardRenderer(t, nil)
 	s := &server{
 		cfg:         Config{StartedAt: time.Now(), Cards: renderer},
-		updates:     &updateQueue{ch: make(chan map[string]any, 1)},
-		fastUpdates: &updateQueue{ch: make(chan map[string]any, 1)},
-		chosen:      &updateQueue{ch: make(chan map[string]any, 1)},
+		updates:     &updateQueue{ch: make(chan queuedUpdate, 1)},
+		fastUpdates: &updateQueue{ch: make(chan queuedUpdate, 1)},
+		chosen:      &updateQueue{ch: make(chan queuedUpdate, 1)},
 	}
 	s.setWebhookStatus("set failed: unreachable")
 	s.setGuestStatus("failed")
@@ -294,9 +294,9 @@ func TestHealthHealthyWhenWebhookInfoOmitsLastError(t *testing.T) {
 	renderer := runtimeCardRenderer(t, nil)
 	s := &server{
 		cfg:         Config{StartedAt: time.Now(), Cards: renderer, PublicBase: "https://xpost.test"},
-		updates:     &updateQueue{ch: make(chan map[string]any, 1)},
-		fastUpdates: &updateQueue{ch: make(chan map[string]any, 1)},
-		chosen:      &updateQueue{ch: make(chan map[string]any, 1)},
+		updates:     &updateQueue{ch: make(chan queuedUpdate, 1)},
+		fastUpdates: &updateQueue{ch: make(chan queuedUpdate, 1)},
+		chosen:      &updateQueue{ch: make(chan queuedUpdate, 1)},
 	}
 	s.configureTelegram(tg)
 	webhook := s.getWebhookStatus()

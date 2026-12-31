@@ -21,6 +21,8 @@
 | `http_request` / 媒体 | `media_result`、`media_admitted`、`media_attempts`、`media_fallback`、`upstream_status`、`media_bytes` | 先看准入、上游和响应写入，再查可选 `parent_trace_id`/`media_link`。媒体有自己的 trace；没有关联不代表没播放或没请求，也不证明 CDN 行为。 |
 | `http_request` / 卡片、管理、webhook 等 | `path` 路由模板、`status`、`error_code` | 503 `BUSY` 先看对应槽位/队列；卡片超时看渲染器就绪和媒体；管理请求诊断只在授权日志内。 |
 | `telegram_api` / `bot_start`、`bot_finish` | 同 trace 下用 `call_id` 配对，检查 `method`、`kind`、`outcome` | 分开占位、进度、最终编辑与重试。超时、连接中断或没有终态，不能证明 Telegram 没收到，也不能推断客户端呈现顺序。 |
+| `telegram_update` / `enqueue`、`dequeue`、`worker`、`queue` | `operation_id`、`queue`、`kind`、`queue_wait_ms`、`outcome`、`error_code` | 关联 webhook 已接受、队列等待、完成/忽略/重放/超时/取消/异常/停机丢弃；HTTP 200 只表示入队接受，不表示 Telegram 投递成功。 |
+| `telegram_delivery` / `terminal`、`error_notice` | `trace_id`、`variant`、`attempts`、`fallback`、`fallback_reason`、`error_notice`、`outcome`、`error_code` | `accepted` 表示 Bot API 编辑/发送被接受，`error_notified` 表示错误提示已确认，`delivery_unknown` 表示结果未确认；客户端最终是否显示仍不可由 Bot API 推断。 |
 | `trace_event` / 上游、`translate` 等 | `stage`、`trace_retention`；另查结构化上游/Provider 安全摘要 | debug 镜像只给阶段，不输出私有 detail。上游 `attempts` 按实际请求计（含 hedge、备用、重试）；翻译按 `error_class`、安全 `error_detail`、回退与冷却判断，必要时在管理员界面跑整链测试。 |
 | `release.*`（Node 发布工具） | `run_id`、`stage`、`build`、`outcome` | 与本机发布状态和线上产物身份核对；不要以健康探针或单条日志代替发布回执。 |
 

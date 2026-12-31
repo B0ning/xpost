@@ -508,9 +508,9 @@ func (e *providerEngine) traceAttempt(ctx context.Context, entry chainCandidate,
 	if !ok {
 		unit, unitIndex = UnitStandalone, 0
 	}
-	detail := fmt.Sprintf("group_id=%s group_name=%q provider_id=%s provider_name=%q provider_revision=%d chain_index=%d attempt=%d max_attempts=%d error_class=%s error_detail=%s duration_ms=%d outcome=%s fallback=%t selected=%t unit_code=%d unit_index=%d",
+	detail := fmt.Sprintf("group_id=%s group_name=%q provider_id=%s provider_name=%q provider_revision=%d chain_index=%d attempt=%d max_attempts=%d error_class=%s error_detail=%s duration_ms=%d outcome=%s fallback=%t selected=%t unit=%s unit_code=%d unit_index=%d",
 		entry.groupID, entry.groupName, entry.provider.ID, entry.provider.Name,
-		entry.providerRevision, entry.chainIndex, attempt, maxAttempts, class, errorDetail, duration.Milliseconds(), outcome, fallback, selected, UnitCode(unit), unitIndex)
+		entry.providerRevision, entry.chainIndex, attempt, maxAttempts, class, errorDetail, duration.Milliseconds(), outcome, fallback, selected, unit, UnitCode(unit), unitIndex)
 	groupName := entry.groupName
 	providerName := entry.provider.Name
 	if sanitize != nil {
@@ -529,7 +529,7 @@ func (e *providerEngine) traceAttempt(ctx context.Context, entry chainCandidate,
 			"chain_index", entry.chainIndex, "attempt", attempt,
 			"error_class", class, "error_detail", errorDetail,
 			"duration_ms", duration.Milliseconds(), "outcome", outcome, "fallback", fallback, "selected", selected,
-			"unit_code", UnitCode(unit), "unit_index", unitIndex)
+			"unit", unit, "unit_code", UnitCode(unit), "unit_index", unitIndex)
 		return
 	}
 	logging.Warn(ctx, "translate attempt failed", "group_id", entry.groupID, "group_name", groupName,
@@ -537,7 +537,7 @@ func (e *providerEngine) traceAttempt(ctx context.Context, entry chainCandidate,
 		"chain_index", entry.chainIndex, "attempt", attempt,
 		"error_class", class, "error_detail", errorDetail,
 		"duration_ms", duration.Milliseconds(), "outcome", outcome, "fallback", fallback, "selected", selected,
-		"unit_code", UnitCode(unit), "unit_index", unitIndex)
+		"unit", unit, "unit_code", UnitCode(unit), "unit_index", unitIndex)
 }
 
 func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, value string, fallback, hasNext bool,
@@ -724,12 +724,12 @@ func (e *providerEngine) translateSingle(ctx context.Context, value string) (str
 			if !ok {
 				unit, unitIndex = UnitStandalone, 0
 			}
-			trace.Log(ctx, "translate", "winner group_id=%s group_name=%q provider_id=%s provider_name=%q provider_revision=%d chain_index=%d attempts=%d selected=true unit_code=%d unit_index=%d",
-				summary.groupID, groupName, summary.providerID, providerName, entry.providerRevision, entry.chainIndex, summary.attempts, UnitCode(unit), unitIndex)
+			trace.Log(ctx, "translate", "winner group_id=%s group_name=%q provider_id=%s provider_name=%q provider_revision=%d chain_index=%d attempts=%d selected=true unit=%s unit_code=%d unit_index=%d",
+				summary.groupID, groupName, summary.providerID, providerName, entry.providerRevision, entry.chainIndex, summary.attempts, unit, UnitCode(unit), unitIndex)
 			logging.Info(ctx, "translate winner", "group_id", summary.groupID, "group_name", groupName,
 				"provider_id", summary.providerID, "provider_name", providerName, "provider_revision", entry.providerRevision,
 				"chain_index", entry.chainIndex, "attempts", summary.attempts, "selected", true,
-				"unit_code", UnitCode(unit), "unit_index", unitIndex)
+				"unit", unit, "unit_code", UnitCode(unit), "unit_index", unitIndex)
 			return text, nil
 		}
 		if ctx.Err() != nil {

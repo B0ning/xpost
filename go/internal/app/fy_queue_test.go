@@ -15,7 +15,7 @@ import (
 )
 
 func newManualQueue(size int, metrics *serverMetrics) *updateQueue {
-	return &updateQueue{ch: make(chan map[string]any, size), metrics: metrics}
+	return &updateQueue{ch: make(chan queuedUpdate, size), metrics: metrics}
 }
 
 func fyChosenUpdate(resultID, query string) map[string]any {
@@ -288,7 +288,7 @@ func TestWebhookQueueFullIsolationForTextTranslation(t *testing.T) {
 		cfg: Config{TelegramToken: token}, telegram: tg, metrics: metrics,
 		updates: slow, fastUpdates: fast, chosen: chosen, fyTranslate: fy,
 	}
-	fy.ch <- map[string]any{} // fyTranslate is full
+	fy.ch <- queuedUpdate{update: map[string]any{}} // fyTranslate is full
 
 	post := func(update map[string]any) *httptest.ResponseRecorder {
 		body, _ := json.Marshal(update)
@@ -417,7 +417,7 @@ func TestFyTranslateQueueDepthObservability(t *testing.T) {
 		updates: newManualQueue(1, metrics), fastUpdates: newManualQueue(1, metrics),
 		chosen: newManualQueue(1, metrics), fyTranslate: newManualQueue(2, metrics),
 	}
-	s.fyTranslate.ch <- map[string]any{}
+	s.fyTranslate.ch <- queuedUpdate{update: map[string]any{}}
 
 	rec := &responseRecorder{}
 	s.metricsHandler(rec, nil)

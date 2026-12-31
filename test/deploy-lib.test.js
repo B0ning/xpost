@@ -869,6 +869,15 @@ test('演练与正式发布核对相同的回退来源；仅改来源的 PATCH �
   assert.doesNotMatch(fixture.messages[0], /Already sent|Editorial correction/);
   const accepted = fixture.events.find(event => event.event === 'release.verified');
   assert.equal(accepted.deploy_id, 'new-deploy');
+  assert.equal(fixture.vars.get('XPOST_DEPLOY_RUN_ID').value, accepted.run_id);
+  const preflight = fixture.events.find(event => event.event === 'release.preflight' && event.run_id === accepted.run_id);
+  assert.equal(preflight.commit, fixture.candidate);
+  assert.equal(preflight.build, accepted.build);
+  assert.match(preflight.artifact_digest, /^[a-f0-9]{64}$/);
+  assert.ok(fixture.events.some(event => event.event === 'release.notice_sent' && event.run_id === accepted.run_id));
+  const actualEvents = fixture.events.filter(event => event.run_id === accepted.run_id);
+  assert.ok(actualEvents.length > 1);
+  assert.ok(actualEvents.every(event => typeof event.stage === 'string' && typeof event.elapsed_ms === 'number'));
   assert.equal(fixture.vars.get('XPOST_RELEASE_NOTICE_STATE').value, `${accepted.run_id}:sent`);
   assert.equal(fixture.vars.get('XPOST_LAST_RELEASE_COMMIT').value, fixture.candidate);
 });

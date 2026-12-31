@@ -258,14 +258,21 @@ func New(cfg Config) *server {
 		tg := telegram.New(telegram.Config{
 			Token: cfg.TelegramToken, PublicBase: cfg.PublicBase, BotUsername: cfg.TelegramBotUsername,
 			Traces: cfg.Traces, TextTranslatePerMin: cfg.TelegramTextTranslatePerMin,
-			DisableGuestQueries: cfg.TelegramGuestDisabled, InlineReassertDelay: 2 * time.Second,
+			DisableGuestQueries:         cfg.TelegramGuestDisabled,
+			DisablePrivateAutoTranslate: cfg.TelegramPrivateAutoTranslateDisabled,
+			InlineReassertDelay:         2 * time.Second,
 		}, cfg.Tweets)
 		s.telegram = tg
 		s.updates = newLifecycleQueue(s.life, tg, s.metrics, updateWorkers, updateQueueLen)
+		s.updates.name = "webhook"
 		s.fastUpdates = newLifecycleQueue(s.life, tg, s.metrics, fastUpdateWorkers, fastUpdateQueueLen)
+		s.fastUpdates.name = "fast"
 		s.chosen = newLifecycleQueue(s.life, tg, s.metrics, chosenWorkers, chosenQueueLen)
+		s.chosen.name = "chosen"
 		s.guestUpdates = newLifecycleQueue(s.life, tg, s.metrics, guestWorkers, guestQueueLen)
+		s.guestUpdates.name = "guest"
 		s.fyTranslate = newLifecycleQueue(s.life, tg, s.metrics, cfg.TelegramTextTranslateWorkers, cfg.TelegramTextTranslateQueueLen)
+		s.fyTranslate.name = "fy_translate"
 	}
 	if cfg.TelegramGuestDisabled {
 		s.setGuestStatus("disabled")
@@ -1467,7 +1474,7 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	queue := s.queueFor(update)
-	if !queue.submit(update) {
+	if !queue.submitContext(r.Context(), update) {
 		w.Header().Set("retry-after", "1")
 		writeError(w, http.StatusServiceUnavailable, "BUSY", "update queue full")
 		return

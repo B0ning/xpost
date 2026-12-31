@@ -114,7 +114,7 @@ func (api *guestConfigAPI) lastPayload(method string) map[string]any {
 func newGuestConfigTestServer(t *testing.T, disabled bool) *server {
 	t.Helper()
 	renderer := runtimeCardRenderer(t, nil)
-	empty := func() *updateQueue { return &updateQueue{ch: make(chan map[string]any, 1)} }
+	empty := func() *updateQueue { return &updateQueue{ch: make(chan queuedUpdate, 1)} }
 	return &server{
 		cfg: Config{
 			StartedAt:             time.Now(),

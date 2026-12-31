@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"html"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -304,7 +305,7 @@ func (h *Handler) answerTextTranslateInline(ctx context.Context, inline map[stri
 
 	inlineTrace := trace.ID(ctx)
 	hash := textTranslateHash(source)
-	h.bindTrace(ctx, inlineTarget{kind: "text", id: hash, trace: inlineTrace})
+	h.bindTrace(ctx, inlineTarget{kind: "text", id: hash, trace: inlineTrace, actor: updateActorKey(inline)})
 	message := progressHTML(styleFor(hash), 0.12, "", inlineTrace)
 	result := map[string]any{
 		"type":                  "article",
@@ -347,20 +348,29 @@ func (h *Handler) handleChosenTextTranslate(ctx context.Context, chosen map[stri
 	delivered := false
 	defer func() { h.end(key, delivered) }()
 
-	ctx, _, _ = h.resolveTrace(ctx, target.trace, inlineTarget{kind: "text", id: target.id}, "", inlineMessageID)
-	ctx, traceID := h.ensureTrace(ctx)
+	resolveTarget := inlineTarget{kind: "text", id: target.id, actor: updateActorKey(chosen)}
+	resolvedCtx, _, resolved, lineageReason := h.resolveTrace(ctx, target.trace, resolveTarget, "", inlineMessageID)
+	ctx, traceID := h.ensureTrace(resolvedCtx)
+	logUpdateDetail(ctx, UpdateChosenInlineResult, chosen)
+	lineage := "fresh"
+	if resolved {
+		lineage = "bound"
+	}
+	trace.Log(ctx, "fy", "chosen lineage=%s reason=%s", lineage, lineageReason)
 
 	if !h.fyLimiter.Allow(updateUserKey(chosen)) {
 		trace.Log(ctx, "fy", "chosen rate limited reason=rate_limited")
 		logging.Warn(ctx, "text translate rate limited", "lane", "chosen", "reason", "rate_limited")
-		err := h.editTextTranslateFailure(ctx, inlineMessageID, textTranslateRateLimited, traceID)
+		attempts, fallbackReason, editOutcome, err := h.editTextTranslateFailure(ctx, inlineMessageID, textTranslateRateLimited, traceID)
+		logTextTranslateEdit(ctx, textTranslateFailureCode(textTranslateRateLimited), err, attempts, fallbackReason, editOutcome)
 		delivered = err == nil || isNotModified(err)
 		return err
 	}
 	if h.svc == nil || h.svc.Translator() == nil {
 		trace.Log(ctx, "fy", "translator unavailable reason=translator_unavailable")
 		logging.Warn(ctx, "text translate unavailable", "lane", "chosen", "reason", "translator_unavailable")
-		err := h.editTextTranslateFailure(ctx, inlineMessageID, textTranslateFailed, traceID)
+		attempts, fallbackReason, editOutcome, err := h.editTextTranslateFailure(ctx, inlineMessageID, textTranslateFailed, traceID)
+		logTextTranslateEdit(ctx, textTranslateFailureCode(textTranslateFailed), err, attempts, fallbackReason, editOutcome)
 		delivered = err == nil || isNotModified(err)
 		return err
 	}
@@ -380,7 +390,8 @@ func (h *Handler) handleChosenTextTranslate(ctx context.Context, chosen map[stri
 		reason, errorClass := translateFailureFields(translateErr, translated)
 		trace.Log(ctx, "fy", "translate failed reason=%s error_class=%s", reason, errorClass)
 		logging.Warn(ctx, "text translate failed", "lane", "chosen", "reason", reason, "error_class", errorClass)
-		err := h.editTextTranslateFailure(ctx, inlineMessageID, textTranslateFailed, traceID)
+		attempts, fallbackReason, editOutcome, err := h.editTextTranslateFailure(ctx, inlineMessageID, textTranslateFailed, traceID)
+		logTextTranslateEdit(ctx, textTranslateFailureCode(textTranslateFailed), err, attempts, fallbackReason, editOutcome)
 		delivered = err == nil || isNotModified(err)
 		return err
 	}
@@ -391,15 +402,17 @@ func (h *Handler) handleChosenTextTranslate(ctx context.Context, chosen map[stri
 		richDocument = ""
 	}
 	plain := rich.BuildTextTranslationPlain(target.textSource, translated)
-	editErr := h.editTextTranslateFinal(ctx, inlineMessageID, richDocument, plain)
+	attempts, fallbackReason, editOutcome, editErr := h.editTextTranslateFinal(ctx, inlineMessageID, richDocument, plain)
 	delivered = editErr == nil || isNotModified(editErr)
 	if editErr != nil {
 		errorClass := translateEditErrorClass(editErr)
 		trace.Log(ctx, "fy", "edit failed reason=edit_failed error_class=%s", errorClass)
 		logging.Warn(ctx, "text translate edit failed", "lane", "chosen", "reason", "edit_failed", "error_class", errorClass)
+		logTextTranslateEdit(ctx, "TELEGRAM_DELIVERY_FAILED", editErr, attempts, fallbackReason, "")
 		return editErr
 	}
 	trace.Log(ctx, "fy", "delivered")
+	logTextTranslateTerminal(ctx, "", editOutcome, attempts, fallbackReason)
 	return nil
 }
 
@@ -509,7 +522,7 @@ func isTextTranslateRichFallback(err error) bool {
 // editTextTranslateFinal replaces the placeholder with the rich document or
 // falls back to plain text when Telegram rejects the rich shape. Every path
 // clears the temporary keyboard.
-func (h *Handler) editTextTranslateFinal(ctx context.Context, inlineMessageID, richDocument, plain string) error {
+func (h *Handler) editTextTranslateFinal(ctx context.Context, inlineMessageID, richDocument, plain string) (int, string, string, error) {
 	return h.editTextTranslateWith(ctx, richDocument, plain,
 		func(editCtx context.Context, html string) error {
 			return h.editInlineRich(editCtx, inlineMessageID, html)
@@ -519,7 +532,7 @@ func (h *Handler) editTextTranslateFinal(ctx context.Context, inlineMessageID, r
 		})
 }
 
-func (h *Handler) editChatTextTranslateFinal(ctx context.Context, chatID, messageID, richDocument, plain string) error {
+func (h *Handler) editChatTextTranslateFinal(ctx context.Context, chatID, messageID, richDocument, plain string) (int, string, string, error) {
 	return h.editTextTranslateWith(ctx, richDocument, plain,
 		func(editCtx context.Context, html string) error {
 			return h.editChatRich(editCtx, chatID, messageID, html)
@@ -533,43 +546,57 @@ func (h *Handler) editChatTextTranslateFinal(ctx context.Context, chatID, messag
 // text when Telegram rejects the rich shape. Rate limits are retried once; every
 // edit path clears the temporary keyboard.
 func (h *Handler) editTextTranslateWith(ctx context.Context, richDocument, plain string,
-	editRich, editPlain func(context.Context, string) error) error {
+	editRich, editPlain func(context.Context, string) error) (int, string, string, error) {
+	attempts, fallbackReason := 0, ""
+	accepted := func(err error) (string, bool) {
+		if err == nil {
+			return "accepted", true
+		}
+		if isNotModified(err) {
+			return "already_applied", true
+		}
+		return "", false
+	}
 	if richDocument != "" {
+		attempts++
 		err := editRich(ctx, richDocument)
-		if err == nil || isNotModified(err) {
-			return nil
+		if status, ok := accepted(err); ok {
+			return attempts, fallbackReason, status, nil
 		}
 		if wait, limited := rateLimitWait(err); limited {
 			if !waitTextTranslate(ctx, wait) {
-				return err
+				return attempts, fallbackReason, "", err
 			}
+			attempts++
 			err = editRich(ctx, richDocument)
-			if err == nil || isNotModified(err) {
-				return nil
+			if status, ok := accepted(err); ok {
+				return attempts, fallbackReason, status, nil
 			}
 			if _, stillLimited := rateLimitWait(err); stillLimited {
-				return err
+				return attempts, fallbackReason, "", err
 			}
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || !isTextTranslateRichFallback(err) {
+			return attempts, fallbackReason, "", err
 		}
-		if !isTextTranslateRichFallback(err) {
-			return err
-		}
+		fallbackReason = "rich_rejected"
 		trace.Log(ctx, "fy", "rich rejected, falling back to text")
+	} else {
+		fallbackReason = "rich_over_budget"
 	}
+	attempts++
 	err := editPlain(ctx, plain)
-	if err == nil || isNotModified(err) {
-		return nil
+	if status, ok := accepted(err); ok {
+		return attempts, fallbackReason, status, nil
 	}
 	if wait, limited := rateLimitWait(err); limited && waitTextTranslate(ctx, wait) {
+		attempts++
 		err = editPlain(ctx, plain)
-		if err == nil || isNotModified(err) {
-			return nil
+		if status, ok := accepted(err); ok {
+			return attempts, fallbackReason, status, nil
 		}
 	}
-	return err
+	return attempts, fallbackReason, "", err
 }
 
 func (h *Handler) editInlineText(ctx context.Context, inlineMessageID, message string) error {
@@ -581,34 +608,112 @@ func (h *Handler) editInlineText(ctx context.Context, inlineMessageID, message s
 	})
 }
 
-func (h *Handler) editTextTranslateFailure(ctx context.Context, inlineMessageID, message, traceID string) error {
-	timeout := h.cfg.FailureReserve
-	if timeout <= 0 {
-		timeout = failureSendTimeout
+func textTranslateFailureCode(message string) string {
+	switch {
+	case strings.Contains(message, textTranslateRateLimited):
+		return "TRANSLATE_RATE_LIMITED"
+	case strings.Contains(message, textTranslateFailed):
+		return "TRANSLATE_FAILED"
+	default:
+		return "TRANSLATE_DELIVERY_FAILED"
 	}
-	failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-	defer cancel()
-	richDocument := "<p>❌ " + html.EscapeString(message) + "</p>" + progressFooter("", traceID)
-	plain := message
-	if traceID != "" {
-		plain += "\n\n#" + traceID
-	}
-	return h.editTextTranslateFinal(failCtx, inlineMessageID, richDocument, plain)
 }
 
-func (h *Handler) editChatTextTranslateFailure(ctx context.Context, chatID, messageID, message, traceID string) error {
+func textTranslateFailureText(message, traceID string) string {
+	value := message + "\n错误码：" + textTranslateFailureCode(message)
+	if traceID != "" {
+		value += "\n\n#" + traceID
+	}
+	return value
+}
+
+var errTelegramMessageIDMissing = errors.New("telegram accepted send without message id")
+
+func (h *Handler) sendTextTranslateNotice(ctx context.Context, chatID, replyTo, message string) error {
+	started := time.Now()
+	result, err := h.sendMessage(ctx, chatID, replyTo, message)
+	outcome := "sent"
+	if err != nil {
+		outcome = "failed"
+		if timedOut(err) || errors.Is(err, context.Canceled) {
+			outcome = "unknown"
+		}
+	} else if botID(result["message_id"]) == "" {
+		err = errTelegramMessageIDMissing
+		outcome = "unknown"
+	}
+	code := textTranslateFailureCode(message)
+	trace.Log(ctx, "delivery", "error notice outcome=%s code=%s", outcome, code)
+	logging.Emit(ctx, slog.LevelInfo, "telegram translation notice", logging.Event{
+		Name: "telegram_delivery", Stage: "error_notice", Outcome: outcome, ErrorCode: code,
+		Duration: time.Since(started),
+	})
+	logTextTranslateTerminal(ctx, code, outcome, 1, "")
+	return err
+}
+
+func logTextTranslateEdit(ctx context.Context, code string, err error, attempts int, fallbackReason, editOutcome string) {
+	outcome := editOutcome
+	if err != nil {
+		outcome = "failed"
+		if errors.Is(err, errTelegramMessageIDMissing) || timedOut(err) || errors.Is(err, context.Canceled) {
+			outcome = "unknown"
+		}
+	} else if outcome == "accepted" || outcome == "" {
+		outcome = "sent"
+	}
+	trace.Log(ctx, "delivery", "error notice outcome=%s attempts=%d fallback_reason=%s code=%s", outcome, attempts, fallbackReason, code)
+	logging.Emit(ctx, slog.LevelInfo, "telegram translation notice", logging.Event{
+		Name: "telegram_delivery", Stage: "error_notice", Outcome: outcome, ErrorCode: code,
+	}, slog.Int("attempts", attempts), slog.String("fallback_reason", fallbackReason))
+	logTextTranslateTerminal(ctx, code, outcome, attempts, fallbackReason)
+}
+
+func logTextTranslateTerminal(ctx context.Context, code, notice string, attempts int, fallbackReason string) {
+	outcome, terminalCode := "failed", code
+	switch notice {
+	case "accepted":
+		outcome, terminalCode = "accepted", ""
+	case "already_applied":
+		outcome, terminalCode = "already_applied", ""
+	case "sent":
+		outcome = "error_notified"
+	case "not_modified":
+		outcome, terminalCode = "already_applied", ""
+	case "unknown":
+		outcome, terminalCode = "delivery_unknown", "DELIVERY_UNKNOWN"
+	}
+	trace.Log(ctx, "delivery", "terminal outcome=%s attempts=%d fallback_reason=%s notice=%s", outcome, attempts, fallbackReason, notice)
+	logging.Emit(ctx, slog.LevelInfo, "telegram translation terminal", logging.Event{
+		Name: "telegram_delivery", Stage: "terminal", Outcome: outcome, ErrorCode: terminalCode,
+	}, slog.Int("attempts", attempts), slog.Bool("fallback", fallbackReason != ""),
+		slog.String("fallback_reason", fallbackReason), slog.String("client_result", "unknown"))
+}
+
+func (h *Handler) editTextTranslateFailure(ctx context.Context, inlineMessageID, message, traceID string) (int, string, string, error) {
 	timeout := h.cfg.FailureReserve
 	if timeout <= 0 {
 		timeout = failureSendTimeout
 	}
 	failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
-	richDocument := "<p>❌ " + html.EscapeString(message) + "</p>" + progressFooter("", traceID)
-	plain := message
-	if traceID != "" {
-		plain += "\n\n#" + traceID
+	richDocument := "<p>❌ " + html.EscapeString(message) + "（错误码：" + textTranslateFailureCode(message) + "）</p>" + progressFooter("", traceID)
+	plain := textTranslateFailureText(message, traceID)
+	attempts, fallbackReason, outcome, err := h.editTextTranslateFinal(failCtx, inlineMessageID, richDocument, plain)
+	return attempts, fallbackReason, outcome, err
+}
+
+func (h *Handler) editChatTextTranslateFailure(ctx context.Context, chatID, messageID, message, traceID string) (int, string, string, error) {
+	timeout := h.cfg.FailureReserve
+	if timeout <= 0 {
+		timeout = failureSendTimeout
 	}
-	return h.editChatTextTranslateFinal(failCtx, chatID, messageID, richDocument, plain)
+	failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	richDocument := "<p>❌ " + html.EscapeString(message) + "（错误码：" + textTranslateFailureCode(message) + "）</p>" + progressFooter("", traceID)
+	plain := textTranslateFailureText(message, traceID)
+	attempts, fallbackReason, outcome, err := h.editChatTextTranslateFinal(failCtx, chatID, messageID, richDocument, plain)
+	return attempts, fallbackReason, outcome, err
 }
 
 func (h *Handler) handleMessageTranslateDirect(ctx context.Context, message map[string]any, plan messagePlan) error {
@@ -617,26 +722,24 @@ func (h *Handler) handleMessageTranslateDirect(ctx context.Context, message map[
 	case translateSourceEmpty:
 		return nil
 	case translateSourceTooLong:
-		_, err := h.sendMessage(ctx, plan.chatID, plan.messageID, textTranslateInputTooLong)
-		return err
+		ctx, traceID := h.ensureTrace(ctx)
+		return h.sendTextTranslateNotice(ctx, plan.chatID, plan.messageID, textTranslateFailureText(textTranslateInputTooLong, traceID))
 	}
 	return h.handleMessageTranslate(ctx, plan.chatID, plan.messageID, updateUserKey(message), source)
 }
 
 func (h *Handler) handleMessageTranslateReply(ctx context.Context, message map[string]any, plan messagePlan) error {
+	ctx, traceID := h.ensureTrace(ctx)
 	target := mapField(message["reply_to_message"])
 	if target == nil && fieldPresent(message, "external_reply") {
-		_, err := h.sendMessage(ctx, plan.chatID, plan.messageID, textTranslateExternalReply)
-		return err
+		return h.sendTextTranslateNotice(ctx, plan.chatID, plan.messageID, textTranslateFailureText(textTranslateExternalReply, traceID))
 	}
 	source, status := translateSourceFromMessage(target)
 	switch status {
 	case translateSourceEmpty:
-		_, err := h.sendMessage(ctx, plan.chatID, plan.messageID, textTranslateReplyEmpty)
-		return err
+		return h.sendTextTranslateNotice(ctx, plan.chatID, plan.messageID, textTranslateFailureText(textTranslateReplyEmpty, traceID))
 	case translateSourceTooLong:
-		_, err := h.sendMessage(ctx, plan.chatID, plan.messageID, textTranslateInputTooLong)
-		return err
+		return h.sendTextTranslateNotice(ctx, plan.chatID, plan.messageID, textTranslateFailureText(textTranslateInputTooLong, traceID))
 	}
 	return h.handleMessageTranslate(ctx, plan.chatID, plan.messageID, updateUserKey(message), source)
 }
@@ -648,40 +751,39 @@ func (h *Handler) handleMessageTranslate(ctx context.Context, chatID, replyTo, u
 	if strings.TrimSpace(source) == "" {
 		return nil
 	}
+	ctx, traceID := h.ensureTrace(ctx)
 	if h.svc == nil || h.svc.Translator() == nil {
 		trace.Log(ctx, "fy", "translator unavailable reason=translator_unavailable")
 		logging.Warn(ctx, "text translate unavailable", "lane", "chat", "reason", "translator_unavailable")
-		_, err := h.sendMessage(ctx, chatID, replyTo, textTranslateFailed)
-		return err
+		return h.sendTextTranslateNotice(ctx, chatID, replyTo, textTranslateFailureText(textTranslateFailed, traceID))
 	}
 	if !h.fyLimiter.Allow(userKey) {
 		trace.Log(ctx, "fy", "chat rate limited reason=rate_limited")
 		logging.Warn(ctx, "text translate rate limited", "lane", "chat", "reason", "rate_limited")
-		_, err := h.sendMessage(ctx, chatID, replyTo, textTranslateRateLimited)
-		return err
+		return h.sendTextTranslateNotice(ctx, chatID, replyTo, textTranslateFailureText(textTranslateRateLimited, traceID))
 	}
-	if trace.ID(ctx) == "" {
-		ctx, _ = h.ensureTrace(ctx)
-	}
-	traceID := trace.ID(ctx)
 	hash := textTranslateHash(source)
 	style := styleFor(hash)
 	placeholder, err := h.sendRich(ctx, chatID, replyTo, progressHTML(style, 0.12, "", traceID))
 	placeholderID := text(placeholder["message_id"])
-	if err != nil || placeholderID == "" {
-		errorClass := "empty_placeholder"
-		if err != nil {
-			errorClass = translateEditErrorClass(err)
-		}
+	if err == nil && placeholderID == "" {
+		trace.Log(ctx, "fy", "chat placeholder outcome=unknown reason=missing_message_id")
+		logTextTranslateEdit(ctx, "TELEGRAM_DELIVERY_UNKNOWN", errTelegramMessageIDMissing, 1, "", "")
+		return errTelegramMessageIDMissing
+	}
+	if err != nil {
+		errorClass := translateEditErrorClass(err)
 		trace.Log(ctx, "fy", "chat placeholder rich failed; trying text reason=placeholder_failed error_class=%s", errorClass)
 		logging.Warn(ctx, "text translate placeholder failed", "lane", "chat", "reason", "placeholder_failed", "error_class", errorClass)
 		placeholder, err = h.sendMessage(ctx, chatID, replyTo, textTranslateChatWait)
 		if err != nil {
+			logTextTranslateEdit(ctx, "TELEGRAM_DELIVERY_FAILED", err, 1, "", "")
 			return err
 		}
 		placeholderID = text(placeholder["message_id"])
 		if placeholderID == "" {
-			return nil
+			logTextTranslateEdit(ctx, "TELEGRAM_DELIVERY_UNKNOWN", errTelegramMessageIDMissing, 1, "", "")
+			return errTelegramMessageIDMissing
 		}
 	}
 	runner := h.newProgress(ctx, style, "", traceID, func(value string) error {
@@ -699,7 +801,9 @@ func (h *Handler) handleMessageTranslate(ctx context.Context, chatID, replyTo, u
 		reason, errorClass := translateFailureFields(translateErr, translated)
 		trace.Log(ctx, "fy", "translate failed reason=%s error_class=%s", reason, errorClass)
 		logging.Warn(ctx, "text translate failed", "lane", "chat", "reason", reason, "error_class", errorClass)
-		return h.editChatTextTranslateFailure(ctx, chatID, placeholderID, textTranslateFailed, traceID)
+		attempts, fallbackReason, editOutcome, err := h.editChatTextTranslateFailure(ctx, chatID, placeholderID, textTranslateFailed, traceID)
+		logTextTranslateEdit(ctx, textTranslateFailureCode(textTranslateFailed), err, attempts, fallbackReason, editOutcome)
+		return err
 	}
 	richDocument := rich.BuildTextTranslation(source, translated)
 	if len(richDocument) > maxRichBytes || len([]rune(richDocument)) > maxRichChars {
@@ -707,13 +811,15 @@ func (h *Handler) handleMessageTranslate(ctx context.Context, chatID, replyTo, u
 		richDocument = ""
 	}
 	plain := rich.BuildTextTranslationPlain(source, translated)
-	editErr := h.editChatTextTranslateFinal(ctx, chatID, placeholderID, richDocument, plain)
+	attempts, fallbackReason, editOutcome, editErr := h.editChatTextTranslateFinal(ctx, chatID, placeholderID, richDocument, plain)
 	if editErr != nil {
 		errorClass := translateEditErrorClass(editErr)
 		trace.Log(ctx, "fy", "edit failed reason=edit_failed error_class=%s", errorClass)
 		logging.Warn(ctx, "text translate edit failed", "lane", "chat", "reason", "edit_failed", "error_class", errorClass)
+		logTextTranslateEdit(ctx, "TELEGRAM_DELIVERY_FAILED", editErr, attempts, fallbackReason, "")
 		return editErr
 	}
 	trace.Log(ctx, "fy", "delivered")
+	logTextTranslateTerminal(ctx, "", editOutcome, attempts, fallbackReason)
 	return nil
 }

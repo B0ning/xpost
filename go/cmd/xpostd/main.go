@@ -27,6 +27,11 @@ func main() {
 	os.Exit(run())
 }
 
+func withRuntimeIdentity(logger *slog.Logger, cfg app.Config, instanceID int, runtimeVersion string) *slog.Logger {
+	return logger.With("build", cfg.Build, "source_commit", cfg.SourceCommit, "run_id", cfg.DeployRunID,
+		"instance_id", instanceID, "runtime", runtimeVersion)
+}
+
 func run() int {
 	logger := logging.Init(os.Stdout)
 	cfg := app.ConfigFromEnv()
@@ -41,8 +46,7 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	logger = logger.With("build", cfg.Build, "source_commit", cfg.SourceCommit, "run_id", cfg.DeployRunID,
-		"instance_id", os.Getpid(), "runtime", runtime.Version())
+	logger = withRuntimeIdentity(logger, cfg, os.Getpid(), runtime.Version())
 	logging.SetDefault(logger)
 	slog.SetDefault(logger)
 	address := ":" + cfg.Port

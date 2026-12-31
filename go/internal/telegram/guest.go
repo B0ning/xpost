@@ -18,6 +18,8 @@ const (
 	guestErrorLabel      = "暂不支持该消息"
 )
 
+var errGuestPlaceholderFailed = errors.New("guest placeholder was not accepted")
+
 type guestAction int
 
 const (
@@ -141,10 +143,18 @@ func guestErrorResult() map[string]any {
 // answerGuestQuery answers a guest query exactly once. The caller is
 // responsible for making sure this method is never retried for one query.
 func (h *Handler) answerGuestQuery(ctx context.Context, queryID string, result map[string]any) (string, error) {
+	return h.answerGuestQueryWithContext(trace.WithoutRecorder(ctx), queryID, result)
+}
+
+func (h *Handler) answerGuestQueryTracked(ctx context.Context, queryID string, result map[string]any) (string, error) {
+	return h.answerGuestQueryWithContext(ctx, queryID, result)
+}
+
+func (h *Handler) answerGuestQueryWithContext(ctx context.Context, queryID string, result map[string]any) (string, error) {
 	if strings.TrimSpace(queryID) == "" {
 		return "", nil
 	}
-	response, err := h.requestResult(trace.WithoutRecorder(ctx), "answerGuestQuery", map[string]any{
+	response, err := h.requestResult(ctx, "answerGuestQuery", map[string]any{
 		"guest_query_id": queryID,
 		"result":         result,
 	})
@@ -256,17 +266,21 @@ func (h *Handler) rejectGuestMessage(ctx context.Context, plan guestPlan, queryI
 }
 
 func (h *Handler) handleGuestParse(ctx context.Context, message map[string]any, plan guestPlan, queryID string) error {
-	inlineMessageID, err := h.answerGuestQuery(ctx, queryID, guestPlaceholderResult())
-	if err != nil {
-		logging.Warn(ctx, "guest answer failed", "outcome", botOutcome(0, nil, err))
-		return nil
-	}
-	if inlineMessageID == "" {
-		logging.Warn(ctx, "guest answer failed", "outcome", "missing_inline_message_id")
-		return nil
-	}
 	traceCtx, _ := h.ensureTrace(ctx)
 	logUpdateDetail(traceCtx, UpdateGuestMessage, message)
+	trace.Log(traceCtx, "guest", "placeholder started")
+	inlineMessageID, err := h.answerGuestQueryTracked(traceCtx, queryID, guestPlaceholderResult())
+	if err != nil {
+		trace.Log(traceCtx, "guest", "placeholder failed outcome=%s", botOutcome(0, nil, err))
+		logging.Warn(traceCtx, "guest answer failed", "outcome", botOutcome(0, nil, err))
+		return errGuestPlaceholderFailed
+	}
+	if inlineMessageID == "" {
+		trace.Log(traceCtx, "guest", "placeholder failed outcome=missing_inline_message_id")
+		logging.Warn(traceCtx, "guest answer failed", "outcome", "missing_inline_message_id")
+		return errGuestPlaceholderFailed
+	}
+	trace.Log(traceCtx, "guest", "placeholder accepted")
 	return h.deliver(traceCtx, deliveryTarget{
 		inlineMessageID: inlineMessageID,
 		kind:            plan.link.kind,
