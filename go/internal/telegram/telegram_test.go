@@ -569,7 +569,7 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 func TestInlineNoMediaOmitsPostMediaAndPreviewImages(t *testing.T) {
 	handler, fake := newTestHandlerStatus(t, mediaStatus)
 	ctx := context.Background()
-	query := "https://x.com/alice/status/123456 -n"
+	query := "https://x.com/alice/status/123456 -fn"
 	if err := handler.Handle(ctx, map[string]any{"inline_query": map[string]any{
 		"id": "q-no-media", "query": query, "from": map[string]any{"id": "42"},
 	}}); err != nil {
@@ -580,10 +580,10 @@ func TestInlineNoMediaOmitsPostMediaAndPreviewImages(t *testing.T) {
 		t.Fatalf("inline results = %#v", results)
 	}
 	result := objectOf(results[0])
-	if got := text(result["id"]); !strings.HasPrefix(got, "xpost-s123456-n.") || !statusResultPattern.MatchString(got) {
-		t.Fatalf("result id = %q, want -n suffix with trace", got)
+	if got := text(result["id"]); !strings.HasPrefix(got, "xpost-s123456-fn.") || !statusResultPattern.MatchString(got) {
+		t.Fatalf("result id = %q, want -fn suffix with trace", got)
 	}
-	if got := text(result["thumbnail_url"]); got != "https://xpost.test/api/card/123456?noMedia=1&telegram=album&thumb=1" {
+	if got := text(result["thumbnail_url"]); got != "https://xpost.test/api/card/123456?noFather=1&noMedia=1&telegram=album&thumb=1" {
 		t.Fatalf("thumbnail_url = %q", got)
 	}
 	if err := handler.Handle(ctx, map[string]any{"chosen_inline_result": map[string]any{
@@ -602,7 +602,7 @@ func TestInlineNoMediaOmitsPostMediaAndPreviewImages(t *testing.T) {
 	doc := richHTML(final)
 	decoded := html.UnescapeString(doc)
 	for _, want := range []string{
-		`/api/card/123456?noMedia=1&amp;telegram=album`,
+		`/api/card/123456?noFather=1&amp;noMedia=1&amp;telegram=album`,
 		"gallery post",
 	} {
 		if !strings.Contains(doc, want) {
@@ -616,6 +616,31 @@ func TestInlineNoMediaOmitsPostMediaAndPreviewImages(t *testing.T) {
 	}
 	if len(fake.find("editMessageMedia")) != 0 {
 		t.Fatal("no-media rich delivery used photo delivery")
+	}
+}
+
+func TestCallbackNoMediaKeepsFlags(t *testing.T) {
+	handler, fake := newTestHandlerStatus(t, mediaStatus)
+	if err := handler.Handle(context.Background(), map[string]any{
+		"callback_query": map[string]any{
+			"id": "cb-no-media", "data": "parse:status:123456-n", "inline_message_id": "im-cb-no-media",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	edits := fake.find("editMessageText")
+	if len(edits) == 0 {
+		t.Fatal("callback no-media delivery did not edit the message")
+	}
+	doc := richHTML(edits[len(edits)-1].payload)
+	decoded := html.UnescapeString(doc)
+	if !strings.Contains(decoded, "/api/card/123456?noMedia=1&telegram=album") {
+		t.Fatalf("callback no-media card URL missing: %s", doc)
+	}
+	for _, unwanted := range []string{"pbs.twimg.com/media/one.jpg", "/api/img?u=", "/api/video?u="} {
+		if strings.Contains(decoded, unwanted) {
+			t.Fatalf("callback no-media rich HTML kept %q: %s", unwanted, doc)
+		}
 	}
 }
 
@@ -2410,6 +2435,46 @@ func TestDirectSendFallbackUsesTelegramAlbumCard(t *testing.T) {
 	for _, name := range []string{"HZi2Iu3aAAAxfWh", "HZi2I6Ma8AAfOaj", "HZi2JFtbsAAjVm7"} {
 		if !strings.Contains(html, name) {
 			t.Fatalf("direct-send fallback lost main photo %s", name)
+		}
+	}
+}
+
+func TestDirectSendFallbackUsesNoMediaRich(t *testing.T) {
+	handler, fake := newTestHandlerStatus(t, mediaStatus)
+	var mu sync.Mutex
+	firstSend := true
+	fake.reject = func(method string, payload map[string]any) bool {
+		if method != "sendRichMessage" {
+			return false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if firstSend {
+			firstSend = false
+			return true
+		}
+		return false
+	}
+	if err := handler.Handle(context.Background(), map[string]any{
+		"message": map[string]any{
+			"message_id": json.Number("9"), "chat": map[string]any{"id": json.Number("42")},
+			"from": map[string]any{"is_bot": false}, "text": "https://x.com/alice/status/123456 -n",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sends := fake.find("sendRichMessage")
+	if len(sends) < 2 {
+		t.Fatalf("direct no-media fallback sends = %d, want placeholder failure then rich fallback", len(sends))
+	}
+	doc := richHTML(sends[len(sends)-1].payload)
+	decoded := html.UnescapeString(doc)
+	if !strings.Contains(decoded, "/api/card/123456?noMedia=1&telegram=album") {
+		t.Fatalf("direct no-media fallback card URL missing: %s", doc)
+	}
+	for _, unwanted := range []string{"pbs.twimg.com/media/one.jpg", "/api/img?u=", "/api/video?u=", "<tg-slideshow>"} {
+		if strings.Contains(decoded, unwanted) {
+			t.Fatalf("direct no-media fallback kept %q: %s", unwanted, doc)
 		}
 	}
 }

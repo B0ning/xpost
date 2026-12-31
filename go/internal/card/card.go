@@ -1199,8 +1199,9 @@ const (
 )
 
 // RenderLinkPanel renders only the summary panel, not the owning post. If
-// the thumbnail is unavailable, the text uses the entire inner width.
-func (r *Renderer) RenderLinkPanel(ctx context.Context, link *model.LinkCard) ([]byte, error) {
+// the thumbnail is unavailable or omitted by no-media mode, the text uses the
+// entire inner width.
+func (r *Renderer) RenderLinkPanel(ctx context.Context, link *model.LinkCard, options RenderOptions) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1214,10 +1215,14 @@ func (r *Renderer) RenderLinkPanel(ctx context.Context, link *model.LinkCard) ([
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	thumbnail, releaseThumbnail := r.fetchImage(ctx, strings.TrimSpace(link.Image), false)
-	defer releaseThumbnail()
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	var thumbnail image.Image
+	if !options.NoMedia {
+		var releaseThumbnail func()
+		thumbnail, releaseThumbnail = r.fetchImage(ctx, strings.TrimSpace(link.Image), false)
+		defer releaseThumbnail()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	node := &cardNode{main: true, linkDomain: domain}
 	r.prepareSummaryLinkCard(node, link, LinkPanelWidth, thumbnail)

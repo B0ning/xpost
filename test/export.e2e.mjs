@@ -465,6 +465,32 @@ try {
       !noMediaText.texts.some((text) => text.includes('Article title'))) {
     throw new Error(`无图模式丢失文字预览卡或仍请求图片：${JSON.stringify({ noMediaText, previewRequests })}`);
   }
+  const noMediaThreadBefore = mediaRequests.length;
+  const noMediaThread = await readPhotoPng(page, photoFixture(0, {
+    id: '201', text: 'Thread body',
+    parent: {
+      id: '202', url: 'https://x.com/cam/status/202', text: 'Parent body',
+      author: { name: 'Parent', screenName: 'parent' },
+      media: [{
+        type: 'photo', url: 'https://pbs.twimg.com/media/export-nomedia-parent.jpg',
+        thumb: 'https://pbs.twimg.com/media/export-nomedia-parent.jpg?name=thumb', width: 1, height: 1,
+      }],
+    },
+    quote: {
+      id: '203', url: 'https://x.com/cam/status/203', text: 'Quote body',
+      author: { name: 'Quote', screenName: 'quote' },
+      media: [{
+        type: 'video', url: 'https://pbs.twimg.com/media/export-nomedia-quote.jpg',
+        thumb: 'https://pbs.twimg.com/media/export-nomedia-quote.jpg?name=thumb', width: 1, height: 1,
+      }],
+    },
+  }), { noMedia: true });
+  const noMediaThreadRequests = mediaRequests.slice(noMediaThreadBefore)
+    .filter((url) => url.includes('export-nomedia-parent') || url.includes('export-nomedia-quote'));
+  if (noMediaThreadRequests.length || noMediaThread.bounds.some(Boolean) ||
+      !noMediaThread.texts.includes('无图模式：已省略 1 张图片、1 个视频')) {
+    throw new Error(`父帖/引用帖无图提示或媒体请求异常：${JSON.stringify({ noMediaThread, noMediaThreadRequests })}`);
+  }
   for (const count of [1, 2, 3]) assertRow(await checkPhotoExport(page, mediaRequests, photoFixture(count), count), count);
   const overflow = await checkPhotoExport(page, mediaRequests, photoFixture(4), 0);
   if (overflow.bounds.some(Boolean) || overflow.height - empty.height !== 31 * 3
