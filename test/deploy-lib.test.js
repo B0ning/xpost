@@ -730,7 +730,7 @@ test('Provider 恢复写入回执丢失后按摘要复核，再运行时既不�
 });
 
 function releaseFixture(t, { patchOnly = true, deployFailure = false, loseNotice = false, staleVariables = false,
-  unverifiedVolume = false, providerStoreAfter = null } = {}) {
+  unverifiedVolume = false, providerStoreAfter = null, providerBackupStatus = 404 } = {}) {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'xpost-release-'));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
   const write = (name, contents) => {
@@ -788,7 +788,7 @@ function releaseFixture(t, { patchOnly = true, deployFailure = false, loseNotice
       if (pathname === '/api/health') return json({ build: live.build, ready: true,
         ...(providerStore ? { providerStore: restarts > 0 ? (providerStoreAfter ?? providerStore) : providerStore } : {}) });
     }
-    if (url.hostname === 's3.test') return new Response(null, { status: 404 });
+    if (url.hostname === 's3.test') return new Response(null, { status: providerBackupStatus });
     if (url.hostname === 'api.telegram.org') {
       const operation = pathname.split('/').at(-1);
       let result;
@@ -891,6 +891,15 @@ test('卷备份对象不可读时默认拒绝；显式原地保留确认才放�
   await deployed.run([], { CLOADY_PRESERVE_PROVIDER_VOLUME_WITHOUT_BACKUP: '1' });
   assert.equal(deployed.events.at(-1).event, 'release.completed');
   assert.equal(deployed.messages.length, 1);
+});
+
+test('Provider 保留例外不会绕过 403/5xx 备份读取失败', async t => {
+  for (const status of [403, 503]) {
+    const fixture = releaseFixture(t, { unverifiedVolume: true, providerBackupStatus: status });
+    await assert.rejects(fixture.run(['--dry-run'], { CLOADY_PRESERVE_PROVIDER_VOLUME_WITHOUT_BACKUP: '1' }),
+      new RegExp(`S3 GET -> HTTP ${status}`));
+    assert.deepEqual(fixture.writes, []);
+  }
 });
 
 test('原地保留例外在部署后 ProviderStore 未保持时失败', async t => {

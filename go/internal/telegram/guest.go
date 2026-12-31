@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 
@@ -18,7 +19,10 @@ const (
 	guestErrorLabel      = "暂不支持该消息"
 )
 
-var errGuestPlaceholderFailed = errors.New("guest placeholder was not accepted")
+var (
+	errGuestPlaceholderFailed = errors.New("guest placeholder was not accepted")
+	errGuestRejectFailed      = errors.New("guest rejection was not accepted")
+)
 
 type guestAction int
 
@@ -253,14 +257,21 @@ func (h *Handler) handleGuestUpdate(ctx context.Context, message map[string]any)
 }
 
 func (h *Handler) rejectGuestMessage(ctx context.Context, plan guestPlan, queryID string) error {
-	logging.Debug(ctx, "guest query rejected", "reason", plan.reason)
+	logging.Emit(ctx, slog.LevelInfo, "guest query rejected", logging.Event{
+		Name: "telegram_guest", Stage: "reject", Outcome: "rejected", ErrorCode: "GUEST_REJECTED",
+	}, slog.String("reason", plan.reason))
 	inlineMessageID, err := h.answerGuestQuery(ctx, queryID, guestErrorResult())
 	if err != nil {
-		logging.Warn(ctx, "guest answer failed", "outcome", botOutcome(0, nil, err))
-		return nil
+		logging.Emit(ctx, slog.LevelWarn, "guest answer failed", logging.Event{
+			Name: "telegram_guest", Stage: "answer", Outcome: "failed", ErrorCode: "GUEST_ANSWER_FAILED",
+		}, slog.String("bot_result", botOutcome(0, nil, err)))
+		return errGuestRejectFailed
 	}
 	if inlineMessageID == "" {
-		logging.Warn(ctx, "guest answer failed", "outcome", "missing_inline_message_id")
+		logging.Emit(ctx, slog.LevelWarn, "guest answer failed", logging.Event{
+			Name: "telegram_guest", Stage: "answer", Outcome: "failed", ErrorCode: "GUEST_ANSWER_FAILED",
+		}, slog.String("bot_result", "missing_inline_message_id"))
+		return errGuestRejectFailed
 	}
 	return nil
 }

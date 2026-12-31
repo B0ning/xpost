@@ -79,6 +79,23 @@ func TestContextLogging(t *testing.T) {
 	}
 }
 
+func TestWithoutRecorderKeepsIDWithoutStoringEvents(t *testing.T) {
+	store := NewStore(10, 10)
+	id := store.Start()
+	ctx := store.ToContext(context.Background(), id)
+	detached := WithoutRecorder(ctx)
+	if got := ID(detached); got != id {
+		t.Fatalf("detached ID = %q, want %q", got, id)
+	}
+	Log(detached, "upstream", "must not be retained")
+	if events, ok := store.Snapshot(id); !ok || len(events) != 0 {
+		t.Fatalf("detached event leaked into the trace: %#v", events)
+	}
+	if got := Retention(detached); got != "not_tracked" {
+		t.Fatalf("detached retention = %q", got)
+	}
+}
+
 func TestConcurrentUse(t *testing.T) {
 	store := NewStore(50, 20)
 	var wg sync.WaitGroup

@@ -466,3 +466,28 @@ func (h *shutdownQueueHandler) Handle(ctx context.Context, _ map[string]any) err
 	<-ctx.Done()
 	return ctx.Err()
 }
+
+type guestRejectOutcomeHandler struct{}
+
+func (guestRejectOutcomeHandler) Handle(context.Context, map[string]any) error {
+	return errors.New("guest rejection answer failed")
+}
+func (guestRejectOutcomeHandler) HandleWithOutcome(context.Context, map[string]any) (error, string) {
+	return errors.New("guest rejection answer failed"), "guest_reject_failed"
+}
+
+func TestHandleUpdateClassifiesGuestRejectFailure(t *testing.T) {
+	var logs bytes.Buffer
+	previous := logging.Default()
+	logging.SetDefault(logging.New(&logs))
+	t.Cleanup(func() { logging.SetDefault(previous) })
+	metrics := &serverMetrics{}
+	handleUpdate(context.Background(), map[string]any{"update_id": 1}, guestRejectOutcomeHandler{}, timeSecond(), metrics)
+	if metrics.updatesFailed.Load() != 1 {
+		t.Fatalf("failed=%d, want 1", metrics.updatesFailed.Load())
+	}
+	if !strings.Contains(logs.String(), `"error_code":"UPDATE_GUEST_REJECT_FAILED"`) ||
+		!strings.Contains(logs.String(), `"outcome":"guest_reject_failed"`) {
+		t.Fatalf("guest rejection terminal missing: %s", logs.String())
+	}
+}

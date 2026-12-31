@@ -221,12 +221,23 @@ func (h *Handler) bindTrace(ctx context.Context, target inlineTarget) {
 				delete(h.traceBindings, key)
 				break
 			}
+			logging.Warn(ctx, "trace binding evicted", "reason", "capacity",
+				"trace_retention", trace.Retention(ctx))
 		}
 	}
 	h.traceBindings[id] = traceBinding{
 		kind: target.kind, id: target.id, flags: target.flagSuffix(),
 		comment: target.comment, actor: target.actor, at: time.Now(),
 	}
+}
+
+func logTraceLineage(ctx context.Context, lineage, reason string) {
+	if reason == "" {
+		return
+	}
+	logging.Emit(ctx, slog.LevelInfo, "trace binding rejected", logging.Event{
+		Name: "trace_lineage", Stage: "resolve", Outcome: lineage, ErrorCode: "TRACE_BINDING_REJECTED",
+	}, slog.String("reason", reason), slog.String("trace_retention", trace.Retention(ctx)))
 }
 
 // resolveTrace accepts an embedded trace only when it is live and bound to the
@@ -345,6 +356,8 @@ func (h *Handler) HandleWithOutcome(ctx context.Context, raw map[string]any) (er
 				return err, "replayed"
 			case errGuestPlaceholderFailed:
 				return err, "guest_answer_failed"
+			case errGuestRejectFailed:
+				return err, "guest_reject_failed"
 			default:
 				return err, "failed"
 			}
@@ -731,7 +744,9 @@ func (h *Handler) handleCallback(ctx context.Context, callback map[string]any) e
 	callbackID := text(callback["id"])
 	ack := func() {
 		if callbackID != "" {
-			_ = h.request(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": callbackID})
+			if err := h.request(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": callbackID}); err != nil {
+				logging.Warn(ctx, "callback ack failed", "error_class", richErrorClass(err))
+			}
 		}
 	}
 	match := callbackPattern.FindStringSubmatch(text(callback["data"]))
@@ -740,7 +755,7 @@ func (h *Handler) handleCallback(ctx context.Context, callback map[string]any) e
 		logUpdateDetail(ctx, UpdateCallbackQuery, callback)
 		ack()
 		trace.Log(ctx, "callback", "ignored invalid callback data")
-		return nil
+		return ErrUpdateIgnored
 	}
 	inlineMessageID := text(callback["inline_message_id"])
 	if inlineMessageID == "" {
@@ -748,7 +763,7 @@ func (h *Handler) handleCallback(ctx context.Context, callback map[string]any) e
 		logUpdateDetail(ctx, UpdateCallbackQuery, callback)
 		ack()
 		trace.Log(ctx, "callback", "ignored without inline message id")
-		return nil
+		return ErrUpdateIgnored
 	}
 	token := ""
 	if len(match) > 5 {
@@ -778,6 +793,7 @@ func (h *Handler) handleCallback(ctx context.Context, callback map[string]any) e
 		lineage = "bound"
 	}
 	trace.Log(ctx, "callback", "lineage=%s reason=%s", lineage, lineageReason)
+	logTraceLineage(ctx, lineage, lineageReason)
 	logUpdateDetail(ctx, UpdateCallbackQuery, callback)
 	ack()
 	// A button carrying a comment token that has expired must not silently
@@ -785,7 +801,7 @@ func (h *Handler) handleCallback(ctx context.Context, callback map[string]any) e
 	// it; otherwise leave the existing message alone.
 	if token != "" && target.comment == "" {
 		trace.Log(ctx, "recovery", "comment token expired; skipped")
-		return nil
+		return ErrUpdateIgnored
 	}
 	h.mu.Lock()
 	_, finalAlready := h.edited[inlineMessageID]
@@ -797,12 +813,12 @@ func (h *Handler) handleCallback(ctx context.Context, callback map[string]any) e
 	key := "recovery:" + inlineMessageID + "|" + target.kind + ":" + target.id + target.flagSuffix() + "|" + traceKey
 	if !h.beginRecoveryOwner(inlineMessageID) {
 		trace.Log(ctx, "recovery", "callback lost ownership")
-		return nil
+		return ErrUpdateReplay
 	}
 	if !h.beginRecovery(key) {
 		h.end(inlineMessageID, false)
 		trace.Log(ctx, "recovery", "duplicate callback suppressed")
-		return nil
+		return ErrUpdateReplay
 	}
 	trace.Log(ctx, "recovery", "callback accepted")
 	err := h.deliver(ctx, deliveryTarget{
@@ -829,7 +845,7 @@ func (h *Handler) handleChosen(ctx context.Context, chosen map[string]any) error
 		ctx, _ = h.ensureTrace(ctx)
 		logUpdateDetail(ctx, UpdateChosenInlineResult, chosen)
 		trace.Log(ctx, "chosen", "ignored without inline message id")
-		return nil // Inline messages without a keyboard cannot be edited.
+		return ErrUpdateIgnored // Inline messages without a keyboard cannot be edited.
 	}
 	if IsTextTranslateChosen(chosen) {
 		return h.handleChosenTextTranslate(ctx, chosen, inlineMessageID)
@@ -839,7 +855,7 @@ func (h *Handler) handleChosen(ctx context.Context, chosen map[string]any) error
 		ctx, _ = h.ensureTrace(ctx)
 		logUpdateDetail(ctx, UpdateChosenInlineResult, chosen)
 		trace.Log(ctx, "chosen", "ignored invalid result id")
-		return nil
+		return ErrUpdateIgnored
 	}
 	query, _ := splitQuery(text(chosen["query"]))
 	link := linkOnly(query)
@@ -859,6 +875,7 @@ func (h *Handler) handleChosen(ctx context.Context, chosen map[string]any) error
 		lineage = "bound"
 	}
 	trace.Log(ctx, "chosen", "lineage=%s reason=%s flags=%s comment_len=%d", lineage, lineageReason, target.flagSuffix(), len([]rune(target.comment)))
+	logTraceLineage(ctx, lineage, lineageReason)
 	return h.deliver(ctx, deliveryTarget{
 		inlineMessageID: inlineMessageID, kind: target.kind, id: target.id,
 		comment: target.comment, noFather: target.noFather, noSon: target.noSon,
@@ -879,8 +896,8 @@ func (h *Handler) handleMessage(ctx context.Context, message map[string]any, pla
 	defer h.end(messageKey, true)
 	switch plan.action {
 	case messageHelp:
-		_, _ = h.sendMessage(ctx, plan.chatID, plan.messageID, helpText())
-		return nil
+		_, err := h.sendMessage(ctx, plan.chatID, plan.messageID, helpText())
+		return err
 	case messageDirect:
 		raw := directMessageText(message)
 		query, comment, flags := splitQueryFlags(strings.TrimSpace(raw))
@@ -1475,7 +1492,7 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		if !h.begin(key) {
 			trace.Log(ctx, "dedup", "delivery suppressed")
 			logging.Info(ctx, "delivery suppressed")
-			return nil
+			return ErrUpdateReplay
 		}
 	}
 	session := h.newSession(key)
@@ -1507,7 +1524,7 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		"quiet", target.quiet, "comment_runes", len([]rune(target.comment)))
 	defer func() {
 		notice := session.noticeOutcome()
-		noticeAttempted := notice != ""
+		noticeAttempted := notice != "" && notice != "superseded"
 		if notice == "" && !success && !superseded {
 			notice = "unknown"
 		}
@@ -1518,6 +1535,8 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 			outcome, code = terminalStatus, ""
 		} else if notice == "sent" || notice == "not_modified" {
 			outcome, code = "error_notified", "DELIVERY_FAILED"
+		} else if notice == "superseded" {
+			outcome, code = "superseded", "DELIVERY_SUPERSEDED"
 		} else if notice == "unknown" {
 			outcome, code = "delivery_unknown", "DELIVERY_UNKNOWN"
 		}
@@ -2370,11 +2389,7 @@ func (h *Handler) failure(ctx context.Context, target deliveryTarget, message st
 			}
 			return h.editChatRich(editCtx, target.chatID, target.messageID, value)
 		})
-		if err == nil {
-			notice = "sent"
-		} else if isNotModified(err) {
-			notice = "not_modified"
-		}
+		notice = failureNoticeOutcome(err)
 	} else if target.chatID != "" {
 		result, err := h.sendRich(failCtx, target.chatID, "", value)
 		notice = sentNoticeOutcome(result, err)
@@ -2385,6 +2400,21 @@ func (h *Handler) failure(ctx context.Context, target deliveryTarget, message st
 		Name: "telegram_delivery", Stage: "error_notice", Outcome: notice, ErrorCode: failureCode(message),
 		Duration: time.Since(started),
 	})
+}
+
+func failureNoticeOutcome(err error) string {
+	switch {
+	case err == nil:
+		return "sent"
+	case isNotModified(err):
+		return "not_modified"
+	case isSessionClosed(err):
+		return "superseded"
+	case timedOut(err) || errors.Is(err, context.Canceled):
+		return "unknown"
+	default:
+		return "failed"
+	}
 }
 
 func emptyMarkup() map[string]any {
