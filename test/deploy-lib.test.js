@@ -17,7 +17,7 @@ import {
   normalizeContainerPath, packageInclude, planDeployAction, planProviderMigration, providerBackupEntries, providerStoreWithinMount,
   providerVolumeObjectKey, readProviderBackup, requireProviderBackupFiles, resolveEffectiveBotToken, resolveProviderMigrationPaths, selectDeployTarget,
   MAX_PROVIDER_BACKUP_BYTES, resolveProviderStorePath, restoreProviderBackup, sha256Hex, signS3Request,
-  validateCloadyApi, verifyProviderBackup, verifyProviderBackupContents,
+  validateCloadyApi, verifyProviderBackup, verifyProviderBackupContents, verifyRollbackTarget,
 } from '../scripts/deploy-lib.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -851,6 +851,26 @@ function releaseFixture(t, { patchOnly = true, deployFailure = false, loseNotice
     output: e => events.push(e), now: () => elapsed, pause: async ms => { elapsed += ms; } });
   return { candidate, previous, events, writes, messages, vars, run, active, app };
 }
+
+test('回退目标兼容 Cloady App 缺少 id 时的 namespace/slug 身份', () => {
+  const version = { build: 'go-old', startedAt: '2026-01-01T00:00:00Z' };
+  const deploy = { id: 'old-deploy', status: 'live', source: { uploadId: 'old-upload' } };
+  const source = { type: 'upload', uploadId: 'old-upload' };
+  const args = { deploy, version, baseline: 'a'.repeat(40) };
+  assert.equal(verifyRollbackTarget({ ...args, existing: { source, namespace: 'cloady-1234' } }).appID, 'cloady-1234');
+  assert.equal(verifyRollbackTarget({ ...args, existing: { source, slug: 'xpost' } }).appID, 'xpost');
+  assert.throws(() => verifyRollbackTarget({ ...args, existing: { source } }), /未能确认/);
+});
+
+test('Cloady App 缺少 id 时演练仍能核对回退来源', async t => {
+  const fixture = releaseFixture(t);
+  delete fixture.app.id;
+  fixture.app.namespace = 'cloady-fixture';
+  await fixture.run(['--dry-run']);
+  assert.deepEqual(fixture.writes, []);
+  assert.equal(fixture.events.at(-1).event, 'release.preflight');
+  assert.equal(fixture.events.at(-1).outcome, 'accepted');
+});
 
 test('演练与正式发布核对相同的回退来源；仅改来源的 PATCH 用当前来源发布一次', async t => {
   const fixture = releaseFixture(t, { staleVariables: true });
