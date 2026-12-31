@@ -729,7 +729,8 @@ test('Provider 恢复写入回执丢失后按摘要复核，再运行时既不�
   assert.equal(writes, 1);
 });
 
-function releaseFixture(t, { patchOnly = true, deployFailure = false, loseNotice = false, staleVariables = false } = {}) {
+function releaseFixture(t, { patchOnly = true, deployFailure = false, loseNotice = false, staleVariables = false,
+  unverifiedVolume = false, providerStoreAfter = null } = {}) {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'xpost-release-'));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
   const write = (name, contents) => {
@@ -765,6 +766,9 @@ function releaseFixture(t, { patchOnly = true, deployFailure = false, loseNotice
   set('XPOST_LAST_RELEASE_COMMIT', previous);
   const oldVersion = { build: 'old-build', sourceCommit: previous, startedAt: '2026-01-01T00:00:00Z' };
   let active = { id: 'old-deploy', status: 'live', source: { ...app.source } };
+  const providerStore = unverifiedVolume
+    ? { ready: true, source: 'file', revision: 6, providerCount: 2, configuredKeyCount: 2 }
+    : null;
   let live = oldVersion;
   let elapsed = 0;
   let webhook;
@@ -781,7 +785,8 @@ function releaseFixture(t, { patchOnly = true, deployFailure = false, loseNotice
     const json = Response.json;
     if (url.hostname === 'app.test') {
       if (pathname === '/api/version') return json(live);
-      if (pathname === '/api/health') return json({ build: live.build, ready: true });
+      if (pathname === '/api/health') return json({ build: live.build, ready: true,
+        ...(providerStore ? { providerStore: restarts > 0 ? (providerStoreAfter ?? providerStore) : providerStore } : {}) });
     }
     if (url.hostname === 's3.test') return new Response(null, { status: 404 });
     if (url.hostname === 'api.telegram.org') {
@@ -870,6 +875,29 @@ test('Cloady App 缺少 id 时演练仍能核对回退来源', async t => {
   assert.deepEqual(fixture.writes, []);
   assert.equal(fixture.events.at(-1).event, 'release.preflight');
   assert.equal(fixture.events.at(-1).outcome, 'accepted');
+});
+
+test('卷备份对象不可读时默认拒绝；显式原地保留确认才放行并校验 ProviderStore 未变化', async t => {
+  const rejected = releaseFixture(t, { unverifiedVolume: true });
+  await assert.rejects(rejected.run(['--dry-run']), /Provider 修订与卷备份不一致/);
+
+  const accepted = releaseFixture(t, { unverifiedVolume: true });
+  await accepted.run(['--dry-run'], { CLOADY_PRESERVE_PROVIDER_VOLUME_WITHOUT_BACKUP: '1' });
+  assert.deepEqual(accepted.writes, []);
+  assert.equal(accepted.events.at(-1).event, 'release.preflight');
+  assert.equal(accepted.events.at(-1).provider_backup_unverified, true);
+
+  const deployed = releaseFixture(t, { unverifiedVolume: true });
+  await deployed.run([], { CLOADY_PRESERVE_PROVIDER_VOLUME_WITHOUT_BACKUP: '1' });
+  assert.equal(deployed.events.at(-1).event, 'release.completed');
+  assert.equal(deployed.messages.length, 1);
+});
+
+test('原地保留例外在部署后 ProviderStore 未保持时失败', async t => {
+  const fixture = releaseFixture(t, { unverifiedVolume: true,
+    providerStoreAfter: { ready: true, source: 'file', revision: 5, providerCount: 2, configuredKeyCount: 2 } });
+  await assert.rejects(fixture.run([], { CLOADY_PRESERVE_PROVIDER_VOLUME_WITHOUT_BACKUP: '1' }), /等待服务就绪超时/);
+  assert.equal(fixture.messages.length, 0);
 });
 
 test('演练与正式发布核对相同的回退来源；仅改来源的 PATCH 用当前来源发布一次', async t => {

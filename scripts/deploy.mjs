@@ -437,11 +437,28 @@ async function executeRelease(ctx) {
   const allowEmpty = oldHealth?.providerStore?.source !== 'file' && ['1', 'true']
     .includes(String(env.CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP).toLowerCase());
   if (action === 'recreate' && !restoreFile) requireProviderBackupFiles(oldObjects, { allowEmpty });
+  const observedProvider = oldHealth?.providerStore;
+  const preserveUnverifiedVolume = action === 'update-in-place'
+    && String(env.CLOADY_PRESERVE_PROVIDER_VOLUME_WITHOUT_BACKUP ?? '').trim() === '1'
+    && oldObjects.length === 0 && observedProvider?.ready === true && observedProvider?.source === 'file'
+    && Number.isSafeInteger(observedProvider.revision) && observedProvider.revision >= 1
+    && Number.isSafeInteger(observedProvider.providerCount) && observedProvider.providerCount >= 1
+    && Number.isSafeInteger(observedProvider.configuredKeyCount) && observedProvider.configuredKeyCount >= 0;
   const oldBackup = verifyProviderBackupContents(oldObjects, providerKey, { recover: Boolean(restoreFile) });
   const oldPrimary = oldBackup[0];
-  if (oldHealth?.providerStore?.source === 'file' && (!oldPrimary || oldPrimary.revision !== oldHealth.providerStore.revision
-      || oldPrimary.providerCount !== oldHealth.providerStore.providerCount)) {
+  if (observedProvider?.source === 'file' && (!oldPrimary || oldPrimary.revision !== observedProvider.revision
+      || oldPrimary.providerCount !== observedProvider.providerCount) && !preserveUnverifiedVolume) {
     throw new Error('运行中的 Provider 修订与卷备份不一致，未变更应用');
+  }
+  if (preserveUnverifiedVolume) {
+    Object.assign(rollback, {
+      providerVolumePreserved: true,
+      expectedProvider: {
+        revision: observedProvider.revision,
+        providerCount: observedProvider.providerCount,
+        configuredKeyCount: observedProvider.configuredKeyCount,
+      },
+    });
   }
   const backup = restoreFile ? localProviderBackup(restoreFile, providerKey) : action === 'recreate' ? oldBackup : [];
   if (backup.length && !adminPassword) throw new Error('恢复 ProviderStore 需要启用的 Admin 以核对加载结果');
@@ -491,6 +508,7 @@ async function executeRelease(ctx) {
     node: process.version, artifact_digest: digest, delta_entries: notes ? notes.split('\n').length : 0,
     rollback_deploy_id: rollback?.deployID, rollback_source: rollback?.source.type,
     backup_revision: oldPrimary?.revision, backup_provider_count: oldPrimary?.providerCount,
+    provider_backup_unverified: preserveUnverifiedVolume,
     restore_revision: backup[0]?.revision, dry_run: dryRun });
   if (dryRun) return;
 
@@ -721,6 +739,10 @@ async function executeRelease(ctx) {
     if (restored && (h.providerStore?.source !== 'file' || h.providerStore?.revision !== restored.revision
       || h.providerStore?.providerCount !== restored.providerCount)) return;
     if (maintaining && oldPrimary && (h.providerStore?.source !== 'file' || h.providerStore?.revision < oldPrimary.revision)) return;
+    if (preserveUnverifiedVolume && (h.providerStore?.ready !== true || h.providerStore?.source !== 'file'
+      || !Number.isSafeInteger(h.providerStore?.revision) || h.providerStore.revision < observedProvider.revision
+      || h.providerStore?.providerCount !== observedProvider.providerCount
+      || h.providerStore?.configuredKeyCount !== observedProvider.configuredKeyCount)) return;
     return h;
   }, { seconds: 120 });
   await verifyProviderBackup({ volumes: await getVolumes(), storePath: migration.storePath,
