@@ -261,6 +261,8 @@ func handleUpdate(ctx context.Context, update map[string]any, handler updateHand
 			code = "UPDATE_REPLAY"
 		case "guest_answer_failed":
 			code = "UPDATE_GUEST_PLACEHOLDER_FAILED"
+		case "guest_reject_failed":
+			code = "UPDATE_GUEST_REJECT_FAILED"
 		}
 		terminal(outcome, code)
 		return

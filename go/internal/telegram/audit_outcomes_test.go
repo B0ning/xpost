@@ -64,7 +64,7 @@ func TestGuestRejectAnswerFailureIsNotReportedCompleted(t *testing.T) {
 	trigger := guestMentionTrigger("2001", "-1001", "supergroup", "@"+guestTestUsername,
 		replyTarget("1001", "-1001", "https://example.com/not-a-post"))
 	err, outcome := env.handler.HandleWithOutcome(context.Background(), guestUpdate("1550", "guest-reject-failed", trigger))
-	if !errors.Is(err, errGuestRejectFailed) || outcome != "guest_answer_failed" {
+	if !errors.Is(err, errGuestRejectFailed) || outcome != "guest_reject_failed" {
 		t.Fatalf("HandleWithOutcome = (%v, %q), want guest rejection failure", err, outcome)
 	}
 	if calls := guestCalls(env.fake); len(calls) != 1 || calls[0].method != "answerGuestQuery" {
@@ -86,6 +86,61 @@ func TestUnsupportedReplyDedupReportsReplay(t *testing.T) {
 	})
 	if !errors.Is(err, ErrUpdateReplay) || outcome != "replayed" {
 		t.Fatalf("duplicate unsupported reply = (%v, %q), want replayed", err, outcome)
+	}
+}
+
+func TestDuplicateCallbackAndChosenReportReplay(t *testing.T) {
+	handler, _ := newTestHandler(t)
+	callback := map[string]any{
+		"callback_query": map[string]any{
+			"id": "cb-replay", "data": "parse:status:123456", "inline_message_id": "im-cb-replay",
+		},
+	}
+	if err, outcome := handler.HandleWithOutcome(context.Background(), map[string]any{
+		"update_id": "900", "callback_query": callback["callback_query"],
+	}); err != nil || outcome != "completed" {
+		t.Fatalf("first callback = (%v, %q)", err, outcome)
+	}
+	if err, outcome := handler.HandleWithOutcome(context.Background(), map[string]any{
+		"update_id": "901", "callback_query": callback["callback_query"],
+	}); !errors.Is(err, ErrUpdateReplay) || outcome != "replayed" {
+		t.Fatalf("duplicate callback = (%v, %q), want replayed", err, outcome)
+	}
+
+	chosen := map[string]any{
+		"chosen_inline_result": map[string]any{
+			"result_id": "xpost-s123456", "inline_message_id": "im-chosen-replay",
+			"query": "https://x.com/alice/status/123456",
+		},
+	}
+	if err, outcome := handler.HandleWithOutcome(context.Background(), map[string]any{
+		"update_id": "902", "chosen_inline_result": chosen["chosen_inline_result"],
+	}); err != nil || outcome != "completed" {
+		t.Fatalf("first chosen = (%v, %q)", err, outcome)
+	}
+	if err, outcome := handler.HandleWithOutcome(context.Background(), map[string]any{
+		"update_id": "903", "chosen_inline_result": chosen["chosen_inline_result"],
+	}); !errors.Is(err, ErrUpdateReplay) || outcome != "replayed" {
+		t.Fatalf("duplicate chosen = (%v, %q), want replayed", err, outcome)
+	}
+}
+
+func TestDuplicateTextTranslateChosenReportsReplay(t *testing.T) {
+	env := newReplyTestEnv(t)
+	hash := textTranslateHash("hello")
+	chosen := map[string]any{
+		"result_id": "xpost-t." + hash, "inline_message_id": "im-fy-replay", "query": "hello",
+		"from": map[string]any{"id": "42"},
+	}
+	if err, outcome := env.handler.HandleWithOutcome(context.Background(), map[string]any{
+		"update_id": "904", "chosen_inline_result": chosen,
+	}); err != nil || outcome != "completed" {
+		t.Fatalf("first text translation = (%v, %q)", err, outcome)
+	}
+	if err, outcome := env.handler.HandleWithOutcome(context.Background(), map[string]any{
+		"update_id": "905", "chosen_inline_result": chosen,
+	}); !errors.Is(err, ErrUpdateReplay) || outcome != "replayed" {
+		t.Fatalf("duplicate text translation = (%v, %q), want replayed", err, outcome)
 	}
 }
 

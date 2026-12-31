@@ -354,8 +354,10 @@ func (h *Handler) HandleWithOutcome(ctx context.Context, raw map[string]any) (er
 				return err, "ignored"
 			case ErrUpdateReplay:
 				return err, "replayed"
-			case errGuestPlaceholderFailed, errGuestRejectFailed:
+			case errGuestPlaceholderFailed:
 				return err, "guest_answer_failed"
+			case errGuestRejectFailed:
+				return err, "guest_reject_failed"
 			default:
 				return err, "failed"
 			}
