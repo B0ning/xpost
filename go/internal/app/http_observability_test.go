@@ -251,6 +251,18 @@ func TestHTTPQuickFullContinuationAnd304(t *testing.T) {
 	if unchangedQuick.Header().Get(traceContinuationHeader) == "" {
 		t.Fatal("quick 304 lost the replacement continuation")
 	}
+	rejectedContinuation := false
+	for _, event := range events {
+		if event["continuation_outcome"] == "rejected" {
+			if event["continuation_reason"] != "invalid_signature" {
+				t.Fatalf("unexpected continuation rejection reason: %#v", event)
+			}
+			rejectedContinuation = true
+		}
+	}
+	if !rejectedContinuation {
+		t.Fatal("mismatched continuation was not logged")
+	}
 	if strings.Contains(logs.String(), "private-") || strings.Contains(logs.String(), token) {
 		t.Fatalf("URL or continuation reached the log: %s", logs)
 	}
@@ -261,23 +273,23 @@ func TestContinuationValidationExpiryAndProcessKey(t *testing.T) {
 	key, other := newTraceContinuations(), newTraceContinuations()
 	const traceID, tweetID, raw = "AB123CDF", "12345", "/i/article/98765"
 	token := key.issue(traceID, tweetID, raw, now)
-	if got, tweet := key.verify(token, raw, now.Add(continuationTTL-time.Second)); got != traceID || tweet != tweetID {
+	if got, tweet, reason := key.verify(token, raw, now.Add(continuationTTL-time.Second)); got != traceID || tweet != tweetID || reason != "" {
 		t.Fatal("valid token did not bind the resolved article result")
 	}
 	for _, test := range []struct {
-		name, token, url string
-		at               time.Time
-		key              *traceContinuations
+		name, token, url, reason string
+		at                       time.Time
+		key                      *traceContinuations
 	}{
-		{"expired", token, raw, now.Add(continuationTTL), &key},
-		{"other process", token, raw, now, &other},
-		{"wrong post", token, "/status/12346", now, &key},
-		{"invalid encoding", strings.Repeat("!", len(token)), raw, now, &key},
-		{"oversized", strings.Repeat("a", 1024), raw, now, &key},
+		{"expired", token, raw, "expired", now.Add(continuationTTL), &key},
+		{"other process", token, raw, "invalid_signature", now, &other},
+		{"wrong post", token, "/status/12346", "invalid_signature", now, &key},
+		{"invalid encoding", strings.Repeat("!", len(token)), raw, "invalid_format", now, &key},
+		{"oversized", strings.Repeat("a", 1024), raw, "invalid_format", now, &key},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got, tweet := test.key.verify(test.token, test.url, test.at); got != "" || tweet != "" {
-				t.Fatal("invalid token granted a trace association")
+			if got, tweet, reason := test.key.verify(test.token, test.url, test.at); got != "" || tweet != "" || reason != test.reason {
+				t.Fatalf("invalid token result = (%q, %q, %q), want reason %q", got, tweet, reason, test.reason)
 			}
 		})
 	}

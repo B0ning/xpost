@@ -24,7 +24,7 @@ func (h *Handler) fetchBotIdentityLocked(ctx context.Context) {
 	defer cancel()
 	result, err := h.requestResult(reqCtx, "getMe", map[string]any{})
 	if err != nil {
-		logging.Warn(ctx, "getMe failed")
+		logging.Warn(ctx, "getMe failed", "error_class", richErrorClass(err))
 		return
 	}
 	username := normalizeBotUsername(text(result["username"]))

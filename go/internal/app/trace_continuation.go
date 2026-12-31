@@ -45,26 +45,26 @@ func (key *traceContinuations) issue(traceID, tweetID, rawURL string, now time.T
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(buf[:n]))
 }
 
-func (key *traceContinuations) verify(token, rawURL string, now time.Time) (string, string) {
+func (key *traceContinuations) verify(token, rawURL string, now time.Time) (string, string, string) {
 	var buf [continuationPrefixLen + continuationTweetMax + sha256.Size]byte
 	encoding := base64.RawURLEncoding.Strict()
 	if rawURL == "" || len(token) < encoding.EncodedLen(continuationPrefixLen+1+sha256.Size) || len(token) > encoding.EncodedLen(len(buf)) {
-		return "", ""
+		return "", "", "invalid_format"
 	}
 	n, err := encoding.Decode(buf[:], []byte(token))
 	if err != nil || n <= continuationPrefixLen+sha256.Size {
-		return "", ""
+		return "", "", "invalid_format"
 	}
 	payload := buf[:n-sha256.Size]
 	if expiry := int64(binary.BigEndian.Uint64(payload[:8])); expiry <= now.Unix() || expiry > now.Add(continuationTTL).Unix() {
-		return "", ""
+		return "", "", "expired"
 	}
 	mac := hmac.New(sha256.New, key[:])
 	mac.Write(payload)
 	digest := sha256.Sum256([]byte(rawURL))
 	mac.Write(digest[:])
 	if !hmac.Equal(mac.Sum(nil), buf[n-sha256.Size:n]) {
-		return "", ""
+		return "", "", "invalid_signature"
 	}
-	return string(payload[8:continuationPrefixLen]), string(payload[continuationPrefixLen:])
+	return string(payload[8:continuationPrefixLen]), string(payload[continuationPrefixLen:]), ""
 }

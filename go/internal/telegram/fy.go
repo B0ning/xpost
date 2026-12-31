@@ -338,12 +338,12 @@ func (h *Handler) handleChosenTextTranslate(ctx context.Context, chosen map[stri
 	target, ok := textTranslateTarget(chosen, text(chosen["result_id"]))
 	if !ok {
 		trace.Log(ctx, "fy", "chosen ignored invalid result")
-		return nil
+		return ErrUpdateIgnored
 	}
 	key := "fy:" + inlineMessageID
 	if !h.begin(key) {
 		trace.Log(ctx, "fy", "duplicate chosen suppressed")
-		return nil
+		return ErrUpdateReplay
 	}
 	delivered := false
 	defer func() { h.end(key, delivered) }()
@@ -357,6 +357,7 @@ func (h *Handler) handleChosenTextTranslate(ctx context.Context, chosen map[stri
 		lineage = "bound"
 	}
 	trace.Log(ctx, "fy", "chosen lineage=%s reason=%s", lineage, lineageReason)
+	logTraceLineage(ctx, lineage, lineageReason)
 
 	if !h.fyLimiter.Allow(updateUserKey(chosen)) {
 		trace.Log(ctx, "fy", "chosen rate limited reason=rate_limited")

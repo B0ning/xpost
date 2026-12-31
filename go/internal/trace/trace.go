@@ -381,22 +381,34 @@ func Retention(ctx context.Context) string {
 	return "in_memory"
 }
 
+type detachedIDKey struct{}
+
 // ID returns the trace id carried by ctx, or "".
 func ID(ctx context.Context) string {
 	if rec, ok := ctx.Value(recorderKey{}).(recorder); ok {
 		return rec.id
+	}
+	if id, ok := ctx.Value(detachedIDKey{}).(string); ok {
+		return id
 	}
 	return ""
 }
 
 // WithoutRecorder returns ctx with any trace recorder detached. Rejected and
 // ignored Telegram updates use it so transport calls cannot write business
-// trace events even if the caller supplied a trace context.
+// trace events even if the caller supplied a trace context. The id stays in
+// the context so transport logs can still be correlated without retaining
+// business events or granting a log lookup capability.
 func WithoutRecorder(ctx context.Context) context.Context {
-	if _, ok := ctx.Value(recorderKey{}).(recorder); !ok {
+	rec, ok := ctx.Value(recorderKey{}).(recorder)
+	if !ok {
 		return ctx
 	}
-	return context.WithValue(ctx, recorderKey{}, nil)
+	ctx = context.WithValue(ctx, recorderKey{}, nil)
+	if rec.id != "" {
+		ctx = context.WithValue(ctx, detachedIDKey{}, rec.id)
+	}
+	return ctx
 }
 
 // Sink receives every recorded event so the process log can mirror it. detail

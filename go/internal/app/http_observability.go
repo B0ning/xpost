@@ -40,7 +40,7 @@ func (s *server) observeHTTP(stage, route string, next http.HandlerFunc) http.Ha
 			ctx = workctx.WithLifetime(ctx, s.life.ctx)
 		}
 		requestStage := stage
-		var traceID string
+		var traceID, continuationOutcome, continuationReason string
 		if stage == "tweet" {
 			query := r.URL.Query()
 			requestStage = "parse_full"
@@ -48,11 +48,15 @@ func (s *server) observeHTTP(stage, route string, next http.HandlerFunc) http.Ha
 				requestStage = "parse_quick"
 			} else if r.Method == http.MethodGet {
 				if values := r.Header.Values(traceContinuationHeader); len(values) == 1 {
-					id, tweet := httpContinuations.verify(values[0], strings.TrimSpace(query.Get("url")), started)
+					id, tweet, reason := httpContinuations.verify(values[0], strings.TrimSpace(query.Get("url")), started)
 					if id != "" {
 						traceID = id
 						ctx = s.cfg.Traces.ToContext(ctx, id)
 						ctx = context.WithValue(ctx, continuedTweetKey{}, tweet)
+						continuationOutcome = "continued"
+					} else {
+						continuationOutcome = "rejected"
+						continuationReason = reason
 					}
 				}
 			}
@@ -67,7 +71,8 @@ func (s *server) observeHTTP(stage, route string, next http.HandlerFunc) http.Ha
 			w.Header().Set(traceIDHeader, traceID)
 		}
 		parentTraceID, mediaLink := s.mediaParent(r, stage, started)
-		rec := &statusRecorder{ResponseWriter: w, public: public, parentTraceID: parentTraceID, mediaLink: mediaLink}
+		rec := &statusRecorder{ResponseWriter: w, public: public, parentTraceID: parentTraceID, mediaLink: mediaLink,
+			continuationOutcome: continuationOutcome, continuationReason: continuationReason}
 		r = r.WithContext(ctx)
 		returned := false
 		defer func() {
@@ -138,6 +143,12 @@ func (s *server) logHTTP(r *http.Request, rec *statusRecorder, stage, route stri
 			slog.Int("media_attempts", media.attempts), slog.Bool("media_fallback", media.fallback),
 			slog.Int("upstream_status", media.upstreamStatus), slog.Int64("media_bytes", media.bytes))
 	}
+	if rec.continuationOutcome != "" {
+		attrs = append(attrs, slog.String("continuation_outcome", rec.continuationOutcome))
+		if rec.continuationReason != "" {
+			attrs = append(attrs, slog.String("continuation_reason", rec.continuationReason))
+		}
+	}
 	if rec.mediaLink != "" {
 		attrs = append(attrs, slog.String("media_link", rec.mediaLink))
 		if rec.parentTraceID != "" {
@@ -192,8 +203,10 @@ type statusRecorder struct {
 	writeFailed bool
 	media       bool
 	mediaDelivery
-	parentTraceID string
-	mediaLink     string
+	parentTraceID       string
+	mediaLink           string
+	continuationOutcome string
+	continuationReason  string
 }
 
 func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }

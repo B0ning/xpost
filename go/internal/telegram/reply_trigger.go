@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"regexp"
 	"strings"
 
@@ -363,7 +364,7 @@ func (h *Handler) rejectUnsupportedReply(ctx context.Context, message map[string
 	}
 	if messageKey != "" && !h.begin(messageKey) {
 		logging.Debug(ctx, "unsupported reply suppressed", "reason", plan.reason)
-		return nil
+		return ErrUpdateReplay
 	}
 	messageHeld := messageKey != ""
 	if groupKey != "" && !h.begin(groupKey) {
@@ -371,10 +372,12 @@ func (h *Handler) rejectUnsupportedReply(ctx context.Context, message map[string
 			h.end(messageKey, true)
 		}
 		logging.Debug(ctx, "unsupported reply suppressed", "reason", plan.reason)
-		return nil
+		return ErrUpdateReplay
 	}
 	groupHeld := groupKey != ""
-	logging.Debug(ctx, "unsupported reply rejected", "reason", plan.reason)
+	logging.Emit(ctx, slog.LevelInfo, "unsupported reply rejected", logging.Event{
+		Name: "telegram_update", Stage: "reply", Outcome: "rejected", ErrorCode: "UPDATE_REPLY_REJECTED",
+	}, slog.String("reason", plan.reason))
 	_, err := h.sendMessage(trace.WithoutRecorder(ctx), plan.chatID, plan.messageID, unsupportedReplyText)
 	if messageHeld {
 		h.end(messageKey, err == nil)
@@ -383,7 +386,7 @@ func (h *Handler) rejectUnsupportedReply(ctx context.Context, message map[string
 		h.end(groupKey, err == nil)
 	}
 	if err != nil {
-		logging.Warn(ctx, "unsupported reply send failed")
+		logging.Warn(ctx, "unsupported reply send failed", "error_class", richErrorClass(err))
 		return err
 	}
 	return nil

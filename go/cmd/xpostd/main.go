@@ -56,7 +56,8 @@ func run() int {
 	logger.Info("HTTP binding", "event", "process.bind.start", "outcome", "started")
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
-		logger.Error("HTTP bind failed", "event", "process.bind.finish", "outcome", "failed")
+		logger.Error("HTTP bind failed", "event", "process.bind.finish", "outcome", "failed",
+			"error_class", "PROCESS_BIND_FAILED", "addr", address, "error", err.Error())
 		return 1
 	}
 	defer listener.Close()
@@ -78,7 +79,8 @@ func run() int {
 	select {
 	case err := <-ready:
 		if !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("HTTP server stopped unexpectedly", "event", "process.exit", "outcome", "failed")
+			logger.Error("HTTP server stopped unexpectedly", "event", "process.exit", "outcome", "failed",
+				"error_class", "PROCESS_SERVE_FAILED", "error", err.Error())
 			// A failed listener cannot serve new work. Cancel application I/O
 			// before returning to main.
 			exitCtx, cancel := context.WithCancel(context.Background())
@@ -96,7 +98,8 @@ func run() int {
 	go func() { httpDone <- server.Shutdown(shutdownCtx) }()
 	appErr := handler.Shutdown(shutdownCtx)
 	if err := errors.Join(appErr, <-httpDone); err != nil {
-		logger.Error("Shutdown incomplete", "event", "process.shutdown.finish", "outcome", "timeout")
+		logger.Error("Shutdown incomplete", "event", "process.shutdown.finish", "outcome", "failed",
+			"error_class", "PROCESS_SHUTDOWN_FAILED", "error", err.Error())
 		return 1
 	}
 	logger.Info("Shutdown completed", "event", "process.shutdown.finish", "outcome", "complete")

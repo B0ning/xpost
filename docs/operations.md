@@ -20,11 +20,15 @@
 | `parse_enrichment` / `background_full` | `operation_id`、`outcome`、`error_code`、`trace_retention` | `skipped`/`BUSY` 表示后台没有容量；页面仍可请求 Full。成功终态可能只在 debug。 |
 | `http_request` / 媒体 | `media_result`、`media_admitted`、`media_attempts`、`media_fallback`、`upstream_status`、`media_bytes` | 先看准入、上游和响应写入，再查可选 `parent_trace_id`/`media_link`。媒体有自己的 trace；没有关联不代表没播放或没请求，也不证明 CDN 行为。 |
 | `http_request` / 卡片、管理、webhook 等 | `path` 路由模板、`status`、`error_code` | 503 `BUSY` 先看对应槽位/队列；卡片超时看渲染器就绪和媒体；管理请求诊断只在授权日志内。 |
+| `http_request` / quick→Full continuation | `continuation_outcome`、`continuation_reason` | `rejected` 表示携带了无效、过期或签名不匹配的 continuation；不记录原始 token 或 URL。`continued` 表示 Full 复用了已校验的 quick trace。 |
+| `trace_lineage` / `resolve` | `reason`、`outcome`、`trace_retention` | `binding_missing`/`actor_mismatch`/`target_mismatch`/`message_mismatch`/`comment_mismatch`/`expired` 等表示 callback/chosen 没有复用原 trace，而是建立新 trace；拒绝不会修改原绑定。 |
+| `telegram_guest` / `reject`、`answer` | `reason`、`outcome`、`error_code`、`bot_result` | 拒绝只返回固定错误并保持一次性回答；`GUEST_ANSWER_FAILED` 表示拒绝提示未被 Telegram 接受，不能用重试补发。 |
 | `telegram_api` / `bot_start`、`bot_finish` | 同 trace 下用 `call_id` 配对，检查 `method`、`kind`、`outcome` | 分开占位、进度、最终编辑与重试。超时、连接中断或没有终态，不能证明 Telegram 没收到，也不能推断客户端呈现顺序。 |
 | `telegram_update` / `enqueue`、`dequeue`、`worker`、`queue` | `operation_id`、`queue`、`kind`、`queue_wait_ms`、`outcome`、`error_code` | 关联 webhook 已接受、队列等待、完成/忽略/重放/超时/取消/异常/停机丢弃；HTTP 200 只表示入队接受，不表示 Telegram 投递成功。 |
-| `telegram_delivery` / `terminal`、`error_notice` | `trace_id`、`variant`、`attempts`、`fallback`、`fallback_reason`、`error_notice`、`outcome`、`error_code` | `accepted` 表示 Bot API 编辑/发送被接受，`error_notified` 表示错误提示已确认，`delivery_unknown` 表示结果未确认；客户端最终是否显示仍不可由 Bot API 推断。 |
+| `telegram_delivery` / `terminal`、`error_notice` | `trace_id`、`flags`、`variant`、`attempts`、`fallback`、`fallback_reason`、`error_notice`、`outcome`、`error_code` | `accepted` 表示 Bot API 编辑/发送被接受，`error_notified` 表示错误提示已确认，`delivery_unknown` 表示结果未确认，`superseded` 表示被更新投递取代；客户端最终是否显示仍不可由 Bot API 推断。 |
 | `trace_event` / 上游、`translate` 等 | `stage`、`trace_retention`；另查结构化上游/Provider 安全摘要 | debug 镜像只给阶段，不输出私有 detail。上游 `attempts` 按实际请求计（含 hedge、备用、重试）；翻译按 `error_class`、安全 `error_detail`、回退与冷却判断，必要时在管理员界面跑整链测试。 |
 | `release.*`（Node 发布工具） | `run_id`、`stage`、`build`、`outcome` | 与本机发布状态和线上产物身份核对；不要以健康探针或单条日志代替发布回执。 |
+| `process.*` / `bind.finish`、`exit`、`shutdown.finish` | `error_class`、`addr`、`error` | 启动或退出失败会记录固定错误类与原因；`PROCESS_BIND_FAILED` 优先检查端口/地址，`PROCESS_SERVE_FAILED` 检查监听异常，`PROCESS_SHUTDOWN_FAILED` 检查组件关闭超时或错误。 |
 
 Go stdout 默认结构化 JSON（`LOG_FORMAT` 可选 text，`LOG_LEVEL` 默认 info）。字段包括 `event`、`stage`；适用时含 `outcome`、`error_code`、`duration_ms` 和关联 ID。不是每条都有所有字段。服务器使用固定路由标签，不记录请求查询、私有正文或凭据；诊断中的凭据与敏感字段须脱敏。部分高频拒绝有分类型采样，debug 未开启也不会有对应事件；缺失日志不是行为发生或未发生的证明。请先核实日志窗口、级别、实例和轮转，再说明证据不足的边界。
 
@@ -41,7 +45,7 @@ Go stdout 默认结构化 JSON（`LOG_FORMAT` 可选 text，`LOG_LEVEL` 默认 i
 ### Provider 备份与手动回退
 
 ProviderStore 持久数据是 `/data` 卷上的加密 `providers.json` 与可能存在的 `.bak`；文件、对应 `PROVIDER_CONFIG_KEY` 与旧产物缺一不可。原地发布不以备份覆盖现有卷。重建前保存并验证加密文件与摘要，恢复后核对持久卷及 ProviderStore 就绪。使用 `node scripts/deploy.mjs --verify-provider-backup`，从受保护环境提供 `CLOADY_PROVIDER_BACKUP_FILE`（指向加密文件；可有相邻 `.bak`）和对应 `PROVIDER_CONFIG_KEY`；不在命令历史、日志或票据中披露密钥或明文配置。
-仅在平台卷对象访问不可用、且明确批准一次性原地发布时，可设置 `CLOADY_PRESERVE_PROVIDER_VOLUME_WITHOUT_BACKUP=1`：该例外只适用于 `update-in-place`，要求旧健康显示 `source=file`、`ready=true`、revision 和 providerCount 至少为 1，且平台读取不到任何备份对象；发布后必须保持 `ready/source=file`，revision 不低于旧值，且 `providerCount/configuredKeyCount` 与发布前精确一致。重建、Git 发布或健康信息不完整时始终拒绝；该例外不替代离线备份，失败回退仍需旧产物与平台卷保留。
+仅在平台卷明确报告备份对象不存在（HTTP 404）、且明确批准一次性原地发布时，可设置 `CLOADY_PRESERVE_PROVIDER_VOLUME_WITHOUT_BACKUP=1`：该例外只适用于 `update-in-place`，要求旧健康显示 `source=file`、`ready=true`、revision 和 providerCount 至少为 1，且平台明确返回对象不存在（HTTP 404）、没有任何备份对象；发布后必须保持 `ready/source=file`，revision 不低于旧值，且 `providerCount/configuredKeyCount` 与发布前精确一致。重建、Git 发布或健康信息不完整时始终拒绝；403、5xx、传输失败或响应损坏仍会阻断发布，必须先修复卷凭据或服务；该例外不替代离线备份，失败回退仍需旧产物与平台卷保留。
 
 发布脚本**故意不自动回退**。失败时先区分上传、切换、配置、数据恢复、验收及通知阶段，核实运行中的产物和卷；通知失败不等于运行失败。停下其他写入者，从发布记录确认旧产物及备份与钥匙的配对，通过获授权的平台操作恢复精确旧产物；仅在确需恢复数据、确认没有活跃写入者时恢复已核验的加密备份。重新验收版本、健康、Webhook 与 ProviderStore，再处置未完成发布记录。无法核实旧产物或可读备份时停止，不试探性删除或重建应用。
 
