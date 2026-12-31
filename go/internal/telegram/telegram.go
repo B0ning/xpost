@@ -1524,6 +1524,7 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		trace.Log(ctx, "delivery", "terminal outcome=%s variant=%d attempts=%d fallback_reason=%s notice=%s", outcome, variant, session.attempts(), fallbackReason, notice)
 		attrs := []slog.Attr{
 			slog.String("kind", target.kind), slog.String("mode", deliveryMode(target)),
+			slog.String("flags", targetFlagSuffix(target)),
 			slog.Int("variant", variant), slog.Int("attempts", session.attempts()),
 			slog.Bool("fallback", fallbackReason != "" || variant > 0 || (success && variant == -1)),
 			slog.String("fallback_reason", fallbackReason), slog.String("client_result", "unknown"),
@@ -1536,7 +1537,8 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 			Duration: time.Since(started),
 		}, attrs...)
 		logging.Info(ctx, "deliver finished", "kind", target.kind, "mode", deliveryMode(target),
-			"ok", success, "variant", variant, "bytes", size, "duration_ms", time.Since(started).Milliseconds())
+			"flags", targetFlagSuffix(target), "ok", success, "variant", variant, "bytes", size,
+			"duration_ms", time.Since(started).Milliseconds())
 	}()
 
 	// The transport-only keyboard is cleared by the first content edit:
@@ -1709,7 +1711,8 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 				fallbackReason = "photo_card_rejected"
 			}
 			trace.Log(ctx, "photo", "card rejected outcome=%s", botOutcome(0, nil, photoErr))
-			logging.Warn(ctx, "photo card rejected, falling back")
+			logging.Warn(ctx, "photo card rejected, falling back", "flags", targetFlagSuffix(target),
+				"error_class", richErrorClass(photoErr))
 		}
 	}
 	multiAlbum := !view.NoMedia && tweetHasMultiAlbumMedia(tweet)
@@ -1961,6 +1964,7 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 
 func (h *Handler) sendDirectRich(ctx context.Context, chatID, replyTo, kind, id, comment string, view model.View) error {
 	started := time.Now()
+	logging.Info(ctx, "direct rich started", "kind", kind, "mode", "chat", "flags", view.Flags())
 	variant, attempts := -1, 0
 	success, notice := false, "unknown"
 	noticeAttempted := false
@@ -1980,7 +1984,8 @@ func (h *Handler) sendDirectRich(ctx context.Context, chatID, replyTo, kind, id,
 		}
 		trace.Log(ctx, "delivery", "terminal outcome=%s variant=%d attempts=%d fallback_reason=%s notice=%s", outcome, variant, attempts, fallbackReason, noticeDetail)
 		attrs := []slog.Attr{
-			slog.String("kind", kind), slog.String("mode", "chat"), slog.Int("variant", variant),
+			slog.String("kind", kind), slog.String("mode", "chat"), slog.String("flags", view.Flags()),
+			slog.Int("variant", variant),
 			slog.Int("attempts", attempts), slog.Bool("fallback", fallbackReason != "" || variant > 0 || (success && variant == -1)),
 			slog.String("fallback_reason", fallbackReason), slog.String("client_result", "unknown"),
 		}
@@ -2346,7 +2351,7 @@ func (h *Handler) failure(ctx context.Context, target deliveryTarget, message st
 	}
 	started := time.Now()
 	logging.Warn(ctx, "delivery failed", "kind", target.kind, "mode", deliveryMode(target),
-		"reason", message)
+		"flags", targetFlagSuffix(target), "reason", message)
 	value := failureTextWithCode(ctx, target, message)
 	timeout := h.cfg.FailureReserve
 	if timeout <= 0 {

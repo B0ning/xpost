@@ -447,6 +447,14 @@ func TestLinkPanelEndpoint(t *testing.T) {
 	if !ink {
 		t.Fatal("link metadata did not render to the left of the thumbnail")
 	}
+	noMedia := request(http.MethodGet, nestedPath+"&noMedia=1", "", http.StatusOK)
+	if len(mediaRequests) != 1 {
+		t.Fatalf("no-media link panel fetched a thumbnail: %v", mediaRequests)
+	}
+	if noMedia.Header().Get("ETag") == "" || noMedia.Header().Get("ETag") == response.Header().Get("ETag") {
+		t.Fatalf("no-media panel shares the media panel cache: media=%q no-media=%q",
+			response.Header().Get("ETag"), noMedia.Header().Get("ETag"))
+	}
 	root := request(http.MethodGet, "/api/card/10001?panel=link", "", http.StatusOK)
 	parent := request(http.MethodGet, "/api/card/10002?panel=link&root=10001", "", http.StatusOK)
 	if bytes.Equal(root.Body.Bytes(), response.Body.Bytes()) || bytes.Equal(root.Body.Bytes(), parent.Body.Bytes()) || color.RGBAModel.Convert(decode(parent).At(850, 90)) != panelFill {

@@ -1,10 +1,13 @@
 package app
 
 import (
+	"bytes"
+	"context"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"xpost/internal/logging"
 	"xpost/internal/model"
 )
 
@@ -62,6 +65,25 @@ func TestCardKeySeparatesViews(t *testing.T) {
 	}
 	if key := cardKey("123", model.View{NoMedia: true}, webCard); key != "123#n" {
 		t.Fatalf("no-media key = %q", key)
+	}
+	if key := cardKey("123", model.View{NoMedia: true}, linkPanel); key != "123"+"#n#link-panel" {
+		t.Fatalf("no-media link panel key = %q", key)
+	}
+	if key := cardKey("123", model.View{}, linkPanel); key != "123#link-panel" {
+		t.Fatalf("link panel key = %q", key)
+	}
+}
+
+func TestCardEventCarriesView(t *testing.T) {
+	t.Setenv(logging.LevelEnv, "debug")
+	previous := logging.Default()
+	var logs bytes.Buffer
+	logging.SetDefault(logging.New(&logs))
+	t.Cleanup(func() { logging.SetDefault(previous) })
+	cardEvent(context.Background(), "cache", "hit", "", 0, cardViewField(model.View{NoMedia: true}))
+	if !strings.Contains(logs.String(), `"event":"card_render"`) ||
+		!strings.Contains(logs.String(), `"view":"n"`) {
+		t.Fatalf("card event lacks view: %s", logs.String())
 	}
 }
 

@@ -1,9 +1,11 @@
 package card
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"image"
+	"image/png"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -112,7 +114,7 @@ func TestRenderLinkPanelDeadlineDuringThumbnailFetch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	if _, err := r.RenderLinkPanel(ctx, link); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := r.RenderLinkPanel(ctx, link, RenderOptions{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want context deadline exceeded", err)
 	}
 	if elapsed := time.Since(started); elapsed > 2*time.Second {
@@ -127,5 +129,30 @@ func TestRenderLinkPanelDeadlineDuringThumbnailFetch(t *testing.T) {
 		default:
 			t.Fatal("fetch slot leaked after link panel deadline")
 		}
+	}
+}
+
+func TestRenderLinkPanelNoMediaSkipsThumbnailFetch(t *testing.T) {
+	transport := &blockingTransport{}
+	r := readyRendererWithClient(t, &http.Client{Transport: transport})
+	link := &model.LinkCard{
+		URL: "https://example.com/post", Title: "Title", Description: "Description",
+		Image: "https://pbs.twimg.com/media/panel.jpg",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	imageBytes, err := r.RenderLinkPanel(ctx, link, RenderOptions{NoMedia: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transport.calls.Load() != 0 {
+		t.Fatalf("no-media link panel fetched %d thumbnails", transport.calls.Load())
+	}
+	config, err := png.DecodeConfig(bytes.NewReader(imageBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.Width != LinkPanelWidth || config.Height != LinkPanelHeight {
+		t.Fatalf("link panel size = %dx%d", config.Width, config.Height)
 	}
 }

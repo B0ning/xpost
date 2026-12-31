@@ -901,6 +901,7 @@ func (s *server) cardGet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		policy = linkPanel
+		view = cardView(r)
 		if roots, ok := query["root"]; ok {
 			if len(roots) != 1 || !validID(roots[0]) {
 				writeError(w, http.StatusBadRequest, "INVALID_ROOT", "invalid root post ID")
@@ -931,7 +932,7 @@ func (s *server) cardGet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer coverRelease()
-		imageBytes, mediaType, noStore = s.cover(ctx, cardKey(id, view, policy), entry)
+		imageBytes, mediaType, noStore = s.cover(ctx, cardKey(id, view, policy), entry, view)
 	}
 	writeCardImage(w, r, imageBytes, mediaType, noStore)
 }
@@ -1000,17 +1001,17 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 	s.syncCardRevisionLocked()
 	if hit := getCardCacheEntry(cache, key, time.Now()); hit != nil {
 		s.cardMu.Unlock()
-		cardEvent(parent, "cache", "hit", "", 0)
+		cardEvent(parent, "cache", "hit", "", 0, cardViewField(view))
 		return hit, nil
 	}
 	if err := s.cachedFailure(key); err != nil {
 		s.cardMu.Unlock()
-		cardEvent(parent, "cache", "failure_hit", "CARD_COOLDOWN", 0)
+		cardEvent(parent, "cache", "failure_hit", "CARD_COOLDOWN", 0, cardViewField(view))
 		return nil, err
 	}
 	if call, ok := s.flights[key]; ok {
 		s.cardMu.Unlock()
-		cardEvent(parent, "cache", "join", "", 0)
+		cardEvent(parent, "cache", "join", "", 0, cardViewField(view))
 		waitCtx, cancel := context.WithTimeout(parent, s.cardTimeout())
 		defer cancel()
 		select {
@@ -1044,7 +1045,7 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 	call := &cardCall{done: make(chan struct{}), cancel: opCancel, releaseFair: fairRelease}
 	s.flights[key] = call
 	s.cardMu.Unlock()
-	cardEvent(opCtx, "cache", "miss", "", 0)
+	cardEvent(opCtx, "cache", "miss", "", 0, cardViewField(view))
 	callerCtx, callerCancel := context.WithTimeout(parent, s.cardTimeout())
 	defer callerCancel()
 	go func() {
@@ -1060,16 +1061,16 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 		start := time.Now()
 		if err := s.acquireCardSlot(opCtx); err != nil {
 			s.metrics.cardsFailed.Add(1)
-			cardEvent(opCtx, "wait", cardOutcome(err), "CARD_SLOT", time.Since(start))
+			cardEvent(opCtx, "wait", cardOutcome(err), "CARD_SLOT", time.Since(start), cardViewField(view))
 			s.finishCard(key, call, cache, maxEntries, maxBytes, nil, err, false)
 			return
 		}
 		defer s.releaseCardSlot()
-		cardEvent(opCtx, "wait", "ready", "", time.Since(start))
+		cardEvent(opCtx, "wait", "ready", "", time.Since(start), cardViewField(view))
 		var entry *cardEntry
 		var err error
 		if policy == linkPanel {
-			entry, err = s.renderLinkPanel(opCtx, id, root)
+			entry, err = s.renderLinkPanel(opCtx, id, root, view)
 		} else {
 			entry, err = s.renderCard(opCtx, id, view, policy)
 		}
@@ -1199,8 +1200,13 @@ func (p cardPolicy) noFold() bool {
 // previews and link panels.
 func cardKey(id string, view model.View, policy cardPolicy) string {
 	if policy == linkPanel {
-		// The owner, not the root metadata hint or the view, identifies a panel.
-		return id + string(policy)
+		// The owner identifies a panel. No-media panels cache separately because
+		// they omit the external thumbnail; other thread flags do not affect them.
+		key := id
+		if view.NoMedia {
+			key += "#n"
+		}
+		return key + string(policy)
 	}
 	if flags := view.Flags(); flags != "" {
 		id += "#" + flags
@@ -1264,6 +1270,10 @@ func viewLabel(view model.View) string {
 	return "full"
 }
 
+func cardViewField(view model.View) slog.Attr {
+	return slog.String("view", viewLabel(view))
+}
+
 func (s *server) renderCard(ctx context.Context, id string, view model.View, policy cardPolicy) (*cardEntry, error) {
 	started := time.Now()
 	if err := ctx.Err(); err != nil {
@@ -1285,10 +1295,10 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 		fullCancel()
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				cardEvent(ctx, "parse", cardOutcome(ctxErr), "CARD_PARSE", time.Since(started))
+				cardEvent(ctx, "parse", cardOutcome(ctxErr), "CARD_PARSE", time.Since(started), cardViewField(view))
 				return nil, ctxErr
 			}
-			cardEvent(ctx, "parse", "fallback", "CARD_QUICK_FALLBACK", time.Since(started))
+			cardEvent(ctx, "parse", "fallback", "CARD_QUICK_FALLBACK", time.Since(started), cardViewField(view))
 			fallback = true
 			fallbackCtx, fallbackCancel := context.WithTimeout(ctx, 5*time.Second)
 			tweet, err = s.cfg.Tweets.CardWithView(fallbackCtx, id, view)
@@ -1299,10 +1309,10 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			err = ctxErr
 		}
-		cardEvent(ctx, "parse", cardOutcome(err), "CARD_PARSE", time.Since(started))
+		cardEvent(ctx, "parse", cardOutcome(err), "CARD_PARSE", time.Since(started), cardViewField(view))
 		return nil, err
 	}
-	cardEvent(ctx, "parse", "ready", "", time.Since(started), slog.Bool("quick", quickOnly), slog.Bool("partial", partial), slog.String("view", viewLabel(view)))
+	cardEvent(ctx, "parse", "ready", "", time.Since(started), slog.Bool("quick", quickOnly), slog.Bool("partial", partial), cardViewField(view))
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1310,14 +1320,14 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 		translationStarted := time.Now()
 		s.cfg.Tweets.TranslateArticleWithin(ctx, tweet.Article, cardArticleBudget)
 		if err := ctx.Err(); err != nil {
-			cardEvent(ctx, "article_translation", cardOutcome(err), "CARD_TRANSLATION", time.Since(translationStarted))
+			cardEvent(ctx, "article_translation", cardOutcome(err), "CARD_TRANSLATION", time.Since(translationStarted), cardViewField(view))
 			return nil, err
 		}
 		if service.ArticleTranslationComplete(tweet.Article) {
-			cardEvent(ctx, "article_translation", "ready", "", time.Since(translationStarted))
+			cardEvent(ctx, "article_translation", "ready", "", time.Since(translationStarted), cardViewField(view))
 		} else {
 			partial = true
-			cardEvent(ctx, "article_translation", "partial", "CARD_TRANSLATION_PARTIAL", time.Since(translationStarted))
+			cardEvent(ctx, "article_translation", "partial", "CARD_TRANSLATION_PARTIAL", time.Since(translationStarted), cardViewField(view))
 		}
 	}
 	tweet = s.cfg.Tweets.Present(tweet, view)
@@ -1336,16 +1346,16 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
 			err = ctxErr
 		}
-		cardEvent(ctx, "draw", cardOutcome(err), "CARD_RENDER", time.Since(drawStarted))
+		cardEvent(ctx, "draw", cardOutcome(err), "CARD_RENDER", time.Since(drawStarted), cardViewField(view))
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		cardEvent(ctx, "draw", cardOutcome(err), "CARD_RENDER", time.Since(drawStarted))
+		cardEvent(ctx, "draw", cardOutcome(err), "CARD_RENDER", time.Since(drawStarted), cardViewField(view))
 		return nil, err
 	}
 	config, _, err := image.DecodeConfig(bytes.NewReader(imageBytes))
 	if err != nil {
-		cardEvent(ctx, "encode", "failed", "CARD_PNG", time.Since(drawStarted))
+		cardEvent(ctx, "encode", "failed", "CARD_PNG", time.Since(drawStarted), cardViewField(view))
 		return nil, err
 	}
 	outcome, code := "ready", ""
@@ -1353,14 +1363,15 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 		outcome, code = "degraded", "CARD_PARTIAL"
 	}
 	cardEvent(ctx, "finish", outcome, code, time.Since(started), slog.String("kind", policy.label()),
-		slog.Int("width", config.Width), slog.Int("height", config.Height), slog.Int("bytes", len(imageBytes)))
+		slog.Int("width", config.Width), slog.Int("height", config.Height), slog.Int("bytes", len(imageBytes)),
+		cardViewField(view))
 	return &cardEntry{
 		image: imageBytes, mediaType: "image/png", width: config.Width, height: config.Height, at: time.Now(),
 		noStore: partial || fallback,
 	}, nil
 }
 
-func (s *server) renderLinkPanel(ctx context.Context, id, root string) (*cardEntry, error) {
+func (s *server) renderLinkPanel(ctx context.Context, id, root string, view model.View) (*cardEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1393,13 +1404,15 @@ func (s *server) renderLinkPanel(ctx context.Context, id, root string) (*cardEnt
 	default:
 		return nil, service.ErrNotFound
 	}
-	imageBytes, err := s.cfg.Cards.RenderLinkPanel(ctx, owner.LinkCard)
+	imageBytes, err := s.cfg.Cards.RenderLinkPanel(ctx, owner.LinkCard, card.RenderOptions{NoMedia: view.NoMedia})
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
 			err = ctxErr
 		}
+		cardEvent(ctx, "draw", cardOutcome(err), "CARD_RENDER", 0, cardViewField(view))
 		return nil, err
 	}
+	cardEvent(ctx, "draw", "ready", "", 0, cardViewField(view))
 	// A client disconnect or total timeout must not cache a degraded fallback.
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1409,21 +1422,21 @@ func (s *server) renderLinkPanel(ctx context.Context, id, root string) (*cardEnt
 	}, nil
 }
 
-func (s *server) cover(ctx context.Context, key string, entry *cardEntry) ([]byte, string, bool) {
+func (s *server) cover(ctx context.Context, key string, entry *cardEntry, view model.View) ([]byte, string, bool) {
 	started := time.Now()
 	s.cardMu.Lock()
 	s.syncCardRevisionLocked()
 	if !entry.noStore && s.cards[key] == entry {
 		if hit, ok := getCoverCacheEntry(s.covers, key, started); ok && hit.at.Equal(entry.at) {
 			s.cardMu.Unlock()
-			cardEvent(ctx, "cover", "hit", "", time.Since(started))
+			cardEvent(ctx, "cover", "hit", "", time.Since(started), cardViewField(view))
 			return hit.image, "image/png", false
 		}
 	}
 	s.cardMu.Unlock()
 	cover, err := card.CoverPNGWithBudget(entry.image, s.decodeBudget)
 	if err != nil {
-		cardEvent(ctx, "cover", "fallback", "COVER_ENCODE", time.Since(started))
+		cardEvent(ctx, "cover", "fallback", "COVER_ENCODE", time.Since(started), cardViewField(view))
 		return entry.image, entry.mediaType, true
 	}
 	s.cardMu.Lock()
@@ -1433,7 +1446,7 @@ func (s *server) cover(ctx context.Context, key string, entry *cardEntry) ([]byt
 		putCoverCacheEntry(s.covers, key, coverEntry{image: cover, at: entry.at}, maxCovers, maxCoverCacheBytes, time.Now())
 	}
 	s.cardMu.Unlock()
-	cardEvent(ctx, "cover", "ready", "", time.Since(started))
+	cardEvent(ctx, "cover", "ready", "", time.Since(started), cardViewField(view))
 	return cover, "image/png", !cacheable
 }
 

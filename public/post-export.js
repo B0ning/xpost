@@ -568,6 +568,14 @@ async function renderBounded(tweet, {
   const mainLink = cardOf(tweet);
   const mainText = stripLinkCardUrl(decodeEntities(tweet.text ?? ''), mainLink);
   const media = tweet.media ?? [];
+  const firstDisplayedMedia = (item) => (item.media ?? [])
+    .find((media) => mediaImageUrl(media) || media.videoUrl);
+  const noMediaOmitted = noMedia
+    ? [...media, ...[...chain, ...quoteItems].flatMap((item) => {
+      const mediaItem = firstDisplayedMedia(item);
+      return mediaItem ? [mediaItem] : [];
+    })]
+    : [];
   const standalone = tweet.standalone === true;
   const cleanMain = !tweet.possiblySensitive && !tweet.article && !tweet.poll
     && !tweet.linkCard && !tweet.communityNote;
@@ -627,7 +635,7 @@ async function renderBounded(tweet, {
   const images = await Promise.all(mainImages);
   const usable = exportMedia.map((item, index) => ({ item, image: images[index] }))
     .filter((entry) => entry.image || canvasMediaKind(entry.item) !== 'photo');
-  const mediaHint = noMedia ? noMediaOmissionHint(media) : omittedMedia.length ? mediaOmissionHint(omittedMedia, usable.length) : '';
+  const mediaHint = noMedia ? noMediaOmissionHint(noMediaOmitted) : omittedMedia.length ? mediaOmissionHint(omittedMedia, usable.length) : '';
   const gap = 12;
   const mediaWidth = mainTextW;
   const maxMediaH = 1400;
