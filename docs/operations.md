@@ -41,6 +41,7 @@ Go stdout 默认结构化 JSON（`LOG_FORMAT` 可选 text，`LOG_LEVEL` 默认 i
 ### Provider 备份与手动回退
 
 ProviderStore 持久数据是 `/data` 卷上的加密 `providers.json` 与可能存在的 `.bak`；文件、对应 `PROVIDER_CONFIG_KEY` 与旧产物缺一不可。原地发布不以备份覆盖现有卷。重建前保存并验证加密文件与摘要，恢复后核对持久卷及 ProviderStore 就绪。使用 `node scripts/deploy.mjs --verify-provider-backup`，从受保护环境提供 `CLOADY_PROVIDER_BACKUP_FILE`（指向加密文件；可有相邻 `.bak`）和对应 `PROVIDER_CONFIG_KEY`；不在命令历史、日志或票据中披露密钥或明文配置。
+仅在平台卷对象访问不可用、且明确批准一次性原地发布时，可设置 `CLOADY_PRESERVE_PROVIDER_VOLUME_WITHOUT_BACKUP=1`：该例外只适用于 `update-in-place`，要求旧健康显示 `source=file`、`ready=true`、revision 和 providerCount 至少为 1，且平台读取不到任何备份对象；发布后必须保持 `ready/source=file`，revision 不低于旧值，且 `providerCount/configuredKeyCount` 与发布前精确一致。重建、Git 发布或健康信息不完整时始终拒绝；该例外不替代离线备份，失败回退仍需旧产物与平台卷保留。
 
 发布脚本**故意不自动回退**。失败时先区分上传、切换、配置、数据恢复、验收及通知阶段，核实运行中的产物和卷；通知失败不等于运行失败。停下其他写入者，从发布记录确认旧产物及备份与钥匙的配对，通过获授权的平台操作恢复精确旧产物；仅在确需恢复数据、确认没有活跃写入者时恢复已核验的加密备份。重新验收版本、健康、Webhook 与 ProviderStore，再处置未完成发布记录。无法核实旧产物或可读备份时停止，不试探性删除或重建应用。
 

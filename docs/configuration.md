@@ -130,6 +130,7 @@ Go 服务不读取 `HOST`/`NODE_ENV`，端口由 `PORT` 控制。
 | `CLOADY_DRY_RUN` | 未设置 | `1` 等价于 `--dry-run`；走发布预检，不变更远端。 |
 | `CLOADY_PROVIDER_BACKUP_FILE` | 空 | 显式指定本地加密 `providers.json` 备份（可带 `.bak`）用于新卷恢复 |
 | `CLOADY_ALLOW_EMPTY_PROVIDER_BACKUP` | 未设置 | `1` 或 `true` 时允许旧卷没有 Provider 文件并继续首次部署；默认 fail closed |
+| `CLOADY_PRESERVE_PROVIDER_VOLUME_WITHOUT_BACKUP` | 未设置 | 仅显式 `1` 时允许平台备份对象不可读的 `update-in-place` 发布；要求旧健康 `ready=true`/`source=file`、revision 与 providerCount 至少为 1，部署后核对 revision 不降且 providerCount/configuredKeyCount 精确一致；默认 fail closed |
 | `CLOADY_DROP_PENDING_UPDATES` | 未设置 | `1` 或 `true` 时设置 webhook 会丢弃待处理更新；默认 `false`，不丢更新 |
 | `CLOADY_TG_LOG_CHAT` | 无内置默认接收者 | 经授权且已允许 Bot 私信的 Telegram 用户 ID；不能是群或频道。 |
 | `BUILD_ID` | 空 | 覆盖 Go 打包内容哈希构建号 |
