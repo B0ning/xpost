@@ -358,6 +358,7 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 		{"father flag", "https://x.com/alice/status/123456 -f", "https://xpost.test/api/card/123456?noFather=1&telegram=album&thumb=1", "https://xpost.test/api/card/123456?noFather=1&telegram=album", false},
 		{"son flag", "https://x.com/alice/status/123456 -s", "https://xpost.test/api/card/123456?noSon=1&telegram=album&thumb=1", "https://xpost.test/api/card/123456?noSon=1&telegram=album", false},
 		{"translation flag", "https://x.com/alice/status/123456 -t", "https://xpost.test/api/card/123456?translationOnly=1&telegram=album&thumb=1", "https://xpost.test/api/card/123456?translationOnly=1&telegram=album", false},
+		{"no media flag", "https://x.com/alice/status/123456 -n", "https://xpost.test/api/card/123456?noMedia=1&telegram=album&thumb=1", "https://xpost.test/api/card/123456?noMedia=1&telegram=album&noFold=1", false},
 		{"refresh flag", "https://x.com/alice/status/123456 -r", "https://xpost.test/api/card/123456?telegram=album&thumb=1", "https://xpost.test/api/card/123456?telegram=album", false},
 		{"father and son flags", "https://x.com/alice/status/123456 -fs", "https://xpost.test/api/card/123456?noFather=1&noSon=1&telegram=album&thumb=1", "https://xpost.test/api/card/123456?noFather=1&noSon=1&telegram=album", false},
 		{"photo flag", "https://x.com/alice/status/123456 -p", "https://xpost.test/api/card/123456?thumb=1", "https://xpost.test/api/card/123456", true},
@@ -512,6 +513,87 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 			t.Fatalf("inline result lost its temporary keyboard: %#v", results[0])
 		}
 	})
+}
+
+func TestInlineNoMediaOmitsPostMediaAndPreviewImages(t *testing.T) {
+	handler, fake := newTestHandlerStatus(t, mediaStatus)
+	ctx := context.Background()
+	query := "https://x.com/alice/status/123456 -n"
+	if err := handler.Handle(ctx, map[string]any{"inline_query": map[string]any{
+		"id": "q-no-media", "query": query, "from": map[string]any{"id": "42"},
+	}}); err != nil {
+		t.Fatalf("inline query: %v", err)
+	}
+	results, _ := fake.last("answerInlineQuery")["results"].([]any)
+	if len(results) != 1 {
+		t.Fatalf("inline results = %#v", results)
+	}
+	result := objectOf(results[0])
+	if got := text(result["id"]); !strings.HasPrefix(got, "xpost-s123456-n.") || !statusResultPattern.MatchString(got) {
+		t.Fatalf("result id = %q, want -n suffix with trace", got)
+	}
+	if got := text(result["thumbnail_url"]); got != "https://xpost.test/api/card/123456?noMedia=1&telegram=album&thumb=1" {
+		t.Fatalf("thumbnail_url = %q", got)
+	}
+	if err := handler.Handle(ctx, map[string]any{"chosen_inline_result": map[string]any{
+		"result_id": result["id"], "inline_message_id": "im-no-media", "query": query,
+	}}); err != nil {
+		t.Fatalf("chosen inline: %v", err)
+	}
+	edits := fake.find("editMessageText")
+	if len(edits) == 0 {
+		t.Fatal("chosen inline did not edit the final rich message")
+	}
+	final := edits[len(edits)-1].payload
+	if payloadIsProgress(final) {
+		t.Fatalf("last edit is still progress: %#v", final)
+	}
+	doc := richHTML(final)
+	decoded := html.UnescapeString(doc)
+	for _, want := range []string{
+		`/api/card/123456?noMedia=1&amp;telegram=album`,
+		"gallery post",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Fatalf("no-media rich HTML lacks %q: %s", want, doc)
+		}
+	}
+	for _, unwanted := range []string{"pbs.twimg.com/media/one.jpg", "/api/img?u=", "/api/video?u=", "panel=link"} {
+		if strings.Contains(decoded, unwanted) {
+			t.Fatalf("no-media rich HTML kept %q: %s", unwanted, doc)
+		}
+	}
+	if len(fake.find("editMessageMedia")) != 0 {
+		t.Fatal("no-media rich delivery used photo delivery")
+	}
+}
+
+func TestDirectNoMediaOmitsPostMediaAndPreviewImages(t *testing.T) {
+	handler, fake := newTestHandlerStatus(t, mediaStatus)
+	if err := handler.Handle(context.Background(), map[string]any{
+		"message": map[string]any{
+			"message_id": json.Number("9"), "chat": map[string]any{"id": json.Number("42")},
+			"from": map[string]any{"is_bot": false},
+			"text": "https://x.com/alice/status/123456 -n",
+		},
+	}); err != nil {
+		t.Fatalf("direct -n delivery: %v", err)
+	}
+	edits := fake.find("editMessageText")
+	if len(edits) == 0 {
+		t.Fatal("direct -n message did not send a final edit")
+	}
+	final := edits[len(edits)-1].payload
+	doc := richHTML(final)
+	decoded := html.UnescapeString(doc)
+	if payloadIsProgress(final) || !strings.Contains(decoded, "/api/card/123456?noMedia=1&telegram=album") {
+		t.Fatalf("direct no-media card URL missing: %s", doc)
+	}
+	for _, unwanted := range []string{"pbs.twimg.com/media/one.jpg", "/api/img?u=", "/api/video?u=", "panel=link"} {
+		if strings.Contains(decoded, unwanted) {
+			t.Fatalf("direct no-media rich HTML kept %q: %s", unwanted, doc)
+		}
+	}
 }
 
 // A fast chosen inline lookup clears the transport-only keyboard in the final
@@ -2595,10 +2677,10 @@ func TestInlineUppercaseRefreshInvalidatesCachedTweet(t *testing.T) {
 }
 
 func TestInlineResultAndCallbackFitTelegramLimits(t *testing.T) {
-	flags := queryFlags{noFather: true, noSon: true, translationOnly: true, photo: true, refresh: true}
+	flags := queryFlags{noFather: true, noSon: true, translationOnly: true, noMedia: true, photo: true, refresh: true}
 	target := inlineTarget{kind: "status", id: strings.Repeat("9", 20), trace: "ABCDEFGH",
 		noFather: flags.noFather, noSon: flags.noSon, translationOnly: flags.translationOnly,
-		photo: flags.photo, refresh: flags.refresh}
+		noMedia: flags.noMedia, photo: flags.photo, refresh: flags.refresh}
 	if got := len(target.resultID()); got > 64 {
 		t.Fatalf("result id length = %d: %q", got, target.resultID())
 	}
@@ -2672,12 +2754,29 @@ func TestSplitQueryFlags(t *testing.T) {
 	if got := photo.flagSuffix(); got != "-p" {
 		t.Fatalf("photo suffix = %q", got)
 	}
+	noMedia, ok := parseInlineTarget("-fSn 123456")
+	if !ok || !noMedia.noFather || !noMedia.noSon || !noMedia.noMedia {
+		t.Fatalf("-fSn flags = %#v", noMedia)
+	}
+	if got := noMedia.flagSuffix(); got != "-fsn" {
+		t.Fatalf("no-media suffix = %q", got)
+	}
+	if got := parseFlagSuffix("-fsn"); !got.noFather || !got.noSon || !got.noMedia || got.translationOnly {
+		t.Fatalf("no-media suffix parse = %#v", got)
+	}
 	chosen, ok := chosenTarget(map[string]any{
 		"query":     "https://x.com/a/status/123456 -tp",
 		"result_id": "xpost-s123456-tp",
 	})
 	if !ok || !chosen.translationOnly || !chosen.photo {
 		t.Fatalf("chosen flags lost: %#v", chosen)
+	}
+	chosen, ok = chosenTarget(map[string]any{
+		"query":     "https://x.com/a/status/123456 -n",
+		"result_id": "xpost-s123456-n",
+	})
+	if !ok || !chosen.noMedia {
+		t.Fatalf("chosen no-media flag lost: %#v", chosen)
 	}
 }
 
@@ -2696,6 +2795,10 @@ func TestCardURLTracksView(t *testing.T) {
 	translated := h.cardURL("1", model.View{TranslationOnly: true})
 	if translated == full || !strings.Contains(translated, "translationOnly=1") {
 		t.Fatalf("translation-only card URL = %q", translated)
+	}
+	noMedia := h.cardURL("1", model.View{NoMedia: true})
+	if noMedia == full || !strings.Contains(noMedia, "noMedia=1") {
+		t.Fatalf("no-media card URL = %q", noMedia)
 	}
 }
 

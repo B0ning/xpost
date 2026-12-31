@@ -64,32 +64,117 @@ export async function openExportDialog(getSnapshot, trigger, onClose) {
   const format = h('select', { class: 'export-format', 'aria-label': '导出格式' },
     h('option', { value: 'image/png' }, 'PNG'), h('option', { value: 'image/jpeg' }, 'JPEG'));
   const paginate = h('input', { type: 'checkbox', class: 'export-paginate' });
+  const noMedia = h('input', { type: 'checkbox', class: 'export-no-media' });
   const save = h('button', { class: 'btn btn-primary', type: 'button', disabled: '' }, '确认导出');
   const options = h('div', { class: 'viewer-actions' },
     h('label', { class: 'export-option' }, '格式', format),
     h('label', { class: 'export-option' }, paginate, ' 分页（长图切块）'),
+    h('label', {
+      class: 'export-option',
+      title: '隐藏帖子配图、外链卡与文章封面，保留文字、头像和二维码',
+    }, noMedia, ' 无图模式'),
     h('button', { class: 'btn btn-ghost', type: 'button', onClick: close }, '取消'), save, diagnostics);
-  format.disabled = paginate.disabled = true;
+  format.disabled = paginate.disabled = noMedia.disabled = true;
   show(h('div', { class: 'viewer-bar' }, h('span', { class: 'viewer-counter' }, '导出预览'), closeButton),
     h('div', { class: 'viewer-stage' }, status, zoom), options);
 
   let snapshot;
   let preview;
+  let previewedNoMedia = null;
+  let objectUrl;
+  let previewAbort;
+  let previewGeneration = 0;
+  const clearPreview = () => {
+    preview = null;
+    previewedNoMedia = null;
+    previewAbort?.abort();
+    previewAbort = null;
+    image.removeAttribute('src');
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl);
+      objectUrl = null;
+    }
+  };
+  signal.addEventListener('abort', clearPreview, { once: true });
   const report = (op, error) => {
     if (signal.aborted) return;
     reportFailure(diagnostics, op, error, snapshot?.reference,
       error instanceof ExportSizeError ? error.message : '');
   };
-  const renderOptions = (operation) => ({ signal, mediaFetch: snapshot.mediaFetch, onMediaError: (error) => report(operation, error) });
+  const loadPreview = async () => {
+    if (!snapshot || signal.aborted) return;
+    const generation = ++previewGeneration;
+    previewAbort?.abort();
+    const controller = new AbortController();
+    previewAbort = controller;
+    const previewSignal = AbortSignal.any([signal, controller.signal]);
+    const requestedNoMedia = noMedia.checked;
+    controller.signal.addEventListener('abort', () => image.removeAttribute('src'), { once: true });
+    preview = null;
+    previewedNoMedia = null;
+    image.removeAttribute('src');
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl);
+      objectUrl = null;
+    }
+    zoom.hidden = true;
+    status.textContent = '正在生成预览…';
+    format.disabled = paginate.disabled = noMedia.disabled = save.disabled = true;
+    try {
+      const next = await renderPreview(snapshot.tweet, {
+        signal: previewSignal,
+        mediaFetch: snapshot.mediaFetch,
+        noMedia: requestedNoMedia,
+        onMediaError: (error) => {
+          if (!previewSignal.aborted) report('export-preview', error);
+        },
+      });
+      if (signal.aborted || controller.signal.aborted || generation !== previewGeneration) return;
+      const url = URL.createObjectURL(next.blob);
+      objectUrl = url;
+      image.src = url;
+      await image.decode();
+      if (signal.aborted || controller.signal.aborted || generation !== previewGeneration) return;
+      preview = next;
+      previewedNoMedia = requestedNoMedia;
+      status.textContent = next.firstPage ? '内容较长，预览仅显示第一页。请分页导出。' : '';
+      zoom.hidden = false;
+      paginate.checked = next.firstPage;
+      format.disabled = paginate.disabled = noMedia.disabled = save.disabled = false;
+    } catch (error) {
+      if (signal.aborted || controller.signal.aborted || generation !== previewGeneration) return;
+      preview = null;
+      previewedNoMedia = null;
+      image.removeAttribute('src');
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+        objectUrl = null;
+      }
+      status.textContent = '未能生成预览。';
+      report('export-preview', error);
+      format.disabled = paginate.disabled = noMedia.disabled = false;
+      save.disabled = true;
+    }
+  };
+  noMedia.addEventListener('change', () => { loadPreview(); });
   save.addEventListener('click', async () => {
-    if (save.disabled || save.getAttribute('aria-disabled') === 'true') return;
+    if (save.disabled || save.getAttribute('aria-disabled') === 'true' || !preview ||
+        previewedNoMedia !== noMedia.checked) return;
     save.setAttribute('aria-disabled', 'true');
     save.textContent = '生成中…';
+    format.disabled = paginate.disabled = noMedia.disabled = true;
     let operation = 'export-render';
     try {
       const output = format.value === 'image/png' && !paginate.checked && !preview.firstPage
         ? preview.blob
-        : await renderImage(snapshot.tweet, { ...renderOptions('export-render'), mime: format.value, paginate: paginate.checked });
+        : await renderImage(snapshot.tweet, {
+          signal,
+          mediaFetch: snapshot.mediaFetch,
+          noMedia: noMedia.checked,
+          onMediaError: (error) => report('export-render', error),
+          mime: format.value,
+          paginate: paginate.checked,
+        });
       signal.throwIfAborted();
       operation = 'export-save';
       const blobs = Array.isArray(output) ? output : [output];
@@ -100,6 +185,8 @@ export async function openExportDialog(getSnapshot, trigger, onClose) {
     } catch (error) {
       if (signal.aborted) return;
       report(operation, error);
+      format.disabled = paginate.disabled = noMedia.disabled = false;
+      save.disabled = false;
       save.removeAttribute('aria-disabled');
       save.textContent = '确认导出';
       save.focus({ preventScroll: true });
@@ -108,20 +195,7 @@ export async function openExportDialog(getSnapshot, trigger, onClose) {
   try {
     snapshot = await getSnapshot();
     if (signal.aborted) return;
-    preview = await renderPreview(snapshot.tweet, renderOptions('export-preview'));
-    if (signal.aborted) return;
-    const url = URL.createObjectURL(preview.blob);
-    signal.addEventListener('abort', () => {
-      image.removeAttribute('src');
-      URL.revokeObjectURL(url);
-    }, { once: true });
-    image.src = url;
-    await image.decode();
-    if (signal.aborted) return;
-    status.textContent = preview.firstPage ? '内容较长，预览仅显示第一页。请分页导出。' : '';
-    zoom.hidden = false;
-    paginate.checked = preview.firstPage;
-    format.disabled = paginate.disabled = save.disabled = false;
+    await loadPreview();
   } catch (error) {
     if (signal.aborted) return;
     status.textContent = '未能生成预览。';

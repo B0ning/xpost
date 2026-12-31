@@ -956,7 +956,11 @@ func writeCardImage(w http.ResponseWriter, r *http.Request, imageBytes []byte, m
 // cardView reads the thread-view switches from the query string. Both flags are
 // opt-out so the default card keeps the full thread.
 func cardView(r *http.Request) model.View {
-	return viewFromQuery(r.URL.Query())
+	query := r.URL.Query()
+	view := viewFromQuery(query)
+	flags := strings.ToLower(query.Get("flags"))
+	view.NoMedia = truthy(query.Get("noMedia")) || truthy(query.Get("n")) || strings.Contains(flags, "n")
+	return view
 }
 
 func viewFromQuery(query url.Values) model.View {
@@ -1319,6 +1323,7 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 		Standalone:    tweet.Standalone,
 		TelegramAlbum: policy.telegramAlbum(),
 		NoFold:        policy.noFold(),
+		NoMedia:       view.NoMedia,
 	})
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {

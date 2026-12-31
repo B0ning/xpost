@@ -501,7 +501,7 @@ blockquote { margin: 0; }
 .export-option:hover { background: var(--surface-3); }
 .export-format { border: none; background: transparent; color: var(--text); font-size: 13px; }
 .export-format option { color: var(--text); background: var(--surface-2); }
-.export-paginate { accent-color: var(--primary); }
+.export-paginate, .export-no-media { accent-color: var(--primary); }
 
 .viewer-overlay.zoomed[open] { display: block; padding: 0; }
 .viewer-overlay.zoomed .viewer-bar { position: sticky; top: 0; z-index: 2; padding: 8px 12px; background: rgba(10, 10, 11, 0.90); backdrop-filter: blur(10px); }

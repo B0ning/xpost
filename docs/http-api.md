@@ -116,14 +116,14 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 
 查询参数：
 
-- 线程视图：`f`/`noFather`、`s`/`noSon`、`t`/`translationOnly`、`flags=fst`（与 `/api/tweet` 一致）。
+- 线程视图：`f`/`noFather`、`s`/`noSon`、`t`/`translationOnly`（与 `/api/tweet` 一致），以及卡片专用 `n`/`noMedia`（无图模式）；也支持 `flags=fstn`。无图模式不下载或绘制帖子配图、外链卡封面与文章封面，保留文字、投票、外链/文章信息、头像和二维码。
 - `cover=1`：返回顶部封面（裁剪顶部 1080×566 区域并底部渐隐）；生成失败时回退完整卡片。
 - `telegram=album`：Telegram 折叠回复专用卡；`noFold=1` 选择 `telegram=album&noFold=1` 变体。Telegram 卡片（折叠/无折叠）与网页/OG 默认卡分开缓存。
 - `panel=link`：返回链接面板卡，不解析截图/文章；`root=<id>` 可选且只能一个数字 ID（仅作缓存线索，不会因此抓取 root）；`panel=link` 不允许带 `cover` 参数，否则 `400 INVALID_CARD_OPTIONS`；`root` 非法返回 `400 INVALID_ROOT`。
 
 行为：
 
-- 缓存键为 `id` + 线程 flags + 卡片策略（web / `#tg` / `#tg-nofold` / `#link-panel`）。
+- 缓存键为 `id` + 视图 flags（含 `n`）+ 卡片策略（web / `#tg` / `#tg-nofold` / `#link-panel`）。
 - 服务端兜底卡片为 1080px 宽、动态高度 ≤6000px；超过高度或 PNG 体积上限（1,500,000 字节）时整体缩放，不裁切/不补边。纯图片帖（无父帖/引用/附加块且媒体总数 ≤3）按原顺序等比横排原图；独立帖媒体总数 >3（照片/视频/GIF 混合，无论有无正文/投票/文章/外链卡/社区笔记/敏感标记）时卡片不画媒体，只按类型提示查看折叠回复或原帖；含父帖/引用的多图不在卡片重复展示。`telegram=album` 折叠卡与网页/OG 卡分别应用无重复规则。
 - 同键单飞渲染；渲染任务从首个调用者取消中分离（`context.WithoutCancel`）但有 `CARD_TIMEOUT_MS`（默认 25s）总预算；首次调用取消时后台任务仍会清理并释放。单飞等待者也受自身 25s 预算限制。
 - 服务端 Canvas 最多 2 路并发（槽位等待同样受请求预算限制）；渲染失败写 5 分钟短期冷却（最多 500 条），避免重复慢失败（`linkPanel` 不写冷却）。

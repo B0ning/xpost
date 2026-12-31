@@ -71,7 +71,7 @@
 - 主机：`x.com`、`www.x.com`、`mobile.x.com`、`twitter.com`、`www.twitter.com`、`mobile.twitter.com`（大小写不敏感；端口必须为空或 443；拒绝 userinfo/query 中的无关目标）。是否允许 `fxtwitter`/`vxtwitter` 等镜像域名由 Owner 后续确认；本版不纳入。
 - 路径：`/<user>/status/<digits>`、`/i/status/<digits>`、`/i/article/<digits>`（仅保留现有 `Resolve` 可解析路径）；剥离 `?s=20` 等 tracking 参数用于内部解析，但来源链接保留用户原文/规范链接以现有 `sourceLink` 逻辑为准。
 - 数量：**恰好 1 个受支持 X 链接**才解析；0 个、多个、仅不支持域均按不支持目标固定错误。相同链接重复出现按多个还是去重？建议按规范化 URL 去重后仍为 1 个才解析；不同链接直接拒绝。
-- 解析结果：status 直接复用现有 `deliver`/`deliveryTarget`；article 复用现有 `Resolve`/article 流程；默认视图（含现有推文翻译），不解析触发消息里的 `-f/-s/-t/-p/-r`（回复触发不带 flags；如需 flags 另设计）。
+- 解析结果：status 直接复用现有 `deliver`/`deliveryTarget`；article 复用现有 `Resolve`/article 流程；默认视图（含现有推文翻译），不解析触发消息里的 `-f/-s/-t/-n/-p/-r`（回复触发不带 flags；如需 flags 另设计）。
 - 受支持链接解析失败（404/超时/上游失败）：走现有 `failure`/`deliver` 错误（带 trace 便于诊断），与“目标不受支持”的固定错误区分。
 
 ### 4.3 转发/频道/机器人/服务消息

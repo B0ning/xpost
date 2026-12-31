@@ -1544,6 +1544,83 @@ func TestCardFetchesLinkThumbnailFromOwnSlot(t *testing.T) {
 	}
 }
 
+func TestNoMediaOmitsContentImagesAndKeepsHints(t *testing.T) {
+	var mu sync.Mutex
+	requests := map[string]int{}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		requests[req.URL.Path]++
+		mu.Unlock()
+		w.Header().Set("content-type", "image/png")
+		_ = png.Encode(w, image.NewRGBA(image.Rect(0, 0, 480, 320)))
+	}))
+	defer server.Close()
+	medium, semibold := fontPaths(t)
+	r := New(Config{
+		FontFile: medium, SemiboldFile: semibold,
+		Client: testutil.MediaClient(server, testutil.MediaHost), AllowedHosts: map[string]struct{}{testutil.MediaHost: {}},
+	})
+	if err := r.Ready(); err != nil {
+		t.Skipf("font asset not available: %v", err)
+	}
+	url := testutil.MediaOrigin
+	tweet := &model.Tweet{
+		ID: "123", URL: "https://x.com/alice/status/123", Text: "Readable body", Standalone: true,
+		Author: model.Author{Name: "Alice", ScreenName: "alice", Avatar: url + "/avatar.png"},
+		Media: []model.Media{
+			{Type: "photo", URL: url + "/photo.png"},
+			{Type: "video", URL: url + "/video.mp4", Thumb: url + "/video.png"},
+		},
+		LinkCard: &model.LinkCard{
+			URL: "https://example.com/post", Domain: "example.com", Title: "Link title",
+			Description: "Link description", Image: url + "/link.png",
+		},
+		Article: &model.Article{
+			Title: "Article title", URL: "https://x.com/i/article/123", Cover: url + "/cover.png",
+			PreviewText: "Article preview",
+		},
+	}
+	full, err := r.RenderWithOptions(context.Background(), tweet, tweet.URL, RenderOptions{Standalone: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullConfig, err := png.DecodeConfig(bytes.NewReader(full))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	before := map[string]int{}
+	for _, path := range []string{"/photo.png", "/video.png", "/link.png", "/cover.png"} {
+		before[path] = requests[path]
+		if before[path] == 0 {
+			t.Fatalf("default render did not fetch %s: %v", path, requests)
+		}
+	}
+	mu.Unlock()
+	noMedia, err := r.RenderWithOptions(context.Background(), tweet, tweet.URL, RenderOptions{Standalone: true, NoMedia: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noMediaConfig, err := png.DecodeConfig(bytes.NewReader(noMedia))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noMediaConfig.Width != fullConfig.Width || noMediaConfig.Height >= fullConfig.Height {
+		t.Fatalf("no-media size = %dx%d, full = %dx%d", noMediaConfig.Width, noMediaConfig.Height, fullConfig.Width, fullConfig.Height)
+	}
+	mu.Lock()
+	for path, count := range before {
+		if requests[path] != count {
+			t.Fatalf("no-media render fetched %s: before=%d after=%d", path, count, requests[path])
+		}
+	}
+	mu.Unlock()
+	node := &cardNode{noMedia: true, omitted: 3, omittedMedia: mediaCounts{photos: 2, videos: 1}}
+	if got := node.mediaHint(); got != "无图模式：已省略 2 张图片、1 个视频" {
+		t.Fatalf("no-media hint = %q", got)
+	}
+}
+
 func rgbaEqual(c color.Color, want color.RGBA) bool {
 	r, g, b, a := c.RGBA()
 	return uint8(r>>8) == want.R && uint8(g>>8) == want.G &&

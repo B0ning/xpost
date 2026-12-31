@@ -94,6 +94,7 @@ Tweet 数据要求：
   - 卡片负责按渲染上下文与 25s 总预算抓取头像/媒体/封面，最多 4 并发；媒体失败只记 5 分钟冷却，不画空框。
 - 输出：PNG 超过 1,500,000 字节或高度超过 6000px 时整体缩放保留比例；卡片封面为顶部 1080×566 裁剪并底部渐隐；链接/文章面板有独立尺寸与缓存。
 - 浏览器导出为 1620px PNG/JPEG，沿用同一媒体横排规则；网页/OG 卡片由服务端 `/api/card/{id}` 渲染，不开放公开上传缓存写入。
+- 无图模式：浏览器导出预览提供“无图模式”开关并实时重绘；服务端卡片通过 `noMedia=1`（或 `n=1` / `flags` 含 `n`）选择。无图模式不下载或绘制主帖、父帖和引用帖的照片/视频/GIF、外链卡封面与文章封面，保留文字、投票、外链/文章文字面板、头像和二维码，并提示“无图模式：已省略 …”。
 
 ## 6. Telegram 规格
 
@@ -107,6 +108,7 @@ Tweet 数据要求：
 - Member 回复 @BOT：Bot 在群内时，群/超级群必须显式 @BOT（`mention`/`text_mention`/`bot_command` 实体按 UTF-16 offset/length 识别；bot username 由 `getMe` 缓存或 `TELEGRAM_BOT_USERNAME` 覆盖），私聊可省略 @；仅当被回复消息为同聊天纯文字且恰好一个受支持 X 链接（`x.com`/`twitter.com` 及 `www.`/`mobile.`，受支持 status/article 路径，剥离 tracking query）时复用现有解析+翻译+卡片流程。非 X/空文本/多链接/不支持域或路径/媒体或 caption/相册/转发/频道/匿名/服务消息/`external_reply`/机器人或机器人富文本目标统一发送固定错误 `暂不支持该消息。请回复一条包含单个 X 链接的纯文字消息，并 @我。`（禁用 link preview，无原文/链接/via/#trace）；拒绝路径不调用 Service/Upstream/Translator/Card/Cache、不写业务 trace，仅允许最小去重与传输日志；非回复 service update 忽略；群无 @BOT 回复忽略（触发消息自身含直接 X 链接/纯 ID 时保留既有直接解析）；不扩展 `channel_post`，机器人富文本消息不再进入评论重渲染/删除流程。
 - Telegram Guest Mode：当 Bot 不在群里时，通过 `guest_message` 接收非 secret 私聊/群/超级群的显式 @BOT 回复（content protection 群不产生 guest 事件）；Bot 无需入群。触发条件与 member 路径一致：触发消息显式 @BOT、被回复消息为同聊天纯文字且恰好一个受支持 X 链接（不含 flags/评论）；否则通过单次 `answerGuestQuery` 返回纯文本固定错误，不进入解析且不创建业务 trace。支持路径仅回答一次 `answerGuestQuery`（单个 `InlineQueryResultArticle` 纯文本占位，禁用预览、无临时键盘），随后用返回的 `inline_message_id` 复用现有 `deliver` 进度/Rich/卡片/翻译/失败 `#trace` 流程编辑同一条消息；任何 guest 路径都不向 guest `chat.id` 调用 `sendMessage`/`sendRichMessage`/`sendPhoto`，`answerGuestQuery` 失败/过期不重试、不二次 answer；guest 与 member 共享 `message:<chat.id>:<message_id>` 去重，重复 `guest_query_id` 只回答一次；拒绝路径不调用 Service/Upstream/Translator/Card/缓存/下载。启用前提：Bot 需绑定 active 且未封禁的 Fragment 用户名（fragment.com 获取/分配给 Bot，可能一次性费用）；未开启时替代方案为 inline 模式（任意聊天 `@bot <X链接>` 选结果，无需入群）或把 Bot 拉进群并关闭隐私模式/设为管理员后用 member 回复触发。`/api/health` 另暴露 `guestQueue` 与 `telegramGuest`，`/metrics` 暴露 `xpost_guest_queue_depth`。
 - 长评论：inline 上限 256 字符（超出返回「评论过长」提示并提示缩短后重发或改走私聊/转发/回复 `/fy` 翻译）；不再支持通过回复机器人富文本消息追加评论；直接消息链接后的文字仍作为评论。
+- 无图模式参数：链接或纯数字 ID 可加 `-n`（大小写不敏感，可与 `-f`/`-s`/`-t`/`-p`/`-r` 组合，如 `-fn`、`-nt`）；inline 与私聊解析均接受，result id/callback 保留 `n`，卡片 URL 带 `noMedia=1`，Rich 消息使用不含内容媒体的降级链；Guest 与回复触发按既有规则不解析 flags。
 - 进度阶段约 12% → 35% → 68%，最终写入结果（不再补写 90%）；进度与结果 footer 样式一致。
 
 ### Rich Message
