@@ -348,24 +348,29 @@ func (s *Service) enrichQuote(ctx context.Context, node, source *model.Tweet, pa
 }
 
 func (s *Service) translateQuoteTree(ctx context.Context, tweet *model.Tweet) bool {
-	complete := true
+	var wg sync.WaitGroup
+	var failed atomic.Bool
 	for cursor, depth := tweet.Quote, 1; cursor != nil && depth <= s.cfg.QuoteDepth; cursor, depth = cursor.Quote, depth+1 {
 		if s.cfg.Translator == nil || cursor.Tombstone || !translate.ShouldTranslate(cursor.Text, cursor.Lang) {
 			continue
 		}
-		textCtx := translate.WithUnit(ctx, translate.UnitQuote, depth)
-		text, err := s.cfg.Translator.Translate(textCtx, cursor.Text)
-		if err != nil {
-			cursor.TranslationFailed = true
-			complete = false
-			metrics.IncTranslateFailure(metrics.TranslateQuote, metrics.ReasonForError(ctx, err))
-			trace.Log(ctx, "translate", "quote failed depth=%d outcome=partial reason=%s", depth, parseOutcome(err))
-		} else {
-			cursor.Translation = text
-			trace.Log(ctx, "translate", "quote ok depth=%d outcome=ok", depth)
-		}
+		node, quoteDepth := cursor, depth
+		wg.Go(func() {
+			textCtx := translate.WithUnit(ctx, translate.UnitQuote, quoteDepth)
+			text, err := s.cfg.Translator.Translate(textCtx, node.Text)
+			if err != nil {
+				node.TranslationFailed = true
+				failed.Store(true)
+				metrics.IncTranslateFailure(metrics.TranslateQuote, metrics.ReasonForError(ctx, err))
+				trace.Log(ctx, "translate", "quote failed depth=%d outcome=partial reason=%s", quoteDepth, parseOutcome(err))
+				return
+			}
+			node.Translation = text
+			trace.Log(ctx, "translate", "quote ok depth=%d outcome=ok", quoteDepth)
+		})
 	}
-	return complete
+	wg.Wait()
+	return !failed.Load()
 }
 
 func traceThread(ctx context.Context, tweet *model.Tweet, view threadView, partial bool, task uint64) {

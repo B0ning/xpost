@@ -959,7 +959,7 @@ func (h *Handler) deliverMessageQuery(ctx context.Context, chatID, replyTo, quer
 		ctx = h.cfg.Traces.ToContext(ctx, h.cfg.Traces.Start())
 	}
 	placeholder, err := h.sendRich(ctx, chatID, replyTo,
-		progressHTML(styleFor(id), 0.12, linkOnly(query), trace.ID(ctx)))
+		waitingHTML(linkOnly(query), trace.ID(ctx)))
 	if err != nil {
 		return h.sendDirectRich(ctx, chatID, replyTo, input.Kind, id, comment, queryFlagsView(flags))
 	}
@@ -1575,24 +1575,7 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 	// frame (within progressInterval). Do not send a separate
 	// editMessageReplyMarkup first: two concurrent edits race on Telegram and
 	// can restore the placeholder after the result has already been rendered.
-	style := styleFor(target.id)
 	runner := newQuietRunner(ctx)
-	if !target.quiet {
-		if target.inlineMessageID != "" {
-			inlineID := target.inlineMessageID
-			runner = h.newProgress(ctx, style, linkOnly(target.link), traceID, func(value string) error {
-				return session.progress(ctx, func(editCtx context.Context) error {
-					return h.editInlineRich(editCtx, inlineID, value)
-				})
-			})
-		} else {
-			runner = h.newProgress(ctx, style, linkOnly(target.link), traceID, func(value string) error {
-				return session.progress(ctx, func(editCtx context.Context) error {
-					return h.editChatRich(editCtx, target.chatID, target.messageID, value)
-				})
-			})
-		}
-	}
 	defer runner.stop()
 
 	id := target.id
@@ -3021,7 +3004,7 @@ func (r *progressRunner) loop() {
 			}
 			if target > r.shown {
 				trace.Log(r.ctx, "progress", "ratio=%.2f", target)
-				_ = r.edit(progressHTML(r.style, target, r.link, r.traceID))
+				_ = r.edit(waitingHTML(r.link, r.traceID))
 				r.shown = target
 			}
 			timer.Reset(progressInterval)

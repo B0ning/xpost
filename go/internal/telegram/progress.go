@@ -59,6 +59,13 @@ func progressHTML(style progressStyle, ratio float64, link, traceID string) stri
 	return out.String()
 }
 
+// waitingHTML renders the lightweight in-progress placeholder without the old
+// ASCII progress bar. The fixed A2 placeholder card stays visible for inline
+// messages until the final card replaces it.
+func waitingHTML(link, traceID string) string {
+	return "<p>正在解析…</p>" + progressFooter(link, traceID)
+}
+
 // placeholderHTML renders the media-free placeholder shown before any progress
 // frame. Telegram rejects remote media inside inline rich messages, so the A2
 // card is only a thumbnail in the inline result list. The sent message carries

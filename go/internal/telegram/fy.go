@@ -306,7 +306,7 @@ func (h *Handler) answerTextTranslateInline(ctx context.Context, inline map[stri
 	inlineTrace := trace.ID(ctx)
 	hash := textTranslateHash(source)
 	h.bindTrace(ctx, inlineTarget{kind: "text", id: hash, trace: inlineTrace, actor: updateActorKey(inline)})
-	message := progressHTML(styleFor(hash), 0.12, "", inlineTrace)
+	message := waitingHTML("", inlineTrace)
 	result := map[string]any{
 		"type":                  "article",
 		"id":                    textTranslateResultID(inlineTrace, hash),
@@ -376,11 +376,7 @@ func (h *Handler) handleChosenTextTranslate(ctx context.Context, chosen map[stri
 		return err
 	}
 
-	runner := h.newProgress(ctx, styleFor(target.id), "", traceID, func(value string) error {
-		editCtx, cancel := context.WithTimeout(ctx, progressEditTimeout)
-		defer cancel()
-		return h.editInlineRich(editCtx, inlineMessageID, value)
-	})
+	runner := newQuietRunner(ctx)
 	runner.set(0.5)
 	trace.Log(ctx, "fy", "translate started runes=%d", len([]rune(target.textSource)))
 	translated, translateErr := func() (string, error) {
@@ -763,9 +759,7 @@ func (h *Handler) handleMessageTranslate(ctx context.Context, chatID, replyTo, u
 		logging.Warn(ctx, "text translate rate limited", "lane", "chat", "reason", "rate_limited")
 		return h.sendTextTranslateNotice(ctx, chatID, replyTo, textTranslateFailureText(textTranslateRateLimited, traceID))
 	}
-	hash := textTranslateHash(source)
-	style := styleFor(hash)
-	placeholder, err := h.sendRich(ctx, chatID, replyTo, progressHTML(style, 0.12, "", traceID))
+	placeholder, err := h.sendRich(ctx, chatID, replyTo, waitingHTML("", traceID))
 	placeholderID := text(placeholder["message_id"])
 	if err == nil && placeholderID == "" {
 		trace.Log(ctx, "fy", "chat placeholder outcome=unknown reason=missing_message_id")
@@ -787,11 +781,7 @@ func (h *Handler) handleMessageTranslate(ctx context.Context, chatID, replyTo, u
 			return errTelegramMessageIDMissing
 		}
 	}
-	runner := h.newProgress(ctx, style, "", traceID, func(value string) error {
-		editCtx, cancel := context.WithTimeout(ctx, progressEditTimeout)
-		defer cancel()
-		return h.editChatRich(editCtx, chatID, placeholderID, value)
-	})
+	runner := newQuietRunner(ctx)
 	runner.set(0.5)
 	trace.Log(ctx, "fy", "chat translate started runes=%d", len([]rune(source)))
 	translated, translateErr := func() (string, error) {

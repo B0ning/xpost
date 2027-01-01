@@ -225,8 +225,8 @@ func TestPrivateTextAndCaptionAutoTranslate(t *testing.T) {
 			if reply := objectOf(sends[0].payload["reply_parameters"]); reply["message_id"] != triggerID {
 				t.Fatalf("placeholder reply target = %#v, want %q", sends[0].payload["reply_parameters"], triggerID)
 			}
-			if !strings.Contains(richHTML(sends[0].payload), "] 12%</p>") {
-				t.Fatalf("placeholder is not a 12%% progress bar: %q", richHTML(sends[0].payload))
+			if !strings.Contains(richHTML(sends[0].payload), "<p>正在解析…</p>") {
+				t.Fatalf("placeholder is not a lightweight waiting state: %q", richHTML(sends[0].payload))
 			}
 			sources := env.translatorProvider.sourceSnapshot()
 			if len(sources) != 1 || sources[0] != tc.source {
