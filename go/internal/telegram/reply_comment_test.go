@@ -162,7 +162,7 @@ func TestFailureNamesLinkAndTrace(t *testing.T) {
 	if !strings.Contains(text, "<p>❌ 推文不存在或暂时不可见</p>") {
 		t.Fatalf("reason missing: %q", text)
 	}
-	if !strings.Contains(text, `<footer>via: <a href="https://x.com/u/status/123">https://x.com/u/status/123</a>`) {
+	if !strings.Contains(text, `<footer><a href="https://x.com/u/status/123">https://x.com/u/status/123</a>`) {
 		t.Fatalf("link missing or not in footer: %q", text)
 	}
 	if !strings.Contains(text, "<br/>#"+id) {

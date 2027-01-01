@@ -148,7 +148,7 @@ func buildMessage(tweet *model.Tweet, options Options) string {
 		}
 	}
 	if source := sourceURL(tweet); source != "" {
-		out.WriteString(`<footer>via: <a href="` + html.EscapeString(source) + `">` + html.EscapeString(source) + `</a>`)
+		out.WriteString(`<footer><a href="` + html.EscapeString(source) + `">` + html.EscapeString(source) + `</a>`)
 		if trace := strings.TrimSpace(options.TraceID); trace != "" {
 			// Same block, second line: one id the user can quote back to us.
 			out.WriteString(`<br/>#` + html.EscapeString(trace))
@@ -2018,7 +2018,7 @@ func articleFooterHTML(tweet *model.Tweet, traceID string) string {
 	}
 	escaped := html.EscapeString(source)
 	var out strings.Builder
-	out.WriteString(`<a name="via"></a><footer id="via">via: <a href="` + escaped + `">` + escaped + `</a>`)
+	out.WriteString(`<a name="via"></a><footer id="via"><a href="` + escaped + `">` + escaped + `</a>`)
 	if trace := strings.TrimSpace(traceID); trace != "" {
 		out.WriteString(`<br/>#` + html.EscapeString(trace))
 	}

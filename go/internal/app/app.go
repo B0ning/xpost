@@ -926,7 +926,7 @@ func (s *server) cardGet(w http.ResponseWriter, r *http.Request) {
 	}
 	imageBytes, mediaType, noStore := entry.image, entry.mediaType, entry.noStore
 	if policy != linkPanel && query.Get("cover") == "1" {
-		coverRelease, coverOK := s.cardFair.acquire(cardClient(ctx))
+		coverRelease, coverOK := s.cardFair.acquire(cardFairKey(ctx, policy))
 		if !coverOK {
 			writeError(w, http.StatusServiceUnavailable, "BUSY", "媒体队列已满，请稍后重试")
 			return
@@ -1021,7 +1021,7 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 			return nil, waitCtx.Err()
 		}
 	}
-	fairRelease, fairOK := s.cardFair.acquire(cardClient(parent))
+	fairRelease, fairOK := s.cardFair.acquire(cardFairKey(parent, policy))
 	if !fairOK {
 		s.cardMu.Unlock()
 		return nil, errCardBusy

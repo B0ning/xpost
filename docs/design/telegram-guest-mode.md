@@ -70,7 +70,7 @@
 
 > `暂不支持该消息。请回复一条包含单个 X 链接的纯文字消息，并 @我。`
 
-- 固定错误通过 **`answerGuestQuery` 的纯文本 `InlineQueryResultArticle`** 返回（`input_message_content.message_text`，`link_preview_options.is_disabled=true`），不包含原文、链接、via、`#trace`；不 `sendMessage`/`sendRichMessage`/`sendPhoto` 到 guest `chat.id`。
+- 固定错误通过 **`answerGuestQuery` 的纯文本 `InlineQueryResultArticle`** 返回（`input_message_content.message_text`，`link_preview_options.is_disabled=true`），不包含原文、链接、`#trace`；不 `sendMessage`/`sendRichMessage`/`sendPhoto` 到 guest `chat.id`。
 - 每个有效 `guest_query_id` 只尝试一次 `answerGuestQuery`；拒绝路径不创建业务 trace、不写 trace 事件；不调用 `Service`/`Upstream`/`Translator`/`Card`/缓存/下载媒体。允许最小去重、队列/更新计数、传输层 Bot API 审计日志（见 §5）。
 - `from.is_bot` 为 true、`guest_query_id` 为空、重复 update/已处理触发：忽略，不产生任何 guest answer。
 
@@ -122,7 +122,7 @@ sequenceDiagram
   - inline 进度：`telegram.go:1190-1203`（`editInlineRich`）；
   - 最终 Rich：`telegram.go:1063-1070`、`:1663-1669`（`editMessageText` + `rich_message` + `inline_message_id` + 空 `reply_markup`）；
   - 照片/卡片：`telegram.go:1671-1681`（`editMessageMedia` + `inline_message_id`；Bot API 对 inline 编辑允许已上传文件或 URL，禁止新上传，真实 smoke 覆盖卡片/相册）；
-  - 失败：`telegram.go:1760-1785`（`failure` 走 `editInlineRich`，带现有源链接/via 与 `#trace` 规则）；
+  - 失败：`telegram.go:1760-1785`（`failure` 走 `editInlineRich`，带现有源链接与 `#trace` 规则）；
   - 解析/翻译/上游/卡片完全复用 `Service`/`deliver`，最终 X Rich 样式与 inline 完全一致。
 - `deliver` 的 `inlineMessageID` 分支会带空 `reply_markup`（`editInlineRich`/`editPhoto`），guest 无临时键盘，空 markup 无害；不单独调用 `editMessageReplyMarkup`（沿用 `telegram.go:1186-1200` 的并发编辑约束）。
 - **guest 禁止 chat-id 发送**：`deliver` 的所有调用目标必须只有 `inlineMessageID`；不得调用 `deliverMessageQuery`（它会 `sendRich` 到 `chatID`，`telegram.go:780-830`）、`sendMessage`/`sendRichMessage`/`sendPhoto` 到 guest `chat.id`。即使 `deliver` 最终失败，也只能编辑已存在的 inline 消息，不可向 `guest chat.id` 补发。
@@ -184,7 +184,7 @@ fake 需扩展 `telegram_test.go:30-58`（或 `roundTripFake`）对 `answerGuest
 | --- | --- |
 | 路由/队列 | `updateKind` 识别 `guest_message`；`queueFor` 路由到独立 `guest` 队列；满队列 webhook 返回 503（`app.go:1617-1622`）；health/metrics 含 guest 队列深度；member 队列不被占用。 |
 | 触发成功 | 群/私聊 `guest_message` 显式 @BOT + 同聊天纯文本 `reply_to_message` 单个 status/article 链接 → `answerGuestQuery` 一次（单对象 `result`、纯文本最小安全占位 `message_text` + 禁用 preview、无 `chat_id`/无 rich 占位/无临时键盘）→ 用返回 `inline_message_id` 调 `editMessageText`/`editMessageMedia` 输出 Rich/卡片/相册/翻译；最终样式与 inline 一致，失败带 `#trace`。 |
-| 触发拒绝 | 无回复、直接 `@BOT <link>`、仅 @BOT、无 @BOT（含仅回复 bot guest 消息）、空文本/空白、0/2 链接、不支持域/路径、媒体/caption/caption_entities/相册/投票/位置/转发/频道/匿名 `sender_chat`/服务/`external_reply`/目标或触发 `via_bot`/`guest_bot_caller_*`/`rich_message` → 一次 guest answer 固定常量（无链接/via/#trace、禁用 preview）；`from.is_bot` 自身 update 则忽略；断言 `sendMessage`/`sendRichMessage`/`sendPhoto` 调用 0、Service/Upstream/Translator/Card/下载 0、无 trace store 新条目、无缓存写入。 |
+| 触发拒绝 | 无回复、直接 `@BOT <link>`、仅 @BOT、无 @BOT（含仅回复 bot guest 消息）、空文本/空白、0/2 链接、不支持域/路径、媒体/caption/caption_entities/相册/投票/位置/转发/频道/匿名 `sender_chat`/服务/`external_reply`/目标或触发 `via_bot`/`guest_bot_caller_*`/`rich_message` → 一次 guest answer 固定常量（无链接/#trace、禁用 preview）；`from.is_bot` 自身 update 则忽略；断言 `sendMessage`/`sendRichMessage`/`sendPhoto` 调用 0、Service/Upstream/Translator/Card/下载 0、无 trace store 新条目、无缓存写入。 |
 | 单次 answer/过期 | `answerGuestQuery` 400/超时/query 过期/无 `inline_message_id`：只调用 1 次，不重试、不二次 answer、不 fallback 到 `sendMessage`/`sendRichMessage`；仍无 guest chat 发送；更新重试由 `update_id` 去重。 |
 | `deliver` inline 复用 | 目标只有 `inlineMessageID`；`editInlineRich`/`editPhoto` 接收 `inline_message_id` 且带空 `reply_markup`；占位后用现有进度/最终/失败降级；不调用 `deliverMessageQuery`、不调用 `sendMessage` 到 guest `chat.id`。 |
 | 共享去重 | guest 先到/member 先到两种顺序均只响应一次；同一 `update_id`/`guest_query_id` 重复抑制；媒体组/重复 fixture 不重复 answer。 |

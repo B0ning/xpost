@@ -1266,7 +1266,7 @@ func (h *Handler) editRichForSession(ctx context.Context, session *deliverySessi
 // reassertHTML inserts one invisible word joiner at the start of the message
 // footer so Telegram sees a distinct edit instead of answering "message is not
 // modified". It leaves every media and card URL untouched, so Telegram does
-// not refetch images, and the marker sits before the "via:" line instead of
+// not refetch images, and the marker sits before the footer source-link line instead of
 // beside the trace id so copied trace codes stay clean. Messages without a
 // footer are left unchanged.
 func reassertHTML(html string) string {
@@ -2324,7 +2324,7 @@ func failureText(ctx context.Context, target deliveryTarget, message string) str
 		out.WriteString("<footer>")
 	}
 	if link != "" {
-		out.WriteString(`via: <a href="`)
+		out.WriteString(`<a href="`)
 		out.WriteString(html.EscapeString(link))
 		out.WriteString(`">`)
 		out.WriteString(html.EscapeString(link))

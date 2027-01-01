@@ -88,7 +88,7 @@
 > `暂不支持该消息。请回复一条包含单个 X 链接的纯文字消息，并 @我。`
 
 - 固定错误只使用上述单一常量；不为私聊另设文案，不因省略 @BOT 改变文案。
-- 不包含用户原文、链接、媒体信息、via 或 `#trace`；通过 `sendMessage` 回复触发消息，`link_preview_options.is_disabled=true`（现有 `sendMessageMode` 已禁用预览，`telegram.go:1727-1740`）。
+- 不包含用户原文、链接、媒体信息或 `#trace`；通过 `sendMessage` 回复触发消息，`link_preview_options.is_disabled=true`（现有 `sendMessageMode` 已禁用预览，`telegram.go:1727-1740`）。
 - 固定错误只发送一次；同 update/message 重试靠最小去重抑制（允许）；媒体组只回一次。
 - 受支持链接解析失败仍用现有失败消息（含链接/trace），不属于固定错误。
 

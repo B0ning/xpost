@@ -484,7 +484,7 @@ func TestReplyTriggerParsesStatusAndTranslation(t *testing.T) {
 		t.Fatalf("placeholder reply target = %#v", placeholder["reply_parameters"])
 	}
 	placeholderHTML := richHTML(placeholder)
-	if !strings.Contains(placeholderHTML, `via: <a href="https://www.x.com/alice/status/123456">`) ||
+	if !strings.Contains(placeholderHTML, `<a href="https://www.x.com/alice/status/123456">`) ||
 		strings.Contains(placeholderHTML, "?s=20") {
 		t.Fatalf("placeholder footer did not strip tracking query: %q", placeholderHTML)
 	}
@@ -496,7 +496,7 @@ func TestReplyTriggerParsesStatusAndTranslation(t *testing.T) {
 	if !strings.Contains(finalHTML, "hello world") || !strings.Contains(finalHTML, "你好，世界") {
 		t.Fatalf("final rich message missing original/translation: %q", finalHTML)
 	}
-	if !strings.Contains(finalHTML, `via: <a href="https://x.com/alice/status/123456">`) {
+	if !strings.Contains(finalHTML, `<a href="https://x.com/alice/status/123456">`) {
 		t.Fatalf("final footer lost source link: %q", finalHTML)
 	}
 	if env.upstreamHits.Load() == 0 || env.translatorProvider.calls.Load() == 0 {

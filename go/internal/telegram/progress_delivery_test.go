@@ -205,7 +205,7 @@ func TestReassertHTMLMarksFooterWithoutChangingMediaURLs(t *testing.T) {
 	const marker = "\u2060"
 	const card = `<figure><img src="https://x.test/api/card/123?telegram=album&amp;noFold=1"/></figure>`
 	const doc = card +
-		`<p>final</p><footer>via: <a href="https://x.com/a/status/1">https://x.com/a/status/1</a><br/>#ABCD1234</footer>`
+		`<p>final</p><footer><a href="https://x.com/a/status/1">https://x.com/a/status/1</a><br/>#ABCD1234</footer>`
 	got := reassertHTML(doc)
 	if got != strings.Replace(doc, "<footer>", "<footer>"+marker, 1) {
 		t.Fatalf("reassertHTML = %q, want marker only at footer start", got)
@@ -222,7 +222,7 @@ func TestReassertHTMLMarksFooterWithoutChangingMediaURLs(t *testing.T) {
 	if markerAt, footerAt := strings.Index(got, marker), strings.Index(got, "<footer>"); markerAt != footerAt+len("<footer>") {
 		t.Fatalf("reassert marker is not at the start of the footer: %q", got)
 	}
-	if strings.Contains(got, marker+"#ABCD1234") || strings.Contains(got, marker+"<a") || strings.Contains(got, "<a href=\"https://x.com/a/status/1\">"+marker) {
+	if strings.Contains(got, marker+"#ABCD1234") || strings.Contains(got, "<a href=\"https://x.com/a/status/1\">"+marker) {
 		t.Fatalf("reassert marker polluted copyable link or trace text: %q", got)
 	}
 	if again := reassertHTML(got); again != got {
@@ -232,7 +232,7 @@ func TestReassertHTMLMarksFooterWithoutChangingMediaURLs(t *testing.T) {
 		t.Fatalf("reassert marker count = %d: %q", strings.Count(got, marker), got)
 	}
 
-	const article = `<h2>T</h2><a name="via"></a><footer id="via">via: <a href="https://x.test/a">https://x.test/a</a><br/>#TRACE123</footer><details><summary>x</summary>y</details>`
+	const article = `<h2>T</h2><a name="via"></a><footer id="via"><a href="https://x.test/a">https://x.test/a</a><br/>#TRACE123</footer><details><summary>x</summary>y</details>`
 	gotArticle := reassertHTML(article)
 	if gotArticle != strings.Replace(article, `<footer id="via">`, `<footer id="via">`+marker, 1) {
 		t.Fatalf("article reassertHTML = %q", gotArticle)
