@@ -206,7 +206,7 @@ func TestTextTranslateInlinePlaceholderAndSyntax(t *testing.T) {
 	}
 	content := objectOf(candidate["input_message_content"])
 	placeholder := text(objectOf(content["rich_message"])["html"])
-	if !strings.Contains(placeholder, "] 12%</p>") || strings.Contains(placeholder, "Hello world") ||
+	if !strings.Contains(placeholder, "<p>正在解析…</p>") || strings.Contains(placeholder, "Hello world") ||
 		strings.Contains(placeholder, "/api/card") || strings.Contains(placeholder, "via:") {
 		t.Fatalf("invalid fy placeholder: %q", placeholder)
 	}

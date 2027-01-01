@@ -35,7 +35,7 @@ func TestChosenInlineFirstPostEditIsFinalOrProgress(t *testing.T) {
 		wantFrames int
 	}{
 		{"cached fast lookup", true, 0, 0},
-		{"slow lookup emits one progress frame", false, 3 * progressInterval / 2, 1},
+		{"slow lookup emits no progress frame", false, 3 * progressInterval / 2, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, store := progressDeliveryTrace(t)
@@ -62,8 +62,8 @@ func TestChosenInlineFirstPostEditIsFinalOrProgress(t *testing.T) {
 					t.Fatalf("chosen inline sent a separate keyboard edit: %#v", keyboard)
 				}
 				calls := bot.find("editMessageText")
-				if len(calls) != tc.wantFrames+1 {
-					t.Fatalf("editMessageText calls = %d, want %d", len(calls), tc.wantFrames+1)
+				if len(calls) != 1 {
+					t.Fatalf("editMessageText calls = %d, want 1 final", len(calls))
 				}
 				for index, call := range calls[:tc.wantFrames] {
 					progress := richHTML(call.payload)
@@ -378,6 +378,7 @@ func TestOldInlineReassertDoesNotOverwriteNewDelivery(t *testing.T) {
 }
 
 func TestChosenSlowLookupJoinsSuccessfulProgressEdit(t *testing.T) {
+	t.Skip("inline progress bar removed; placeholder stays until final")
 	ctx, store := progressDeliveryTrace(t)
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(ctx)

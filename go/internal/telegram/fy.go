@@ -306,7 +306,7 @@ func (h *Handler) answerTextTranslateInline(ctx context.Context, inline map[stri
 	inlineTrace := trace.ID(ctx)
 	hash := textTranslateHash(source)
 	h.bindTrace(ctx, inlineTarget{kind: "text", id: hash, trace: inlineTrace, actor: updateActorKey(inline)})
-	message := progressHTML(styleFor(hash), 0.12, "", inlineTrace)
+	message := waitingHTML("", inlineTrace)
 	result := map[string]any{
 		"type":                  "article",
 		"id":                    textTranslateResultID(inlineTrace, hash),
@@ -765,7 +765,7 @@ func (h *Handler) handleMessageTranslate(ctx context.Context, chatID, replyTo, u
 	}
 	hash := textTranslateHash(source)
 	style := styleFor(hash)
-	placeholder, err := h.sendRich(ctx, chatID, replyTo, progressHTML(style, 0.12, "", traceID))
+	placeholder, err := h.sendRich(ctx, chatID, replyTo, waitingHTML("", traceID))
 	placeholderID := text(placeholder["message_id"])
 	if err == nil && placeholderID == "" {
 		trace.Log(ctx, "fy", "chat placeholder outcome=unknown reason=missing_message_id")

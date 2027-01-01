@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 统一移除 Telegram 旧 ASCII 进度条过渡：inline、私聊和文本翻译只保留轻量等待占位，解析完成后直接替换为最终卡片；inline 已上传的 A2 占位卡在最终卡出现前保持可见，不再被进度条动画覆盖。
 - 修复 Telegram inline 菜单不弹起：首次解析时将 A2 占位图上传到 Telegram 一次并缓存 `file_id`，inline rich message 用 `tg://photo?id=placeholder` 引用该固定图并保留“正在解析”+ footer；选中后同一消息进入进度过渡并替换为最终卡片，上传失败自动回退无图占位。
 - 略微加粗并提亮 Telegram 卡片与网页导出卡的帖子数据分隔线（1080 卡片 1.5px / 540 导出 0.75px，颜色 #4A5058）。
 - 修复 Telegram 快速预览卡与正式导出卡并发获取时正式卡被 per-IP 公平额度以 `503 BUSY` 拒绝、导致最终消息丢失导出卡的问题；Telegram footer 移除 `via:` 文本前缀，保留可点击的原帖链接与 `#trace` 追踪码。
