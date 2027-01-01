@@ -1066,8 +1066,8 @@ func TestProgressWorkerStagesOnlyWhileWaiting(t *testing.T) {
 		time.Sleep(progressInterval + time.Second)
 		runner.stop()
 
-		if len(edits) != 2 || !strings.Contains(edits[0], "35%") || !strings.Contains(edits[1], "68%") {
-			t.Fatalf("progress edits = %#v, want 35%% then 68%%", edits)
+		if len(edits) != 2 || !strings.Contains(edits[0], "正在解析") || !strings.Contains(edits[1], "正在解析") || strings.Contains(edits[0], "%") {
+			t.Fatalf("progress edits = %#v, want waiting placeholders without a percentage", edits)
 		}
 		for _, edit := range edits {
 			if !strings.Contains(edit, `<footer><a href="https://x.com/alice/status/1">https://x.com/alice/status/1</a><br/>#ABCDEFGH</footer>`) {

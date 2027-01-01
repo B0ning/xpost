@@ -194,6 +194,9 @@ func botClassification(method string, payload map[string]any) (action, kind stri
 	if strings.HasPrefix(doc, "<p>❌ ") {
 		return action, "failure", 0
 	}
+	if strings.HasPrefix(doc, "<p>正在解析…</p>") {
+		return action, "placeholder", 0
+	}
 	if value, ok := botProgress(doc); ok {
 		if value == 12 {
 			return action, "placeholder", value

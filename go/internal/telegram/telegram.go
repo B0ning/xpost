@@ -3004,7 +3004,7 @@ func (r *progressRunner) loop() {
 			}
 			if target > r.shown {
 				trace.Log(r.ctx, "progress", "ratio=%.2f", target)
-				_ = r.edit(progressHTML(r.style, target, r.link, r.traceID))
+				_ = r.edit(waitingHTML(r.link, r.traceID))
 				r.shown = target
 			}
 			timer.Reset(progressInterval)
