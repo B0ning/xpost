@@ -136,8 +136,9 @@ type Handler struct {
 	botID       string
 	botFetched  bool
 
-	placeholderMu     sync.Mutex
-	placeholderFileID string
+	placeholderMu       sync.Mutex
+	placeholderFileID   string
+	placeholderFailedAt time.Time
 }
 
 type traceBinding struct {
@@ -2439,8 +2440,14 @@ func (h *Handler) placeholderMediaID(ctx context.Context) string {
 	if chatID == "" || len(h.cfg.PlaceholderPNG) == 0 {
 		return ""
 	}
-	result, err := h.uploadPlaceholder(ctx, chatID)
+	if !h.placeholderFailedAt.IsZero() && time.Since(h.placeholderFailedAt) < time.Minute {
+		return ""
+	}
+	uploadCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	result, err := h.uploadPlaceholder(uploadCtx, chatID)
 	if err != nil {
+		h.placeholderFailedAt = time.Now()
 		logging.Warn(ctx, "placeholder upload failed", "error_class", richErrorClass(err))
 		return ""
 	}
@@ -2449,10 +2456,13 @@ func (h *Handler) placeholderMediaID(ctx context.Context) string {
 			h.placeholderFileID = text(last["file_id"])
 		}
 	}
-	if messageID := text(result["message_id"]); messageID != "" {
-		if deleteErr := h.request(ctx, "deleteMessage", map[string]any{"chat_id": chatID, "message_id": messageID}); deleteErr != nil {
+	if messageID := botID(result["message_id"]); messageID != "" {
+		if deleteErr := h.request(uploadCtx, "deleteMessage", map[string]any{"chat_id": chatID, "message_id": messageID}); deleteErr != nil {
 			logging.Warn(ctx, "placeholder upload cleanup failed", "error_class", richErrorClass(deleteErr))
 		}
+	}
+	if h.placeholderFileID != "" {
+		h.placeholderFailedAt = time.Time{}
 	}
 	return h.placeholderFileID
 }
