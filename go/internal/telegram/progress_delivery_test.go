@@ -147,7 +147,7 @@ func TestChosenInlineFinalReassertsWithInvisibleFooterMarker(t *testing.T) {
 		if strings.Contains(second, "reassert=1") {
 			t.Fatalf("reassert changed a media URL: %q", second)
 		}
-		if !strings.Contains(html.UnescapeString(second), `src="/api/card/123456?telegram=album"`) {
+		if !strings.Contains(html.UnescapeString(second), `src="https://xpost.test/api/card/123456?telegram=album"`) {
 			t.Fatalf("second edit lost the formal card URL: %q", second)
 		}
 		if strings.Replace(second, marker, "", 1) != first {
@@ -501,7 +501,7 @@ func newProgressDeliveryHandler(bot *roundTripFake, store *trace.Store, lookup f
 	svc := service.New(service.Config{Upstream: upstream.New(upstream.Config{
 		FXBase: base, Timeout: 10 * progressInterval, HTTPClient: client,
 	})})
-	return New(Config{Token: "test-token", APIBase: "https://telegram.test", Client: &http.Client{Transport: bot}, Traces: store}, svc)
+	return New(Config{Token: "test-token", PublicBase: "https://xpost.test", APIBase: "https://telegram.test", Client: &http.Client{Transport: bot}, Traces: store}, svc)
 }
 
 func chooseProgressDelivery(t *testing.T, ctx context.Context, h *Handler, bot *roundTripFake) (map[string]any, string) {
@@ -519,7 +519,7 @@ func chooseProgressDelivery(t *testing.T, ctx context.Context, h *Handler, bot *
 	placeholder := richHTML(objectOf(result["input_message_content"]))
 	footer := htmlFooter(placeholder)
 	if _, progress := botProgress(placeholder); progress ||
-		!strings.Contains(placeholder, "<h2>XPost</h2><p>正在解析…</p>") ||
+		!strings.Contains(placeholder, `<figure><img src="https://xpost.test/api/card/placeholder"/></figure>`) ||
 		!strings.Contains(footer, progressDeliveryLink) || !strings.Contains(footer, "#"+trace.ID(ctx)) {
 		t.Fatalf("invalid inline placeholder: %q", placeholder)
 	}

@@ -287,6 +287,7 @@ func New(cfg Config) *server {
 	mux.HandleFunc("GET /metrics", s.metricsHandler)
 	mux.HandleFunc("GET /api/version", s.version)
 	mux.HandleFunc("GET /api/tweet", s.observeHTTP("tweet", "/api/tweet", s.admitParse(s.limitRead(s.tweet))))
+	mux.HandleFunc("GET /api/card/placeholder", s.observeHTTP("card", "/api/card/placeholder", s.placeholderCard))
 	mux.HandleFunc("GET /api/card/{id}", s.observeHTTP("card", "/api/card/{id}", s.cardGet))
 	mux.HandleFunc("GET /api/img", s.observeHTTP("image", "/api/img", s.image))
 	mux.HandleFunc("GET /api/img/{name}", s.observeHTTP("image", "/api/img/{name}", s.image))
@@ -883,6 +884,15 @@ func validID(id string) bool {
 		}
 	}
 	return true
+}
+
+func (s *server) placeholderCard(w http.ResponseWriter, r *http.Request) {
+	imageBytes, err := placeholderCardPNG()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "PLACEHOLDER_FAILED", "placeholder card unavailable")
+		return
+	}
+	writeCardImage(w, r, imageBytes, "image/png", false)
 }
 
 func (s *server) cardGet(w http.ResponseWriter, r *http.Request) {

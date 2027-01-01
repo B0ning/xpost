@@ -59,11 +59,21 @@ func progressHTML(style progressStyle, ratio float64, link, traceID string) stri
 	return out.String()
 }
 
-// placeholderHTML renders the lightweight card shown before any progress frame.
-// It carries no remote media and no percentage; the chosen message moves to the
-// progress animation in place before the final card replaces it.
-func placeholderHTML(link, traceID string) string {
-	return "<h2>XPost</h2><p>正在解析…</p>" + progressFooter(link, traceID)
+// placeholderHTML renders the lightweight skeleton card shown before any
+// progress frame. It carries no upstream post data and no percentage; the chosen
+// message moves to the progress animation in place before the final card
+// replaces it.
+func placeholderHTML(cardURL, link, traceID string) string {
+	var out strings.Builder
+	if cardURL != "" {
+		out.WriteString(`<figure><img src="`)
+		out.WriteString(html.EscapeString(cardURL))
+		out.WriteString(`"/></figure>`)
+	} else {
+		out.WriteString("<p>正在解析…</p>")
+	}
+	out.WriteString(progressFooter(link, traceID))
+	return out.String()
 }
 
 func progressFooter(link, traceID string) string {
