@@ -120,8 +120,8 @@ func TestTextTranslateInlineXQueriesBeatTranslation(t *testing.T) {
 			if match == nil || match[1] != tc.id || match[2] != tc.flags {
 				t.Fatalf("%q result id = %q, want id=%s flags=%s", tc.query, resultID, tc.id, tc.flags)
 			}
-			if _, ok := result["thumbnail_url"]; ok {
-				t.Fatalf("%q must not warm a quick export-card thumbnail: %#v", tc.query, result)
+			if result["thumbnail_url"] != "https://xpost.test/api/card/placeholder" {
+				t.Fatalf("%q must use the A2 placeholder thumbnail: %#v", tc.query, result)
 			}
 			if env.translatorProvider.calls.Load() != 0 || env.upstreamHits.Load() != 0 {
 				t.Fatalf("%q inline preview called upstream/translator: hits=%d translate=%d",
@@ -747,8 +747,8 @@ func TestInlineXTargetsKeepValidLinkAndFlags(t *testing.T) {
 			if button["url"] != tc.link {
 				t.Fatalf("%q button url = %#v, want %q", tc.query, button["url"], tc.link)
 			}
-			if _, hasThumb := result["thumbnail_url"]; hasThumb {
-				t.Fatalf("%q must not warm a quick export-card thumbnail: %#v", tc.query, result)
+			if result["thumbnail_url"] != "https://xpost.test/api/card/placeholder" {
+				t.Fatalf("%q must use the A2 placeholder thumbnail: %#v", tc.query, result)
 			}
 			if env.translatorProvider.calls.Load() != 0 || env.upstreamHits.Load() != 0 {
 				t.Fatalf("%q inline preview called upstream/translator: hits=%d translate=%d",

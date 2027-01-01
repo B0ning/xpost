@@ -280,11 +280,11 @@ func TestInlineResultAppearsImmediately(t *testing.T) {
 	}
 	richContent, _ := content["rich_message"].(map[string]any)
 	message, _ := richContent["html"].(string)
-	if !strings.HasPrefix(message, `<figure><img src="https://xpost.test/api/card/placeholder"/></figure>`) || strings.Contains(message, "%") {
-		t.Fatalf("inline placeholder lost its lightweight card: %q", message)
+	if !strings.HasPrefix(message, `<p>正在解析…</p>`) || strings.Contains(message, "<img") || strings.Contains(message, "%") {
+		t.Fatalf("inline placeholder must be media-free: %q", message)
 	}
-	if _, thumb := result["thumbnail_url"]; thumb {
-		t.Fatalf("inline result must not warm a quick export-card thumbnail: %#v", result)
+	if result["thumbnail_url"] != "https://xpost.test/api/card/placeholder" {
+		t.Fatalf("inline result lost its A2 placeholder thumbnail: %#v", result)
 	}
 	if !strings.Contains(message, `<footer><a href="https://x.com/alice/status/123456">https://x.com/alice/status/123456</a><br/>#`) ||
 		!strings.HasSuffix(message, "</footer>") {
@@ -435,15 +435,15 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 				t.Fatalf("results = %#v", payload["results"])
 			}
 			result := objectOf(results[0])
-			if _, ok := result["thumbnail_url"]; ok {
-				t.Fatalf("inline result must not warm a quick export-card thumbnail: %#v", result)
+			if result["thumbnail_url"] != "https://xpost.test/api/card/placeholder" {
+				t.Fatalf("inline result lost its A2 placeholder thumbnail: %#v", result)
 			}
 			if result["reply_markup"] == nil {
 				t.Fatal("inline result lost its temporary keyboard")
 			}
 			placeholder := richHTML(objectOf(result["input_message_content"]))
-			if !strings.Contains(placeholder, `<figure><img src="https://xpost.test/api/card/placeholder"/></figure>`) || strings.Contains(placeholder, "%") {
-				t.Fatalf("inline placeholder lost its lightweight card: %q", placeholder)
+			if !strings.Contains(placeholder, `<p>正在解析…</p>`) || strings.Contains(placeholder, "<img") || strings.Contains(placeholder, "%") {
+				t.Fatalf("inline placeholder must be media-free: %q", placeholder)
 			}
 
 			const inlineID = "im-thumb"
@@ -542,8 +542,8 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 			t.Fatal(err)
 		}
 		results, _ := rt.last("answerInlineQuery")["results"].([]any)
-		if len(results) != 1 || objectOf(results[0])["thumbnail_url"] != nil {
-			t.Fatalf("article inline result should not prewarm a status card: %#v", results)
+		if len(results) != 1 || objectOf(results[0])["thumbnail_url"] != "https://xpost.test/api/card/placeholder" {
+			t.Fatalf("article inline result lost its A2 placeholder thumbnail: %#v", results)
 		}
 		if objectOf(results[0])["reply_markup"] == nil {
 			t.Fatalf("article inline result lost its temporary keyboard: %#v", results[0])
@@ -586,8 +586,8 @@ func TestInlineNoMediaOmitsPostMediaAndPreviewImages(t *testing.T) {
 	if got := text(result["id"]); !strings.HasPrefix(got, "xpost-s123456-fn.") || !statusResultPattern.MatchString(got) {
 		t.Fatalf("result id = %q, want -fn suffix with trace", got)
 	}
-	if _, ok := result["thumbnail_url"]; ok {
-		t.Fatalf("inline result must not warm a quick export-card thumbnail: %#v", result)
+	if result["thumbnail_url"] != "https://xpost.test/api/card/placeholder" {
+		t.Fatalf("no-media inline result lost its A2 placeholder thumbnail: %#v", result)
 	}
 	if err := handler.Handle(ctx, map[string]any{"chosen_inline_result": map[string]any{
 		"result_id": result["id"], "inline_message_id": "im-no-media", "query": query,
@@ -2628,9 +2628,11 @@ func TestInlineAlwaysAnswersMediaFreePlaceholder(t *testing.T) {
 	}
 	content, _ := result["input_message_content"].(map[string]any)
 	message := richHTML(map[string]any{"rich_message": content["rich_message"]})
-	if strings.Contains(message, "<video") ||
-		(strings.Contains(message, "<img") && !strings.Contains(message, `<img src="https://xpost.test/api/card/placeholder"`)) {
-		t.Fatalf("inline placeholder must only contain the lightweight placeholder card: %q", message)
+	if strings.Contains(message, "<video") || strings.Contains(message, "<img") {
+		t.Fatalf("inline placeholder must not contain remote media: %q", message)
+	}
+	if result["thumbnail_url"] != "https://xpost.test/api/card/placeholder" {
+		t.Fatalf("inline result lost its A2 placeholder thumbnail: %#v", result)
 	}
 	if !strings.Contains(message, `<footer><a href="`+query+`">`+query+`</a><br/>#`) {
 		t.Fatalf("inline placeholder = %q", message)

@@ -459,7 +459,7 @@ func (h *Handler) handleInline(ctx context.Context, inline map[string]any) error
 	// through the progress animation and finally to the full card. Telegram only
 	// returns inline_message_id for inline messages with a keyboard, so the URL
 	// button is transport-only and is cleared as soon as the chosen result arrives.
-	message := placeholderHTML(h.placeholderCardURL(), link, inlineTrace)
+	message := placeholderHTML(link, inlineTrace)
 	content := map[string]any{
 		"rich_message": map[string]any{"html": message},
 	}
@@ -470,9 +470,12 @@ func (h *Handler) handleInline(ctx context.Context, inline map[string]any) error
 		"description":           "发送后自动解析。",
 		"input_message_content": content,
 	}
-	// Do not warm a quick export-card thumbnail here: the inline result starts
-	// with the lightweight placeholder card and only renders the full card after
-	// parsing, avoiding a thumbnail flash before the progress transition.
+	// Telegram rejects remote media inside inline rich messages. Show the A2
+	// placeholder only as the inline result thumbnail, and keep the sent
+	// message media-free so answerInlineQuery remains accepted.
+	if placeholderURL := h.placeholderCardURL(); placeholderURL != "" {
+		result["thumbnail_url"] = placeholderURL
+	}
 	if link != "" {
 		result["reply_markup"] = map[string]any{
 			"inline_keyboard": [][]map[string]string{{{

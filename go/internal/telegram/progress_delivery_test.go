@@ -519,7 +519,8 @@ func chooseProgressDelivery(t *testing.T, ctx context.Context, h *Handler, bot *
 	placeholder := richHTML(objectOf(result["input_message_content"]))
 	footer := htmlFooter(placeholder)
 	if _, progress := botProgress(placeholder); progress ||
-		!strings.Contains(placeholder, `<figure><img src="https://xpost.test/api/card/placeholder"/></figure>`) ||
+		!strings.Contains(placeholder, `<p>正在解析…</p>`) || strings.Contains(placeholder, "<img") ||
+		result["thumbnail_url"] != "https://xpost.test/api/card/placeholder" ||
 		!strings.Contains(footer, progressDeliveryLink) || !strings.Contains(footer, "#"+trace.ID(ctx)) {
 		t.Fatalf("invalid inline placeholder: %q", placeholder)
 	}
