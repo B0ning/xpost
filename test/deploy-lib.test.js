@@ -963,8 +963,10 @@ test('构建从已提交的运行文件读取且不吸收工作树内容', () =>
   try {
     git('init', '-q');
     fs.mkdirSync(path.join(temp, 'go'));
+    fs.mkdirSync(path.join(temp, 'go', 'internal', 'app', 'assets'), { recursive: true });
     fs.writeFileSync(path.join(temp, 'go', 'main.go'), 'hello\n');
     fs.writeFileSync(path.join(temp, 'go', 'dev.env'), 'excluded');
+    fs.writeFileSync(path.join(temp, 'go', 'internal', 'app', 'assets', 'placeholder-card.png'), 'placeholder');
     git('-c', 'core.autocrlf=false', 'add', 'go');
     git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture');
     const commit = git('rev-parse', 'HEAD');
@@ -972,7 +974,8 @@ test('构建从已提交的运行文件读取且不吸收工作树内容', () =>
     fs.writeFileSync(path.join(temp, 'go', 'local.go'), 'ignored');
     const first = collectCommittedPackage(temp, commit, ['go']);
     assert.equal(Buffer.from(first['go/main.go']).toString(), 'hello\n');
-    assert.deepEqual(Object.keys(first), ['go/main.go']);
+    assert.equal(Buffer.from(first['go/internal/app/assets/placeholder-card.png']).toString(), 'placeholder');
+    assert.deepEqual(Object.keys(first).sort(), ['go/internal/app/assets/placeholder-card.png', 'go/main.go']);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

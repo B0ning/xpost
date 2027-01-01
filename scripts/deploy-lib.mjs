@@ -156,7 +156,8 @@ export function collectPackageFiles(repo, include) {
 function isRuntimeFile(filename) {
   if (filename.startsWith('go/')) {
     return filename.endsWith('.go') || ['go/go.mod', 'go/go.sum', 'go/cmd/xpostd/artifact-build.txt',
-      'go/internal/card/emoji.bin', 'go/internal/card/emoji-OFL.txt'].includes(filename);
+      'go/internal/card/emoji.bin', 'go/internal/card/emoji-OFL.txt',
+      'go/internal/app/assets/placeholder-card.png'].includes(filename);
   }
   if (filename.startsWith('public/')) return /\.(?:html|css|js|mjs|svg|png|jpe?g|webp|ico|woff2)$/.test(filename);
   return true;
