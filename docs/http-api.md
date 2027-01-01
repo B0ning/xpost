@@ -26,7 +26,7 @@
 | GET | `/api/version` | 运行时版本与发布产物身份 |
 | GET/HEAD | `/api/tweet?url=…&quick=1` | 推文/文章 JSON；支持 `refresh`、线程视图参数、ETag |
 | GET/HEAD | `/api/card/{id}` | 导出卡 PNG；支持 `cover`、`telegram=album`、`noFold`、`panel=link`、线程视图参数 |
-| GET/HEAD | `/api/card/placeholder` | 静态轻量骨架卡 PNG；仅用于 inline 初始占位，不访问上游、不占卡片缓存 |
+| GET/HEAD | `/api/card/placeholder` | 静态 A2 占位卡 PNG；仅作为 inline 结果缩略图，不访问上游、不占卡片缓存 |
 | POST | `/api/card/{id}` | 已关闭（`404`）；卡片只能由服务端渲染 |
 | GET/HEAD | `/api/img?u=<url>`（及 `/api/img/{name}`） | HTTPS 图片代理（无内存缓存、无占位图） |
 | GET/HEAD | `/api/video?u=<url>`（及 `/api/video/{name}`） | 视频代理，透传 Range/206 |
@@ -180,7 +180,7 @@ curl -s 'http://127.0.0.1:3000/api/tweet?quick=1&url=%2Falice%2Fstatus%2F123'
 
 支持的 update 行为：
 
-- `inline_query`：X 链接解析候选立即返回轻量骨架卡（静态 PNG `/api/card/placeholder`，含原帖链接的 footer + 追踪码，不拉取上游、不渲染完整卡片，不等待解析）；候选临时附带 url 按钮「查看原帖」，用于让 Telegram 在选中后提供 `inline_message_id`。选中后同一消息进入 35%→68% 进度过渡，解析完成后替换为正式卡 URL 和完整 Rich 消息；最终 Rich 成功后约 2 秒触发一次 distinct reassert：只在 `<footer>` 内容开头插入不可见零宽标记使 Telegram 接受为不同编辑，不改变任何卡片/媒体 URL（图片不会重载，footer 的原帖链接/追踪码仍可正常复制；无 footer 不 reassert），`-p` photo 只做最终一次 photo edit、不做延迟 reassert。查询 ≥256 字符时返回「评论过长」提示候选并提示缩短后重发；非 X 无效查询与空查询进入文本翻译用法提示（不再返回空结果）。
+-- `inline_query`：X 链接解析候选立即返回媒体无关的轻量占位（静态 PNG `/api/card/placeholder` 仅作为结果缩略图，发送内容为“正在解析…”+ 原帖链接 footer + 追踪码，不拉取上游、不渲染完整卡片，不等待解析；Telegram 拒绝 inline rich message 中的远程媒体）；候选临时附带 url 按钮「查看原帖」，用于让 Telegram 在选中后提供 `inline_message_id`。选中后同一消息进入 35%→68% 进度过渡，解析完成后替换为正式卡 URL 和完整 Rich 消息；最终 Rich 成功后约 2 秒触发一次 distinct reassert：只在 `<footer>` 内容开头插入不可见零宽标记使 Telegram 接受为不同编辑，不改变任何卡片/媒体 URL（图片不会重载，footer 的原帖链接/追踪码仍可正常复制；无 footer 不 reassert），`-p` photo 只做最终一次 photo edit、不做延迟 reassert。查询 ≥256 字符时返回「评论过长」提示候选并提示缩短后重发；非 X 无效查询与空查询进入文本翻译用法提示（不再返回空结果）。
 - `inline_query` 文本翻译（混合触发）：显式 `fy` 前缀（大小写不敏感，边界 `fy` 后需空白或结束）始终走文本翻译（含 `fy https://...` / `fy -T ...`）；未带 `fy` 时先复用 X 查询解析（`-T`/`-P`/`-f`/`-s`/`-n`/`-r`、可组合、可前置/后置、纯数字 ID、article 链接），解析成功走原 X 卡片候选；其余非空 query 作为文本自动翻译（保留内部空白/换行，仅去外层空白）。立即返回固定「翻译为中文」占位候选 + 临时 noop 键盘（`fy:noop`），不调用翻译 Provider、不生成导出卡；空 query 返回用法提示，整条 query ≥256 字符返回缩短提示（含私聊发送/转发/回复 `/fy` 引导），超过 per-user 限流（默认 6/分钟）返回限流提示候选。
 - `chosen_inline_result`：X 结果自动开始解析并进入 chosen 队列；选中后无需点击按钮。临时「查看原帖」按钮由首次内容编辑携带的空 `reply_markup` 一并清除（不再单独发起清键盘请求）；解析慢时先更新进度，最终写入 Rich Message；快速命中直接写最终结果。文本翻译结果（`result_id` 以 `xpost-t` 开头）在独立 `fyTranslate` 队列中重新校验 query 边界/hash/长度（有 `fy` 前缀则去掉前缀，无前缀则整段 trim，且必须是无效 X 查询），伪造 hash/串 query 忽略；再调用现有 Translator；成功样式按原文估算显示行数切换：≤5 行为样式 C（`<p><b>译文</b></p>` + 译文 + `<hr/>` + `<p><b>原文</b></p>` + 原文），>5 行为样式 B（译文直接显示、无“译文”标签，原文折叠为 `<details><summary>原文（<源语言>）</summary>`，源语言按原文检测本地写法，无法判定时为 `原文`）；原文=译文只显示一份；无导出卡、成功无 #trace；Rich 被拒降级纯文本（短 `译文：`/`原文：`，长 `原文（<源语言>）：`），失败/限流为固定错误 + #trace（不泄露原文/key）。重复/过期结果有去重。
 - `callback_query`：先 `answerCallbackQuery`；支持旧消息按钮恢复（含追问评论 token），使用 quiet 模式直接写最终结果；非法或无 `inline_message_id` 忽略。

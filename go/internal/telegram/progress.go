@@ -59,19 +59,14 @@ func progressHTML(style progressStyle, ratio float64, link, traceID string) stri
 	return out.String()
 }
 
-// placeholderHTML renders the lightweight skeleton card shown before any
-// progress frame. It carries no upstream post data and no percentage; the chosen
-// message moves to the progress animation in place before the final card
-// replaces it.
-func placeholderHTML(cardURL, link, traceID string) string {
+// placeholderHTML renders the media-free placeholder shown before any progress
+// frame. Telegram rejects remote media inside inline rich messages, so the A2
+// card is only a thumbnail in the inline result list. The sent message carries
+// no upstream data and no percentage; the chosen message moves to the progress
+// animation in place before the final card replaces it.
+func placeholderHTML(link, traceID string) string {
 	var out strings.Builder
-	if cardURL != "" {
-		out.WriteString(`<figure><img src="`)
-		out.WriteString(html.EscapeString(cardURL))
-		out.WriteString(`"/></figure>`)
-	} else {
-		out.WriteString("<p>正在解析…</p>")
-	}
+	out.WriteString("<p>正在解析…</p>")
 	out.WriteString(progressFooter(link, traceID))
 	return out.String()
 }
