@@ -120,8 +120,8 @@ func TestTextTranslateInlineXQueriesBeatTranslation(t *testing.T) {
 			if match == nil || match[1] != tc.id || match[2] != tc.flags {
 				t.Fatalf("%q result id = %q, want id=%s flags=%s", tc.query, resultID, tc.id, tc.flags)
 			}
-			if _, ok := result["thumbnail_url"]; !ok {
-				t.Fatalf("%q did not produce an X card placeholder: %#v", tc.query, result)
+			if _, ok := result["thumbnail_url"]; ok {
+				t.Fatalf("%q must not warm a quick export-card thumbnail: %#v", tc.query, result)
 			}
 			if env.translatorProvider.calls.Load() != 0 || env.upstreamHits.Load() != 0 {
 				t.Fatalf("%q inline preview called upstream/translator: hits=%d translate=%d",
@@ -747,16 +747,8 @@ func TestInlineXTargetsKeepValidLinkAndFlags(t *testing.T) {
 			if button["url"] != tc.link {
 				t.Fatalf("%q button url = %#v, want %q", tc.query, button["url"], tc.link)
 			}
-			_, hasThumb := result["thumbnail_url"]
-			if hasThumb != tc.thumbURL {
-				t.Fatalf("%q thumbnail present = %v, want %v: %#v", tc.query, hasThumb, tc.thumbURL, result)
-			}
-			if tc.thumbURL {
-				thumb := text(result["thumbnail_url"])
-				if !strings.Contains(thumb, "/api/card/"+tc.id) || !strings.Contains(thumb, "thumb=1") ||
-					strings.Contains(thumb, "。") || strings.Contains(thumb, "」") {
-					t.Fatalf("%q thumbnail url = %q", tc.query, thumb)
-				}
+			if _, hasThumb := result["thumbnail_url"]; hasThumb {
+				t.Fatalf("%q must not warm a quick export-card thumbnail: %#v", tc.query, result)
 			}
 			if env.translatorProvider.calls.Load() != 0 || env.upstreamHits.Load() != 0 {
 				t.Fatalf("%q inline preview called upstream/translator: hits=%d translate=%d",
