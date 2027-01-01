@@ -10,6 +10,8 @@ go/**
 !go/cmd/xpostd/artifact-build.txt
 !go/internal/card/emoji.bin
 !go/internal/card/emoji-OFL.txt
+!go/internal/app/assets/
+!go/internal/app/assets/placeholder-card.png
 !public/
 public/**
 !public/**/*.html
