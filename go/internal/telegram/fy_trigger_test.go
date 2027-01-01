@@ -294,7 +294,7 @@ func TestPrivateTextXQueriesStayOnCardLane(t *testing.T) {
 			}
 			deliveredCard := false
 			for _, call := range env.fake.calls {
-				if strings.Contains(richHTML(call.payload), "via:") ||
+				if strings.Contains(richHTML(call.payload), "<footer><a href=") ||
 					strings.Contains(richHTML(call.payload), "/api/card/") {
 					deliveredCard = true
 				}

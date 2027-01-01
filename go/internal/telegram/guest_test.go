@@ -248,7 +248,7 @@ func TestGuestStatusSuccessAndSharedDedup(t *testing.T) {
 	if !strings.Contains(html, "hello world") || !strings.Contains(html, "你好，世界") {
 		t.Fatalf("guest final rich missing content/translation: %q", html)
 	}
-	if !strings.Contains(html, `via: <a href="https://x.com/alice/status/123456">`) {
+	if !strings.Contains(html, `<a href="https://x.com/alice/status/123456">`) {
 		t.Fatalf("guest final rich lost source link: %q", html)
 	}
 	match := traceRef.FindStringSubmatch(html)
@@ -386,7 +386,7 @@ func TestGuestArticleSuccess(t *testing.T) {
 		t.Fatalf("article final edit = %#v", final)
 	}
 	html := richHTML(final)
-	if !strings.Contains(html, "年末总结") || !strings.Contains(html, "via: <a href=\""+link+"\">") {
+	if !strings.Contains(html, "年末总结") || !strings.Contains(html, "<a href=\""+link+"\">") {
 		t.Fatalf("article guest final wrong: %q", html)
 	}
 	if !traceIDPattern.MatchString(html) {
@@ -432,7 +432,7 @@ func TestGuestDeliveryFailureStaysInlineAndKeepsTrace(t *testing.T) {
 		t.Fatalf("guest failure edit = %#v", final)
 	}
 	html := richHTML(final)
-	if !strings.Contains(html, "❌") || !strings.Contains(html, "via: ") {
+	if !strings.Contains(html, "❌") || !strings.Contains(html, "<footer><a href=") {
 		t.Fatalf("guest failure text missing reason/source: %q", html)
 	}
 	match := traceRef.FindStringSubmatch(html)

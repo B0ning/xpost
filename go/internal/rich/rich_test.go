@@ -38,7 +38,7 @@ func TestBuildRichMessageStructure(t *testing.T) {
 	})
 	for _, want := range []string{
 		`<figure><img src="https://xpost.test/api/card/123"/></figure>`,
-		`<footer>via: <a href="https://x.com/alice/status/123">`,
+		`<footer><a href="https://x.com/alice/status/123">`,
 		`<details><summary>点我看全文 · 2 层引用</summary>`,
 		`<p><b>Alice &amp; Bob (@alice)</b></p><p>&nbsp;</p>`,
 		// Labels sit tight against their body; one blank paragraph is the gap
@@ -710,7 +710,7 @@ func TestBuildArticleOnlyStructure(t *testing.T) {
 	}
 	html := BuildArticleOnly(tweet, Options{TraceID: "ABCD1234", Comment: "我的评论"})
 	for _, want := range []string{
-		`<h2>标题 &lt;b&gt;&amp;</h2><a name="via"></a><footer id="via">via: <a href="https://x.com/alice/status/123456">https://x.com/alice/status/123456</a><br/>#ABCD1234</footer><details><summary>展开阅读文章全文</summary>`,
+		`<h2>标题 &lt;b&gt;&amp;</h2><a name="via"></a><footer id="via"><a href="https://x.com/alice/status/123456">https://x.com/alice/status/123456</a><br/>#ABCD1234</footer><details><summary>展开阅读文章全文</summary>`,
 		`<p>第一段 &lt;script&gt;</p><p>&nbsp;</p><h4>小标题</h4>`,
 		`</h4><p>&nbsp;</p><ul><li>one</li><li>two</li></ul>`,
 		`</ul><p>&nbsp;</p><blockquote><p>引用</p></blockquote>`,
@@ -788,7 +788,7 @@ func TestBuildArticleOnlyFooterWithoutTrace(t *testing.T) {
 		Article: &model.Article{ID: "9", Title: "文", Body: []model.ArticleBlock{{Type: "p", Text: "正文"}}},
 	}
 	html := BuildArticleOnly(tweet, Options{})
-	if !strings.Contains(html, `<h2>文</h2><a name="via"></a><footer id="via">via: <a href="https://x.com/a/status/1">https://x.com/a/status/1</a></footer><details>`) {
+	if !strings.Contains(html, `<h2>文</h2><a name="via"></a><footer id="via"><a href="https://x.com/a/status/1">https://x.com/a/status/1</a></footer><details>`) {
 		t.Fatalf("footer must sit between the title and the fold: %s", html)
 	}
 }
@@ -904,7 +904,7 @@ func TestBuildArticleTelegraph(t *testing.T) {
 	}
 	html := BuildArticleTelegraph(tweet, "https://telegra.ph/long-1", Options{TraceID: "ABCD1234", Comment: "评论"})
 	for _, want := range []string{
-		`<h2>标题</h2><a name="via"></a><footer id="via">via: <a href="https://x.com/alice/status/123456">https://x.com/alice/status/123456</a><br/>#ABCD1234</footer><details><summary>展开阅读文章全文</summary>`,
+		`<h2>标题</h2><a name="via"></a><footer id="via"><a href="https://x.com/alice/status/123456">https://x.com/alice/status/123456</a><br/>#ABCD1234</footer><details><summary>展开阅读文章全文</summary>`,
 		`<p>全文：<a href="https://telegra.ph/long-1">telegra.ph</a></p>`,
 		`</details><blockquote><p>评论</p></blockquote>`,
 	} {
@@ -967,7 +967,7 @@ func TestPlainPostBodyUnchanged(t *testing.T) {
 		ID: "1", URL: "https://x.com/a/status/1", Text: "hello <world>",
 		Author: model.Author{Name: "A", ScreenName: "a"},
 	}
-	want := `<footer>via: <a href="https://x.com/a/status/1">https://x.com/a/status/1</a></footer>` +
+	want := `<footer><a href="https://x.com/a/status/1">https://x.com/a/status/1</a></footer>` +
 		`<details><summary>点我看全文</summary><p><b>A (@a)</b></p><p>&nbsp;</p><p>hello &lt;world&gt;</p></details>`
 	if got := BuildWith(tweet, Options{}); got != want {
 		t.Fatalf("plain body changed:\n got %s\nwant %s", got, want)
@@ -2392,7 +2392,7 @@ func TestRichBlocksBudget(t *testing.T) {
 func TestRichTraceID(t *testing.T) {
 	tweet := &model.Tweet{ID: "1", Text: "hi", Author: model.Author{Name: "A", ScreenName: "a"}}
 	html := BuildWith(tweet, Options{TraceID: "ABCD2345"})
-	if !strings.Contains(html, `<footer>via: <a href="https://x.com/a/status/1">https://x.com/a/status/1</a><br/>#ABCD2345</footer>`) {
+	if !strings.Contains(html, `<footer><a href="https://x.com/a/status/1">https://x.com/a/status/1</a><br/>#ABCD2345</footer>`) {
 		t.Fatalf("trace id moved or lost: %s", html)
 	}
 }
@@ -2566,7 +2566,7 @@ func TestArticleFooterUsesArticleURL(t *testing.T) {
 			Body: []model.ArticleBlock{{Type: "p", Text: "正文"}},
 		},
 	}
-	want := `<a name="via"></a><footer id="via">via: <a href="` + articleURL + `">` + articleURL + `</a>`
+	want := `<a name="via"></a><footer id="via"><a href="` + articleURL + `">` + articleURL + `</a>`
 	for name, html := range map[string]string{
 		"inline": BuildArticleOnly(tweet, Options{}),
 		"teaser": BuildArticleTelegraph(tweet, articleURL, Options{}),

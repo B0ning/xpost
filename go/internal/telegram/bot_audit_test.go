@@ -36,6 +36,7 @@ func TestBotAuditClassifiesOnlyProgressTemplates(t *testing.T) {
 func TestBotAuditInlineProgressAndHints(t *testing.T) {
 	const link, traceID = "https://x.com/alice/status/123456", "ABCD2345"
 	const legacyVia = "via: https://x.com/alice/status/123456\n#ABCD2345"
+	const plainFooter = "https://x.com/alice/status/123456\n#ABCD2345"
 	placeholder := progressHTML(styleFor("123"), 0.12, link, traceID)
 	for _, tc := range []struct {
 		content map[string]any
@@ -43,6 +44,7 @@ func TestBotAuditInlineProgressAndHints(t *testing.T) {
 		percent int
 	}{
 		{map[string]any{"rich_message": map[string]any{"html": placeholder}}, "placeholder", 12},
+		{map[string]any{"message_text": plainFooter}, "placeholder", 0},
 		{map[string]any{"message_text": legacyVia}, "placeholder", 0},
 		{map[string]any{"message_text": "评论超过 Telegram 的 256 字符上限，已截断。"}, "inline_hint", 0},
 		{map[string]any{"message_text": "今日增长 12%\n" + legacyVia}, "inline_hint", 0},

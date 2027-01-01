@@ -11,14 +11,14 @@ import (
 // traceRef matches the id the user quotes: an 8-character Crockford base32 code.
 var traceRef = regexp.MustCompile(`<br/>#([0-9A-Z]{8})</footer>`)
 
-// The id must stay on its own line under the via footer: it is the only token a
+// The id must stay on its own line under the source link: it is the only token a
 // user can quote when a message looks wrong.
-func TestTraceIDUnderViaLine(t *testing.T) {
+func TestTraceIDUnderSourceLink(t *testing.T) {
 	tweet := &model.Tweet{ID: "123", Text: "hi", Author: model.Author{Name: "A", ScreenName: "a"}}
 
 	html := BuildWith(tweet, Options{TraceID: "ABCD1234"})
-	if !strings.Contains(html, "via: ") {
-		t.Fatalf("via line missing: %s", html)
+	if !strings.Contains(html, "<footer><a href=") {
+		t.Fatalf("source link missing: %s", html)
 	}
 	match := traceRef.FindStringSubmatch(html)
 	if match == nil || match[1] != "ABCD1234" {

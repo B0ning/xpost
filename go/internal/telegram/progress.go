@@ -67,7 +67,7 @@ func progressFooter(link, traceID string) string {
 	var out strings.Builder
 	out.WriteString("<footer>")
 	if link != "" {
-		out.WriteString(`via: <a href="`)
+		out.WriteString(`<a href="`)
 		out.WriteString(html.EscapeString(link))
 		out.WriteString(`">`)
 		out.WriteString(html.EscapeString(link))

@@ -283,7 +283,7 @@ func TestInlineResultAppearsImmediately(t *testing.T) {
 	if !strings.HasPrefix(message, "<p>[") || !strings.Contains(message, "] 12%</p>") {
 		t.Fatalf("inline placeholder lost its progress bar: %q", message)
 	}
-	if !strings.Contains(message, `<footer>via: <a href="https://x.com/alice/status/123456">https://x.com/alice/status/123456</a><br/>#`) ||
+	if !strings.Contains(message, `<footer><a href="https://x.com/alice/status/123456">https://x.com/alice/status/123456</a><br/>#`) ||
 		!strings.HasSuffix(message, "</footer>") {
 		t.Fatalf("inline placeholder lost its footer: %q", message)
 	}
@@ -521,7 +521,7 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 			if footerAt < 0 || markerAt != footerAt+len("<footer>") {
 				t.Fatalf("reassert marker is not at the start of the footer: %s", reassertDoc)
 			}
-			if strings.Contains(reassertDoc, marker+"#") || strings.Contains(reassertDoc, marker+"<a") {
+			if strings.Contains(reassertDoc, marker+"#") || strings.Contains(reassertDoc, ">"+marker+"#") {
 				t.Fatalf("reassert marker polluted the trace id or link: %s", reassertDoc)
 			}
 			if match := traceRef.FindStringSubmatch(reassertDoc); match == nil {
@@ -897,7 +897,7 @@ func TestDirectMessageEditsPlaceholder(t *testing.T) {
 	}
 	placeholderText := richHTML(sent)
 	if !strings.Contains(placeholderText, "<p>[") || !strings.Contains(placeholderText, "%</p>") ||
-		!strings.Contains(placeholderText, `via: <a href="https://x.com/alice/status/123456">`) {
+		!strings.Contains(placeholderText, `<a href="https://x.com/alice/status/123456">`) {
 		t.Fatalf("direct placeholder must be a bar plus footer: %q", placeholderText)
 	}
 	edits := fake.find("editMessageText")
@@ -978,7 +978,7 @@ func TestRichSafeFallbackDropsStructuralTags(t *testing.T) {
 	if strings.Contains(final, "<blockquote>") {
 		t.Fatalf("safe tier still carries a blockquote: %s", final)
 	}
-	for _, want := range []string{"这句是评价", "<details>", "via: "} {
+	for _, want := range []string{"这句是评价", "<details>", "<footer><a href="} {
 		if !strings.Contains(final, want) {
 			t.Fatalf("safe tier lost %q: %s", want, final)
 		}
@@ -1042,7 +1042,7 @@ func TestProgressHTMLUsesFooter(t *testing.T) {
 	if strings.Contains(text, "正在读取推文") {
 		t.Fatalf("progress must not carry a text hint: %q", text)
 	}
-	if !strings.Contains(text, `<footer>via: <a href="`+link+`">`+link+`</a><br/>#ABC123</footer>`) {
+	if !strings.Contains(text, `<footer><a href="`+link+`">`+link+`</a><br/>#ABC123</footer>`) {
 		t.Fatalf("progress footer = %q", text)
 	}
 	if strings.Contains(text, "正在封装") || strings.Contains(text, "正在整理") {
@@ -1072,7 +1072,7 @@ func TestProgressWorkerStagesOnlyWhileWaiting(t *testing.T) {
 			t.Fatalf("progress edits = %#v, want 35%% then 68%%", edits)
 		}
 		for _, edit := range edits {
-			if !strings.Contains(edit, `<footer>via: <a href="https://x.com/alice/status/1">https://x.com/alice/status/1</a><br/>#ABCDEFGH</footer>`) {
+			if !strings.Contains(edit, `<footer><a href="https://x.com/alice/status/1">https://x.com/alice/status/1</a><br/>#ABCDEFGH</footer>`) {
 				t.Fatalf("progress frame lost its footer: %q", edit)
 			}
 		}
@@ -2571,7 +2571,7 @@ func TestInlineCachedMediaFallsBackToPlaceholder(t *testing.T) {
 	result, _ := results[0].(map[string]any)
 	content, _ := result["input_message_content"].(map[string]any)
 	message := richHTML(map[string]any{"rich_message": content["rich_message"]})
-	if !strings.Contains(message, `<footer>via: <a href="`+query+`">`+query+`</a><br/>#`) {
+	if !strings.Contains(message, `<footer><a href="`+query+`">`+query+`</a><br/>#`) {
 		t.Fatalf("placeholder = %#v", content)
 	}
 	if result["reply_markup"] == nil {
@@ -2628,7 +2628,7 @@ func TestInlineAlwaysAnswersMediaFreePlaceholder(t *testing.T) {
 	if strings.Contains(message, "<img") || strings.Contains(message, "<video") {
 		t.Fatalf("inline placeholder must not contain external media: %q", message)
 	}
-	if !strings.Contains(message, `<footer>via: <a href="`+query+`">`+query+`</a><br/>#`) {
+	if !strings.Contains(message, `<footer><a href="`+query+`">`+query+`</a><br/>#`) {
 		t.Fatalf("inline placeholder = %q", message)
 	}
 	markup, _ := result["reply_markup"].(map[string]any)
@@ -3141,7 +3141,7 @@ func TestDirectArticleLinkRendersArticleOnly(t *testing.T) {
 		t.Fatal("article link was not delivered")
 	}
 	html := richHTML(edit)
-	if !strings.HasPrefix(html, `<h2>年末总结</h2><a name="via"></a><footer id="via">via: <a href="https://x.com/i/article/`+testArticleID+`">https://x.com/i/article/`+testArticleID+`</a><br/>#`) {
+	if !strings.HasPrefix(html, `<h2>年末总结</h2><a name="via"></a><footer id="via"><a href="https://x.com/i/article/`+testArticleID+`">https://x.com/i/article/`+testArticleID+`</a><br/>#`) {
 		t.Fatalf("article title/fold wrong: %s", html)
 	}
 	if !strings.Contains(html, "结尾") {
@@ -3152,7 +3152,7 @@ func TestDirectArticleLinkRendersArticleOnly(t *testing.T) {
 			t.Fatalf("article-only message carries %q: %s", unwanted, html)
 		}
 	}
-	if !strings.Contains(html, `<a name="via"></a><footer id="via">via: <a href="https://x.com/i/article/`+testArticleID+`">https://x.com/i/article/`+testArticleID+`</a><br/>#`) {
+	if !strings.Contains(html, `<a name="via"></a><footer id="via"><a href="https://x.com/i/article/`+testArticleID+`">https://x.com/i/article/`+testArticleID+`</a><br/>#`) {
 		t.Fatalf("footer missing the post link: %s", html)
 	}
 	if footerAt, foldAt := strings.Index(html, "</footer>"), strings.Index(html, "<details>"); footerAt < 0 || foldAt < 0 || footerAt > foldAt {
@@ -3190,7 +3190,7 @@ func TestLongArticleUsesInlineTeaser(t *testing.T) {
 	link := "https://x.com/i/article/" + testArticleID
 	for _, want := range []string{
 		`<h2>年末总结</h2>`,
-		`<a name="via"></a><footer id="via">via: <a href="` + link + `">` + link + `</a><br/>#`,
+		`<a name="via"></a><footer id="via"><a href="` + link + `">` + link + `</a><br/>#`,
 		`<details><summary>展开阅读文章全文</summary>`,
 		`全文：<a href="` + link + `">` + link + `</a>`,
 	} {
@@ -3213,8 +3213,8 @@ func TestLongArticleUsesInlineTeaser(t *testing.T) {
 	if strings.Contains(html, body) {
 		t.Fatalf("full article leaked into the message: %d runes", len([]rune(html)))
 	}
-	if runes := len([]rune(html)); runes < 700 || runes >= 1000 {
-		t.Fatalf("inline teaser is %d runes, want 700–999", runes)
+	if runes := len([]rune(html)); runes < 690 || runes >= 1000 {
+		t.Fatalf("inline teaser is %d runes, want 690–999", runes)
 	}
 	if len(fake.find("sendRichMessage")) != 1 {
 		t.Fatal("teaser should use one rich placeholder and edit it")
@@ -3279,7 +3279,7 @@ func TestArticleLinkFailureNamesThePostLink(t *testing.T) {
 	}
 	text := richHTML(sent)
 	if !strings.Contains(text, "<p>❌ 文章链接无法解析，请发送文章所在帖子的链接（错误码：PARSE_FAILED）</p>") ||
-		!strings.Contains(text, `<footer>via: <a href="`+link+`">`) {
+		!strings.Contains(text, `<footer><a href="`+link+`">`) {
 		t.Fatalf("failure text wrong: %s", text)
 	}
 	if strings.Contains(text, "解析失败") || strings.Contains(text, "链接</b>") ||
@@ -3336,10 +3336,10 @@ func TestChosenArticleResultRendersArticleOnly(t *testing.T) {
 	if strings.Replace(reassertDoc, marker, "", 1) != doc {
 		t.Fatalf("inline article reassert changed content: %q vs %q", reassertDoc, doc)
 	}
-	if !strings.Contains(reassertDoc, `<footer id="via">`+marker+`via: <a href="`) {
+	if !strings.Contains(reassertDoc, `<footer id="via">`+marker+`<a href="`) {
 		t.Fatalf("inline article marker is not at the start of the footer: %s", reassertDoc)
 	}
-	if strings.Contains(reassertDoc, marker+"#") || strings.Contains(reassertDoc, marker+"<a") {
+	if strings.Contains(reassertDoc, marker+"#") || strings.Contains(reassertDoc, ">"+marker+"#") {
 		t.Fatalf("inline article marker polluted trace or link: %s", reassertDoc)
 	}
 	if strings.Count(reassertDoc, marker) != 1 {

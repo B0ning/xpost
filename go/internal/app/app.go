@@ -1021,7 +1021,7 @@ func (s *server) ensureCard(parent context.Context, id string, view model.View, 
 			return nil, waitCtx.Err()
 		}
 	}
-	fairRelease, fairOK := s.cardFair.acquire(cardClient(parent))
+	fairRelease, fairOK := s.cardFair.acquire(cardFairKey(parent, policy))
 	if !fairOK {
 		s.cardMu.Unlock()
 		return nil, errCardBusy

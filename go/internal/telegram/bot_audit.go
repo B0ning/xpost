@@ -211,7 +211,7 @@ func botTextPlaceholder(message string) (int, bool) {
 	if bar {
 		line, rest, _ = strings.Cut(strings.TrimSpace(rest), "\n")
 	}
-	if strings.HasPrefix(line, "via: ") && (bar || linkToken.MatchString(line)) {
+	if linkToken.MatchString(line) {
 		line = strings.TrimSpace(rest)
 	} else if !bar || rest != "" {
 		return 0, false
