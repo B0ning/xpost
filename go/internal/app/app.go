@@ -261,6 +261,8 @@ func New(cfg Config) *server {
 			DisableGuestQueries:         cfg.TelegramGuestDisabled,
 			DisablePrivateAutoTranslate: cfg.TelegramPrivateAutoTranslateDisabled,
 			InlineReassertDelay:         2 * time.Second,
+			PlaceholderChatID:           strings.TrimSpace(os.Getenv("DEPLOY_LOG_CHAT")),
+			PlaceholderPNG:              placeholderCardAsset,
 		}, cfg.Tweets)
 		s.telegram = tg
 		s.updates = newLifecycleQueue(s.life, tg, s.metrics, updateWorkers, updateQueueLen)

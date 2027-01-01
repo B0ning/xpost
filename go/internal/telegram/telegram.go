@@ -11,6 +11,7 @@ import (
 	"html"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -102,6 +103,12 @@ type Config struct {
 	// to apply the final content without changing any media URL. Zero disables
 	// it (tests).
 	InlineReassertDelay time.Duration
+	// PlaceholderChatID is the private chat used once to upload the fixed A2
+	// placeholder and obtain a Telegram file_id. The temporary message is deleted
+	// immediately; empty disables media placeholders.
+	PlaceholderChatID string
+	// PlaceholderPNG is the fixed placeholder image used for inline rich cards.
+	PlaceholderPNG []byte
 }
 
 type Handler struct {
@@ -128,6 +135,9 @@ type Handler struct {
 	botUsername string
 	botID       string
 	botFetched  bool
+
+	placeholderMu     sync.Mutex
+	placeholderFileID string
 }
 
 type traceBinding struct {
@@ -460,9 +470,15 @@ func (h *Handler) handleInline(ctx context.Context, inline map[string]any) error
 	// returns inline_message_id for inline messages with a keyboard, so the URL
 	// button is transport-only and is cleared as soon as the chosen result arrives.
 	message := placeholderHTML(link, inlineTrace)
-	content := map[string]any{
-		"rich_message": map[string]any{"html": message},
+	richMessage := map[string]any{"html": message}
+	if fileID := h.placeholderMediaID(ctx); fileID != "" {
+		message = placeholderCardHTML(link, inlineTrace)
+		richMessage["html"] = message
+		richMessage["media"] = []any{map[string]any{
+			"id": "placeholder", "media": map[string]any{"type": "photo", "media": fileID},
+		}}
 	}
+	content := map[string]any{"rich_message": richMessage}
 	result := map[string]any{
 		"type":                  "article",
 		"id":                    target.resultID(),
@@ -470,9 +486,9 @@ func (h *Handler) handleInline(ctx context.Context, inline map[string]any) error
 		"description":           "发送后自动解析。",
 		"input_message_content": content,
 	}
-	// Telegram rejects remote media inside inline rich messages. Show the A2
-	// placeholder only as the inline result thumbnail, and keep the sent
-	// message media-free so answerInlineQuery remains accepted.
+	// Telegram rejects remote media inside inline rich messages. The A2 image is
+	// uploaded once to Telegram and referenced by file_id; the same URL remains
+	// the inline result thumbnail for the menu preview.
 	if placeholderURL := h.placeholderCardURL(); placeholderURL != "" {
 		result["thumbnail_url"] = placeholderURL
 	}
@@ -2411,6 +2427,88 @@ func failureNoticeOutcome(err error) string {
 
 func emptyMarkup() map[string]any {
 	return map[string]any{"inline_keyboard": []any{}}
+}
+
+func (h *Handler) placeholderMediaID(ctx context.Context) string {
+	h.placeholderMu.Lock()
+	defer h.placeholderMu.Unlock()
+	if h.placeholderFileID != "" {
+		return h.placeholderFileID
+	}
+	chatID := strings.TrimSpace(h.cfg.PlaceholderChatID)
+	if chatID == "" || len(h.cfg.PlaceholderPNG) == 0 {
+		return ""
+	}
+	result, err := h.uploadPlaceholder(ctx, chatID)
+	if err != nil {
+		logging.Warn(ctx, "placeholder upload failed", "error_class", richErrorClass(err))
+		return ""
+	}
+	if photos, _ := result["photo"].([]any); len(photos) > 0 {
+		if last, _ := photos[len(photos)-1].(map[string]any); last != nil {
+			h.placeholderFileID = text(last["file_id"])
+		}
+	}
+	if messageID := text(result["message_id"]); messageID != "" {
+		if deleteErr := h.request(ctx, "deleteMessage", map[string]any{"chat_id": chatID, "message_id": messageID}); deleteErr != nil {
+			logging.Warn(ctx, "placeholder upload cleanup failed", "error_class", richErrorClass(deleteErr))
+		}
+	}
+	return h.placeholderFileID
+}
+
+func (h *Handler) uploadPlaceholder(ctx context.Context, chatID string) (map[string]any, error) {
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	if err := writer.WriteField("chat_id", chatID); err != nil {
+		return nil, err
+	}
+	if err := writer.WriteField("disable_notification", "true"); err != nil {
+		return nil, err
+	}
+	part, err := writer.CreateFormFile("photo", "placeholder.png")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := part.Write(h.cfg.PlaceholderPNG); err != nil {
+		return nil, err
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	target := strings.TrimRight(h.cfg.APIBase, "/") + "/bot" + h.cfg.Token + "/sendPhoto"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, &body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("content-type", writer.FormDataContentType())
+	resp, err := h.cfg.Client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	var decoded struct {
+		OK          bool            `json:"ok"`
+		Description string          `json:"description"`
+		Result      json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return nil, fmt.Errorf("telegram sendPhoto %d: invalid response", resp.StatusCode)
+	}
+	if !decoded.OK {
+		return nil, &apiError{method: "sendPhoto", status: resp.StatusCode, description: decoded.Description}
+	}
+	result := map[string]any{}
+	if len(bytes.TrimSpace(decoded.Result)) > 0 {
+		if err := json.Unmarshal(decoded.Result, &result); err != nil {
+			return nil, fmt.Errorf("telegram sendPhoto %d: invalid result", resp.StatusCode)
+		}
+	}
+	return result, nil
 }
 
 func (h *Handler) answerInline(ctx context.Context, queryID string, results []any) error {

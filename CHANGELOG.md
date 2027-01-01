@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- 修复 Telegram inline 菜单不弹起：Telegram 拒绝 inline rich message 中的远程媒体，改为用 A2 占位图作为 inline 结果缩略图，发送内容保持媒体无关的“正在解析…”轻量占位；选中后同一消息进入进度过渡并替换为最终卡片。
+- 修复 Telegram inline 菜单不弹起：首次解析时将 A2 占位图上传到 Telegram 一次并缓存 `file_id`，inline rich message 用 `tg://photo?id=placeholder` 引用该固定图并保留“正在解析”+ footer；选中后同一消息进入进度过渡并替换为最终卡片，上传失败自动回退无图占位。
 - 略微加粗并提亮 Telegram 卡片与网页导出卡的帖子数据分隔线（1080 卡片 1.5px / 540 导出 0.75px，颜色 #4A5058）。
 - 修复 Telegram 快速预览卡与正式导出卡并发获取时正式卡被 per-IP 公平额度以 `503 BUSY` 拒绝、导致最终消息丢失导出卡的问题；Telegram footer 移除 `via:` 文本前缀，保留可点击的原帖链接与 `#trace` 追踪码。
 - 新增导出无图模式：网页导出预览增加“无图模式”复选框并实时重绘；Telegram 链接/纯 ID 支持 `-n`（可与 `-f/-s/-t/-p/-r` 组合，inline 与私聊生效），服务端 `/api/card/{id}` 支持 `noMedia=1`。无图模式省略主帖、父帖和引用帖的照片/视频/GIF、外链卡封面与文章封面，保留文字、投票、外链/文章信息、头像和二维码。
