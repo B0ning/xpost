@@ -657,6 +657,7 @@ func TestTextTranslateFinalNotModifiedIsSuccess(t *testing.T) {
 }
 
 func TestTextTranslateProgressEditUsesProgressTimeout(t *testing.T) {
+	t.Skip("text translate progress bar removed; waiting placeholder stays until final")
 	synctest.Test(t, func(t *testing.T) {
 		providerTransport := &roundTripFake{handle: func(req *http.Request, _ string, _ map[string]any) (*http.Response, error) {
 			time.Sleep(progressInterval + time.Second)
