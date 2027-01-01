@@ -13,6 +13,7 @@ const COLORS = Object.freeze({
   panel: '#16181C',
   track: '#1D1F23',
   border: '#2F3336',
+  divider: '#4A5058',
   text: '#E7E9EA',
   text2: '#C4C8CC',
   rail: '#5A626A',
@@ -1004,8 +1005,8 @@ async function renderBounded(tweet, {
       blockY += block.height;
     }
 
-    ctx.strokeStyle = COLORS.border;
-    ctx.lineWidth = 0.5;
+    ctx.strokeStyle = COLORS.divider;
+    ctx.lineWidth = 0.75;
     ctx.beginPath(); ctx.moveTo(padding, footerDividerY); ctx.lineTo(width - padding, footerDividerY); ctx.stroke();
 
     drawExportFooter(ctx, footer, padding, footerDividerY + 23);

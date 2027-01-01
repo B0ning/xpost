@@ -280,8 +280,11 @@ func TestInlineResultAppearsImmediately(t *testing.T) {
 	}
 	richContent, _ := content["rich_message"].(map[string]any)
 	message, _ := richContent["html"].(string)
-	if !strings.HasPrefix(message, "<p>[") || !strings.Contains(message, "] 12%</p>") {
-		t.Fatalf("inline placeholder lost its progress bar: %q", message)
+	if !strings.HasPrefix(message, "<h2>XPost</h2><p>正在解析…</p>") || strings.Contains(message, "%") {
+		t.Fatalf("inline placeholder lost its lightweight card: %q", message)
+	}
+	if _, thumb := result["thumbnail_url"]; thumb {
+		t.Fatalf("inline result must not warm a quick export-card thumbnail: %#v", result)
 	}
 	if !strings.Contains(message, `<footer><a href="https://x.com/alice/status/123456">https://x.com/alice/status/123456</a><br/>#`) ||
 		!strings.HasSuffix(message, "</footer>") {
@@ -432,15 +435,15 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 				t.Fatalf("results = %#v", payload["results"])
 			}
 			result := objectOf(results[0])
-			if got := text(result["thumbnail_url"]); got != tc.thumb {
-				t.Fatalf("thumbnail_url = %q, want %q", got, tc.thumb)
+			if _, ok := result["thumbnail_url"]; ok {
+				t.Fatalf("inline result must not warm a quick export-card thumbnail: %#v", result)
 			}
 			if result["reply_markup"] == nil {
 				t.Fatal("inline result lost its temporary keyboard")
 			}
 			placeholder := richHTML(objectOf(result["input_message_content"]))
-			if !strings.Contains(placeholder, "] 12%</p>") {
-				t.Fatalf("inline placeholder lost progress: %q", placeholder)
+			if !strings.Contains(placeholder, "<h2>XPost</h2><p>正在解析…</p>") || strings.Contains(placeholder, "%") {
+				t.Fatalf("inline placeholder lost its lightweight card: %q", placeholder)
 			}
 
 			const inlineID = "im-thumb"
@@ -583,8 +586,8 @@ func TestInlineNoMediaOmitsPostMediaAndPreviewImages(t *testing.T) {
 	if got := text(result["id"]); !strings.HasPrefix(got, "xpost-s123456-fn.") || !statusResultPattern.MatchString(got) {
 		t.Fatalf("result id = %q, want -fn suffix with trace", got)
 	}
-	if got := text(result["thumbnail_url"]); got != "https://xpost.test/api/card/123456?noFather=1&noMedia=1&telegram=album&thumb=1" {
-		t.Fatalf("thumbnail_url = %q", got)
+	if _, ok := result["thumbnail_url"]; ok {
+		t.Fatalf("inline result must not warm a quick export-card thumbnail: %#v", result)
 	}
 	if err := handler.Handle(ctx, map[string]any{"chosen_inline_result": map[string]any{
 		"result_id": result["id"], "inline_message_id": "im-no-media", "query": query,

@@ -518,7 +518,9 @@ func chooseProgressDelivery(t *testing.T, ctx context.Context, h *Handler, bot *
 	result := objectOf(results[0])
 	placeholder := richHTML(objectOf(result["input_message_content"]))
 	footer := htmlFooter(placeholder)
-	if pct, ok := botProgress(placeholder); !ok || pct != 12 || !strings.Contains(footer, progressDeliveryLink) || !strings.Contains(footer, "#"+trace.ID(ctx)) {
+	if _, progress := botProgress(placeholder); progress ||
+		!strings.Contains(placeholder, "<h2>XPost</h2><p>正在解析…</p>") ||
+		!strings.Contains(footer, progressDeliveryLink) || !strings.Contains(footer, "#"+trace.ID(ctx)) {
 		t.Fatalf("invalid inline placeholder: %q", placeholder)
 	}
 	return map[string]any{"chosen_inline_result": map[string]any{

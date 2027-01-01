@@ -129,6 +129,9 @@ var (
 	textColor = color.RGBA{231, 233, 234, 255}
 	muteColor = color.RGBA{138, 145, 153, 255}
 	lineColor = color.RGBA{47, 51, 54, 255}
+	// The footer divider is slightly lighter and thicker than the panel border so
+	// the post data reads as a separate band without becoming a heavy rule.
+	dividerColor = color.RGBA{74, 80, 88, 255}
 	// railColor is the avatar connector: #5A626A stays ≥3:1 on the pure black
 	// background, unlike the 1px border.
 	railColor = color.RGBA{90, 98, 106, 255}
@@ -1828,8 +1831,8 @@ func (r *Renderer) footerSpacing(metrics []footerMetric, dateText string) float6
 
 func (r *Renderer) drawFooter(dc *gg.Context, tweet *model.Tweet, height int) {
 	y := float64(height - footerHeight)
-	dc.SetColor(lineColor)
-	dc.DrawRectangle(padding, y, width-padding*2, 1)
+	dc.SetColor(dividerColor)
+	dc.DrawRectangle(padding, y, width-padding*2, 1.5)
 	dc.Fill()
 
 	x := float64(padding)
