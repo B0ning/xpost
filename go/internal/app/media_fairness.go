@@ -28,12 +28,13 @@ func cardClient(ctx context.Context) string {
 }
 
 // Telegram fetches a quick preview card and the final export card from the
-// same egress IP. Give each Telegram card variant its own bounded fairness
-// bucket so the preview cannot reject the final card; ordinary web/OG cards keep
+// same egress IP, and photo previews likewise compete with their final card.
+// Give preview cards and Telegram card variants their own bounded fairness
+// bucket so a preview cannot reject the final card; ordinary web/OG cards keep
 // one shared bucket per client.
 func cardFairKey(ctx context.Context, policy cardPolicy) string {
 	client := cardClient(ctx)
-	if policy.telegramAlbum() {
+	if policy.telegramAlbum() || policy.isThumb() {
 		return client + "\x00" + string(policy)
 	}
 	return client

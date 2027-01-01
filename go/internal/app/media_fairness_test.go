@@ -48,6 +48,12 @@ func TestTelegramCardPreviewAndFinalDoNotShareFairnessSlot(t *testing.T) {
 		preview()
 		t.Fatal("Telegram final card limit was not enforced")
 	}
+	photoPreview, ok := pool.acquire(cardFairKey(ctx, thumbCard))
+	if !ok {
+		final()
+		preview()
+		t.Fatal("photo preview card was rejected")
+	}
 	web1, ok := pool.acquire(cardFairKey(context.Background(), webCard))
 	if !ok {
 		final()
@@ -58,6 +64,7 @@ func TestTelegramCardPreviewAndFinalDoNotShareFairnessSlot(t *testing.T) {
 		t.Fatal("ordinary web cards must share one per-client slot")
 	}
 	web1()
+	photoPreview()
 	final()
 	preview()
 }
