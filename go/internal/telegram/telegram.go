@@ -459,7 +459,7 @@ func (h *Handler) handleInline(ctx context.Context, inline map[string]any) error
 	// through the progress animation and finally to the full card. Telegram only
 	// returns inline_message_id for inline messages with a keyboard, so the URL
 	// button is transport-only and is cleared as soon as the chosen result arrives.
-	message := placeholderHTML(link, inlineTrace)
+	message := placeholderHTML(h.placeholderCardURL(), link, inlineTrace)
 	content := map[string]any{
 		"rich_message": map[string]any{"html": message},
 	}
@@ -538,6 +538,14 @@ func withQuery(url, pair string) string {
 		return url + "&" + pair
 	}
 	return url + "?" + pair
+}
+
+func (h *Handler) placeholderCardURL() string {
+	base := strings.TrimRight(strings.TrimSpace(h.cfg.PublicBase), "/")
+	if base == "" {
+		return ""
+	}
+	return base + "/api/card/placeholder"
 }
 
 func (h *Handler) cardURL(id string, view model.View) string {

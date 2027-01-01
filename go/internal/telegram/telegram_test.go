@@ -280,7 +280,7 @@ func TestInlineResultAppearsImmediately(t *testing.T) {
 	}
 	richContent, _ := content["rich_message"].(map[string]any)
 	message, _ := richContent["html"].(string)
-	if !strings.HasPrefix(message, "<h2>XPost</h2><p>正在解析…</p>") || strings.Contains(message, "%") {
+	if !strings.HasPrefix(message, `<figure><img src="https://xpost.test/api/card/placeholder"/></figure>`) || strings.Contains(message, "%") {
 		t.Fatalf("inline placeholder lost its lightweight card: %q", message)
 	}
 	if _, thumb := result["thumbnail_url"]; thumb {
@@ -442,7 +442,7 @@ func TestInlineResultPrewarmsExportCardThumbnail(t *testing.T) {
 				t.Fatal("inline result lost its temporary keyboard")
 			}
 			placeholder := richHTML(objectOf(result["input_message_content"]))
-			if !strings.Contains(placeholder, "<h2>XPost</h2><p>正在解析…</p>") || strings.Contains(placeholder, "%") {
+			if !strings.Contains(placeholder, `<figure><img src="https://xpost.test/api/card/placeholder"/></figure>`) || strings.Contains(placeholder, "%") {
 				t.Fatalf("inline placeholder lost its lightweight card: %q", placeholder)
 			}
 
@@ -2628,8 +2628,9 @@ func TestInlineAlwaysAnswersMediaFreePlaceholder(t *testing.T) {
 	}
 	content, _ := result["input_message_content"].(map[string]any)
 	message := richHTML(map[string]any{"rich_message": content["rich_message"]})
-	if strings.Contains(message, "<img") || strings.Contains(message, "<video") {
-		t.Fatalf("inline placeholder must not contain external media: %q", message)
+	if strings.Contains(message, "<video") ||
+		(strings.Contains(message, "<img") && !strings.Contains(message, `<img src="https://xpost.test/api/card/placeholder"`)) {
+		t.Fatalf("inline placeholder must only contain the lightweight placeholder card: %q", message)
 	}
 	if !strings.Contains(message, `<footer><a href="`+query+`">`+query+`</a><br/>#`) {
 		t.Fatalf("inline placeholder = %q", message)
