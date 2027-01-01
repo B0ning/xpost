@@ -71,6 +71,16 @@ func placeholderHTML(link, traceID string) string {
 	return out.String()
 }
 
+// placeholderCardHTML references the fixed placeholder image already uploaded
+// to Telegram. Inline rich content rejects external media URLs but accepts a
+// previously uploaded file through tg://photo?id= and rich_message.media.
+func placeholderCardHTML(link, traceID string) string {
+	var out strings.Builder
+	out.WriteString(`<figure><img src="tg://photo?id=placeholder"/></figure>`)
+	out.WriteString(progressFooter(link, traceID))
+	return out.String()
+}
+
 func progressFooter(link, traceID string) string {
 	link = strings.TrimSpace(link)
 	if link == "" && traceID == "" {
