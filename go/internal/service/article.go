@@ -11,6 +11,7 @@ import (
 
 	"xpost/internal/metrics"
 	"xpost/internal/model"
+	"xpost/internal/progress"
 	"xpost/internal/trace"
 	"xpost/internal/translate"
 )
@@ -157,6 +158,8 @@ func (s *Service) runArticleTranslation(ctx context.Context, key articleTranslat
 	// dispatcher waiting to hand off work after the revision is canceled.
 	var workers sync.WaitGroup
 	count := min(articleWorkers, len(jobs))
+	tracker := progress.From(ctx)
+	tracker.AddUnits(len(jobs))
 	for worker := range count {
 		workers.Go(func() {
 			for i := worker; i < len(jobs) && ctx.Err() == nil; i += count {
@@ -167,6 +170,7 @@ func (s *Service) runArticleTranslation(ctx context.Context, key articleTranslat
 				job := jobs[i]
 				textCtx := translate.WithUnit(ctx, translate.UnitArticle, job.index)
 				output, err := s.cfg.Translator.Translate(textCtx, job.text)
+				tracker.UnitDone()
 				if ctx.Err() != nil {
 					return
 				}

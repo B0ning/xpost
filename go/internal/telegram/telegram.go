@@ -21,6 +21,7 @@ import (
 
 	"xpost/internal/logging"
 	"xpost/internal/model"
+	"xpost/internal/progress"
 	"xpost/internal/rich"
 	"xpost/internal/service"
 	"xpost/internal/trace"
@@ -51,7 +52,6 @@ const (
 	failureReserve     = 10 * time.Second
 	maxDeliveryBudget  = 240 * time.Second
 	failureSendTimeout = 10 * time.Second
-	progressInterval   = 2 * time.Second
 )
 
 // articleTranslateBudget bounds the title/body translation a `-T` delivery
@@ -475,9 +475,7 @@ func (h *Handler) handleInline(ctx context.Context, inline map[string]any) error
 	if fileID := h.placeholderMediaID(ctx); fileID != "" {
 		message = placeholderCardHTML(link, inlineTrace)
 		richMessage["html"] = message
-		richMessage["media"] = []any{map[string]any{
-			"id": "placeholder", "media": map[string]any{"type": "photo", "media": fileID},
-		}}
+		richMessage["media"] = placeholderMedia(fileID)
 	}
 	content := map[string]any{"rich_message": richMessage}
 	result := map[string]any{
@@ -890,6 +888,7 @@ func (h *Handler) handleChosen(ctx context.Context, chosen map[string]any) error
 		comment: target.comment, noFather: target.noFather, noSon: target.noSon,
 		translationOnly: target.translationOnly, noMedia: target.noMedia,
 		photo: target.photo, refresh: target.refresh, link: link,
+		placeholderCard: true,
 	})
 }
 
@@ -953,8 +952,8 @@ func (h *Handler) deliverMessageQuery(ctx context.Context, chatID, replyTo, quer
 		}
 		return nil
 	}
-	// Keep the old ASCII progress animation on the direct-chat path: send one
-	// editable placeholder, then replace it with the final Rich Message.
+	// Send one editable placeholder, which carries the progress frames of a slow
+	// parse and is then replaced with the final Rich Message.
 	if h.cfg.Traces != nil && trace.ID(ctx) == "" {
 		ctx = h.cfg.Traces.ToContext(ctx, h.cfg.Traces.Start())
 	}
@@ -998,6 +997,9 @@ type deliveryTarget struct {
 	// recovery is a deliberate one-shot rewrite of an already-final message.
 	// It appends a visible marker so Telegram cannot answer not_modified.
 	recovery bool
+	// placeholderCard means the message was sent with the A2 image, so progress
+	// frames keep it instead of collapsing the message to text.
+	placeholderCard bool
 }
 
 func targetFlagSuffix(t deliveryTarget) string {
@@ -1085,10 +1087,17 @@ func shortErr(err error) string {
 var errSessionClosed = errors.New("delivery session closed")
 
 // progressEditTimeout bounds one progress HTTP call. Telegram's client timeout
-// is 120s, but a progress edit must never hold the final result for that long;
-// two seconds is enough for a healthy edit and short enough to fall through to
-// the result.
-const progressEditTimeout = 2 * time.Second
+// is 120s, but a progress edit must never hold the final result for that long.
+// Giving up early is not free either: Telegram may still apply an abandoned edit
+// after the final one (see editGate.uncertain), so allow a slow edit to answer.
+const progressEditTimeout = 5 * time.Second
+
+// progressRepairDelays spaces the checks that undo an abandoned progress edit
+// which Telegram applied after the final message. They are dense at first, when
+// a late edit is most likely, and cover about 30 seconds in total.
+var progressRepairDelays = []time.Duration{
+	time.Second, 2 * time.Second, 3 * time.Second, 4 * time.Second, 10 * time.Second, 10 * time.Second,
+}
 
 // inlineReassertTimeout bounds the delayed confirmation edit after a final
 // inline rich or photo message has already succeeded.
@@ -1097,7 +1106,8 @@ const inlineReassertTimeout = 10 * time.Second
 // editGate serializes all writes to one Telegram message. Progress edits and
 // final edits take the same write lock, so a final edit cannot race an older
 // progress edit. finalizing is set before the final HTTP call; any progress
-// edit that arrives afterwards is rejected.
+// edit that arrives afterwards is rejected, unless Telegram definitively refused
+// that final edit and the message therefore still shows progress.
 type editGate struct {
 	mu         sync.Mutex
 	write      sync.Mutex
@@ -1105,6 +1115,11 @@ type editGate struct {
 	finalizing bool
 	closed     bool
 	owners     int
+	// uncertain is set when a progress edit ended without an answer from
+	// Telegram. The lock orders our requests, not their effects: such an edit
+	// can still be applied after the final one. It lives on the gate because a
+	// newer delivery of the same message is exposed to it as well.
+	uncertain bool
 }
 
 type deliverySession struct {
@@ -1114,6 +1129,10 @@ type deliverySession struct {
 	stateMu       sync.Mutex
 	finalAttempts int
 	failureNotice string
+	// lastFinal repeats the newest final edit that Telegram accepted.
+	lastFinal func(context.Context) error
+	// finalUnknown is set when a final edit ended without an answer.
+	finalUnknown bool
 }
 
 // newSession claims the current generation for a delivery. A later delivery
@@ -1164,7 +1183,25 @@ func (s *deliverySession) progress(ctx context.Context, fn func(context.Context)
 
 	editCtx, cancel := context.WithTimeout(ctx, progressEditTimeout)
 	defer cancel()
-	return fn(editCtx)
+	err := fn(editCtx)
+	if editUnanswered(err) {
+		s.gate.mu.Lock()
+		s.gate.uncertain = true
+		s.gate.mu.Unlock()
+	}
+	return err
+}
+
+// editRejected reports that Telegram answered and did not apply the edit.
+func editRejected(err error) bool {
+	var api *apiError
+	return errors.As(err, &api) && api.status < http.StatusInternalServerError && !isNotModified(err)
+}
+
+// editUnanswered reports that an edit may or may not have been applied, now or
+// later: a timeout, a broken connection, a gateway error or an unreadable reply.
+func editUnanswered(err error) bool {
+	return err != nil && !isNotModified(err) && !editRejected(err) && !isSessionClosed(err)
 }
 
 // final marks progress closed before sending the result. The final write lock is
@@ -1187,7 +1224,88 @@ func (s *deliverySession) final(ctx context.Context, fn func(context.Context) er
 	s.stateMu.Lock()
 	s.finalAttempts++
 	s.stateMu.Unlock()
-	return fn(ctx)
+	err := fn(ctx)
+	switch {
+	case err == nil || isNotModified(err):
+		s.setLastFinal(fn)
+	case editUnanswered(err):
+		s.stateMu.Lock()
+		s.finalUnknown = true
+		s.stateMu.Unlock()
+	default:
+		// Rejected, so the message still shows progress and a retry frame is
+		// safe, unless an earlier final may yet be applied or Telegram asked us
+		// to slow down.
+		s.stateMu.Lock()
+		unknown := s.finalUnknown
+		s.stateMu.Unlock()
+		if _, limited := rateLimitWait(err); !limited && !unknown {
+			s.gate.mu.Lock()
+			if s.gate.generation == s.generation {
+				s.gate.finalizing = false
+			}
+			s.gate.mu.Unlock()
+		}
+	}
+	return err
+}
+
+func (s *deliverySession) setLastFinal(fn func(context.Context) error) {
+	s.stateMu.Lock()
+	s.lastFinal = fn
+	s.stateMu.Unlock()
+}
+
+// repairEdit returns the edit that restores the final message, or nil when no
+// progress edit can overwrite it. A failure notice is not worth restoring when
+// the real result may have been applied in the meantime.
+func (s *deliverySession) repairEdit(success bool) func(context.Context) error {
+	s.gate.mu.Lock()
+	uncertain := s.gate.uncertain
+	s.gate.mu.Unlock()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if !uncertain || (!success && s.finalUnknown) {
+		return nil
+	}
+	return s.lastFinal
+}
+
+// settle ends a delivery's ownership of its message. If a progress edit went
+// unanswered, it first repeats the final edit a few times: Telegram answers
+// "message is not modified" while the final message is intact, and restores it
+// if the late progress edit replaced it. A newer delivery supersedes the repair.
+func (h *Handler) settle(ctx context.Context, session *deliverySession, success bool) {
+	repair := session.repairEdit(success)
+	if repair == nil {
+		session.release(h)
+		return
+	}
+	base := context.WithoutCancel(ctx)
+	go func() {
+		defer session.release(h)
+		for _, delay := range progressRepairDelays {
+			time.Sleep(delay)
+			editCtx, cancel := context.WithTimeout(base, inlineReassertTimeout)
+			err := session.reassert(editCtx, repair)
+			cancel()
+			switch {
+			case err == nil:
+				trace.Log(base, "progress-repair", "final message rewritten")
+				logging.Warn(base, "final message rewritten after unanswered progress edit")
+			case isNotModified(err):
+				trace.Log(base, "progress-repair", "final message intact")
+			case isSessionClosed(err):
+				trace.Log(base, "progress-repair", "superseded")
+				return
+			default:
+				trace.Log(base, "progress-repair", "failed outcome=%s", botOutcome(0, nil, err))
+				if _, limited := rateLimitWait(err); editRejected(err) && !limited {
+					return // For example, the user deleted the message.
+				}
+			}
+		}
+	}()
 }
 
 // reassert lets the owning session force one more final edit after its final
@@ -1355,7 +1473,7 @@ func (h *Handler) handoffInlineReassert(ctx context.Context, session *deliverySe
 	delay := h.cfg.InlineReassertDelay
 	base := context.WithoutCancel(ctx)
 	go func() {
-		defer session.release(h)
+		defer h.settle(base, session, true)
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		<-timer.C
@@ -1364,6 +1482,7 @@ func (h *Handler) handoffInlineReassert(ctx context.Context, session *deliverySe
 		err := session.reassert(editCtx, retry)
 		switch {
 		case err == nil || isNotModified(err):
+			session.setLastFinal(retry)
 			trace.Log(base, "reassert", "inline final reasserted")
 		case isSessionClosed(err):
 			trace.Log(base, "reassert", "superseded")
@@ -1506,12 +1625,12 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 	}
 	session := h.newSession(key)
 	handedOff := false
+	success := false
 	defer func() {
 		if !handedOff {
-			session.release(h)
+			h.settle(ctx, session, success)
 		}
 	}()
-	success := false
 	superseded := false
 	terminalStatus := "accepted"
 	defer func() {
@@ -1576,10 +1695,15 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 	// editMessageReplyMarkup first: two concurrent edits race on Telegram and
 	// can restore the placeholder after the result has already been rendered.
 	runner := newQuietRunner(ctx)
+	if !target.quiet {
+		ctx, runner = newProgress(ctx, styleFor(target.id), linkOnly(target.link), traceID, h.progressEditor(ctx, session, target))
+	}
 	defer runner.stop()
+	tracker := progress.From(ctx)
 
 	id := target.id
 	if target.kind == "article" {
+		tracker.Advance(progress.StageResolve)
 		resolved, err := h.svc.Resolve(ctx, "/i/article/"+id)
 		if err != nil {
 			runner.stop()
@@ -1597,7 +1721,7 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 		trace.Log(ctx, "parse-cache", "cache=base/full outcome=refresh")
 		logging.Info(ctx, "refresh requested", "kind", target.kind)
 	}
-	runner.set(0.35)
+	tracker.Advance(progress.StageFetch)
 	view := target.view()
 	// Parsing must finish, not time out: translation, parent and quote chains can
 	// legitimately take a while, and a truncated result is worse than a slow one.
@@ -1612,15 +1736,14 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 	}
 	trace.Log(ctx, "lookup", "ok text=%d media=%d quote=%v parent=%v translation=%v",
 		len([]rune(tweet.Text)), len(tweet.Media), tweet.Quote != nil, tweet.Parent != nil, tweet.Translation != "")
-	runner.set(0.68)
 	if view.TranslationOnly && tweet.Article != nil {
 		h.svc.TranslateArticleWithin(ctx, tweet.Article, articleTranslateBudget)
 	}
 	tweet = h.svc.Present(tweet, view)
-	// Stop the progress worker before any final-send work. stop() joins the
+	// Stop the progress worker before any final-send work. sending() joins the
 	// worker; its last HTTP call is bounded by progressEditTimeout. From here
-	// on, only the final sender may write to this message.
-	runner.stop()
+	// on, only this goroutine may write to this message, one edit at a time.
+	runner.sending()
 	finalCtx, finalCancel, attemptLimit := h.finalBudget(ctx)
 	defer finalCancel()
 	if target.kind == "article" {
@@ -1824,6 +1947,9 @@ func (h *Handler) deliver(ctx context.Context, target deliveryTarget) error {
 			continue
 		}
 		seen[html] = true
+		if editErr != nil {
+			runner.retrying(session.attempts() + 1)
+		}
 		editErr = h.editRichAttempt(finalCtx, attemptLimit, session, target, html)
 		if isSessionClosed(editErr) {
 			superseded = true
@@ -2215,6 +2341,41 @@ func (h *Handler) editInlineRich(ctx context.Context, inlineMessageID, html stri
 	})
 }
 
+// editInlinePlaceholder edits an inline message that keeps the A2 image.
+func (h *Handler) editInlinePlaceholder(ctx context.Context, inlineMessageID, html, fileID string) error {
+	return h.request(ctx, "editMessageText", map[string]any{
+		"inline_message_id": inlineMessageID,
+		"rich_message":      map[string]any{"html": placeholderFigure + html, "media": placeholderMedia(fileID)},
+		"reply_markup":      emptyMarkup(),
+	})
+}
+
+// progressEditor returns the function that writes one progress frame for a
+// delivery. Calls are sequential: first from the worker, then, after it has been
+// joined, from the delivery goroutine.
+func (h *Handler) progressEditor(ctx context.Context, session *deliverySession, target deliveryTarget) func(string) error {
+	fileID := ""
+	if target.placeholderCard {
+		fileID = h.cachedPlaceholderID()
+	}
+	return func(value string) error {
+		return session.progress(ctx, func(editCtx context.Context) error {
+			if target.inlineMessageID == "" {
+				return h.editChatRich(editCtx, target.chatID, target.messageID, value)
+			}
+			if fileID != "" {
+				err := h.editInlinePlaceholder(editCtx, target.inlineMessageID, value, fileID)
+				if _, limited := rateLimitWait(err); limited || !editRejected(err) {
+					return err
+				}
+				// The image is decoration; the status is the point.
+				fileID = ""
+			}
+			return h.editInlineRich(editCtx, target.inlineMessageID, value)
+		})
+	}
+}
+
 func (h *Handler) editPhoto(ctx context.Context, target deliveryTarget, photoURL string) error {
 	media := map[string]any{"type": "photo", "media": photoURL}
 	payload := map[string]any{"media": media, "reply_markup": emptyMarkup()}
@@ -2411,6 +2572,21 @@ func failureNoticeOutcome(err error) string {
 
 func emptyMarkup() map[string]any {
 	return map[string]any{"inline_keyboard": []any{}}
+}
+
+func placeholderMedia(fileID string) []any {
+	return []any{map[string]any{
+		"id": "placeholder", "media": map[string]any{"type": "photo", "media": fileID},
+	}}
+}
+
+// cachedPlaceholderID never uploads and never waits for an upload.
+func (h *Handler) cachedPlaceholderID() string {
+	if !h.placeholderMu.TryLock() {
+		return ""
+	}
+	defer h.placeholderMu.Unlock()
+	return h.placeholderFileID
 }
 
 func (h *Handler) placeholderMediaID(ctx context.Context) string {
@@ -2911,107 +3087,4 @@ func text(value any) string {
 		return number.String()
 	}
 	return ""
-}
-
-// progressRunner owns the only goroutine allowed to write progress. It sends a
-// stage only while the delivery is actually waiting, at most once per interval;
-// stop() closes the gate, joins the worker, and the final sender then owns the
-// message. There is no detached emit goroutine and no 90% write after final.
-type progressRunner struct {
-	ctx     context.Context
-	style   progressStyle
-	link    string
-	traceID string
-	edit    func(string) error
-	updates chan progressStage
-	finish  chan struct{}
-	done    chan struct{}
-	once    sync.Once
-	shown   float64
-}
-
-type progressStage struct {
-	ratio float64
-}
-
-// newQuietRunner is a progress runner that does nothing: it is used when an
-// existing message is re-rendered in place, where a progress bar would flicker
-// over content the user already has.
-func newQuietRunner(ctx context.Context) *progressRunner {
-	r := &progressRunner{
-		ctx: ctx, updates: make(chan progressStage, 8),
-		finish: make(chan struct{}), done: make(chan struct{}),
-	}
-	close(r.done)
-	return r
-}
-
-func (h *Handler) newProgress(ctx context.Context, style progressStyle, link, traceID string, edit func(string) error) *progressRunner {
-	r := &progressRunner{
-		ctx: ctx, style: style, link: link, traceID: traceID, edit: edit,
-		updates: make(chan progressStage, 8),
-		finish:  make(chan struct{}),
-		done:    make(chan struct{}),
-		shown:   0.12,
-	}
-	go r.loop()
-	return r
-}
-
-func (r *progressRunner) set(ratio float64) {
-	select {
-	case r.updates <- progressStage{ratio: ratio}:
-	default:
-	}
-}
-
-// stop closes the progress gate and joins the single worker. The worker may be
-// inside one bounded Telegram edit; that call has progressEditTimeout. After
-// stop returns no progress write can start, and the final sender can proceed
-// without racing a detached goroutine.
-func (r *progressRunner) stop() {
-	r.once.Do(func() {
-		close(r.finish)
-		<-r.done
-		if r.edit != nil {
-			trace.Log(r.ctx, "progress", "worker joined; handing off to final delivery")
-		}
-	})
-}
-
-func (r *progressRunner) loop() {
-	defer close(r.done)
-	if r.edit == nil {
-		return
-	}
-	target := r.shown
-	timer := time.NewTimer(progressInterval)
-	defer timer.Stop()
-	for {
-		select {
-		case stage := <-r.updates:
-			if stage.ratio > target {
-				target = stage.ratio
-			}
-		case <-timer.C:
-			// A stage is sent only when the delivery is still waiting. If the
-			// lookup finished first, stop() closes finish and this branch never
-			// writes.
-			select {
-			case <-r.finish:
-				return
-			default:
-			}
-			if target > r.shown {
-				trace.Log(r.ctx, "progress", "ratio=%.2f", target)
-				_ = r.edit(waitingHTML(r.link, r.traceID))
-				r.shown = target
-			}
-			timer.Reset(progressInterval)
-		case <-r.finish:
-			return
-		case <-r.ctx.Done():
-			return
-		}
-	}
 }

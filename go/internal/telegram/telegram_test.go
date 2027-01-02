@@ -15,7 +15,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"xpost/internal/logging"
@@ -721,16 +720,21 @@ func TestChosenInlineClearsKeyboardThenFinal(t *testing.T) {
 		}
 		events, _ := handler.cfg.Traces.Snapshot(match[1])
 		var handoffs int
+		var handoff, finalStart uint64
 		for _, event := range events {
 			if event.Bot != nil && event.Bot.Method == "editMessageReplyMarkup" {
 				t.Fatalf("chosen inline sent a separate keyboard edit: %+v", event)
 			}
 			if event.Stage == "progress" && event.Detail == "worker joined; handing off to final delivery" {
 				handoffs++
+				handoff = event.Seq
+			}
+			if event.Stage == "bot_start" && event.Bot != nil && event.Bot.Kind == "final_rich" {
+				finalStart = event.Seq
 			}
 		}
-		if handoffs != 0 {
-			t.Fatalf("inline placeholder must stay until final edit, got %d progress handoffs", handoffs)
+		if handoffs != 1 || handoff >= finalStart {
+			t.Fatalf("want one joined progress handoff before final edit, got %d (handoff %d, final %d)", handoffs, handoff, finalStart)
 		}
 	})
 
@@ -1012,7 +1016,7 @@ func TestSplitQueryStripsTrackingParams(t *testing.T) {
 func TestProgressBarsKeepFullWidthAndMatchedCells(t *testing.T) {
 	for index, style := range progressStyles {
 		for _, pct := range []int{0, 12, 35, 68, 90, 100} {
-			doc := progressHTML(style, float64(pct)/100, "", "")
+			doc := progressHTML(style, float64(pct)/100, "", "", "")
 			line := strings.TrimSuffix(strings.TrimPrefix(doc, "<p>["), fmt.Sprintf("] %d%%</p>", pct))
 			cells := []rune(line)
 			if len(cells) != progressWidth {
@@ -1029,91 +1033,6 @@ func TestProgressBarsKeepFullWidthAndMatchedCells(t *testing.T) {
 			}
 		}
 	}
-}
-
-func TestProgressHTMLUsesFooter(t *testing.T) {
-	link := "https://x.com/alice/status/123456"
-	text := progressHTML(progressStyles[0], 0.35, link, "ABC123")
-	if !strings.Contains(text, "<p>[########") || !strings.Contains(text, "] 35%</p>") {
-		t.Fatalf("progress body = %q", text)
-	}
-	if strings.Contains(text, "正在读取推文") {
-		t.Fatalf("progress must not carry a text hint: %q", text)
-	}
-	if !strings.Contains(text, `<footer><a href="`+link+`">`+link+`</a><br/>#ABC123</footer>`) {
-		t.Fatalf("progress footer = %q", text)
-	}
-	if strings.Contains(text, "正在封装") || strings.Contains(text, "正在整理") {
-		t.Fatalf("progress label must stay fixed: %q", text)
-	}
-}
-
-// The single worker sends only while a delivery is waiting, advances stages
-// monotonically, and cannot write after stop(). synctest advances the timer
-// without wall-clock sleeps.
-func TestProgressWorkerStagesOnlyWhileWaiting(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		handler := &Handler{}
-		var edits []string
-		runner := handler.newProgress(context.Background(), progressStyles[0],
-			"https://x.com/alice/status/1", "ABCDEFGH", func(value string) error {
-				edits = append(edits, value)
-				return nil
-			})
-		runner.set(0.35)
-		time.Sleep(progressInterval + time.Second)
-		runner.set(0.68)
-		time.Sleep(progressInterval + time.Second)
-		runner.stop()
-
-		if len(edits) != 2 || !strings.Contains(edits[0], "正在解析") || !strings.Contains(edits[1], "正在解析") || strings.Contains(edits[0], "%") {
-			t.Fatalf("progress edits = %#v, want waiting placeholders without a percentage", edits)
-		}
-		for _, edit := range edits {
-			if !strings.Contains(edit, `<footer><a href="https://x.com/alice/status/1">https://x.com/alice/status/1</a><br/>#ABCDEFGH</footer>`) {
-				t.Fatalf("progress frame lost its footer: %q", edit)
-			}
-		}
-		before := len(edits)
-		runner.set(0.90)
-		time.Sleep(progressInterval)
-		if len(edits) != before {
-			t.Fatalf("progress wrote after stop: %#v", edits[before:])
-		}
-	})
-}
-
-// stop() joins the worker: an edit already in flight must finish before stop
-// returns, so the final sender cannot race it.
-func TestProgressStopJoinsInflightEdit(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		handler := &Handler{}
-		entered := make(chan struct{})
-		release := make(chan struct{})
-		runner := handler.newProgress(context.Background(), progressStyles[0],
-			"https://x.com/alice/status/1", "ABCDEFGH", func(string) error {
-				close(entered)
-				<-release
-				return nil
-			})
-		runner.set(0.35)
-		time.Sleep(progressInterval + time.Second)
-		<-entered
-
-		stopped := make(chan struct{})
-		go func() {
-			runner.stop()
-			close(stopped)
-		}()
-		synctest.Wait()
-		select {
-		case <-stopped:
-			t.Fatal("stop returned before the in-flight edit finished")
-		default:
-		}
-		close(release)
-		<-stopped
-	})
 }
 
 // A newer delivery must invalidate the old generation: its final edit and any
@@ -2338,7 +2257,6 @@ func TestPhotoOnlyFallbackSkipsVideoVariants(t *testing.T) {
 // The direct-send fallback must keep the export card when only a video
 // rendition is rejected, mirroring the edit ladder.
 func TestDirectSendFallbackKeepsExportCardOnVideoRejection(t *testing.T) {
-	t.Skip("progress placeholder bar removed; fallback path covered by other tests")
 	rt := &roundTripFake{}
 	rt.handle = func(req *http.Request, method string, payload map[string]any) (*http.Response, error) {
 		if method != "sendRichMessage" {
@@ -2346,7 +2264,7 @@ func TestDirectSendFallbackKeepsExportCardOnVideoRejection(t *testing.T) {
 		}
 		// Direct-send proxies videos through /api/video, so match the encoded
 		// rendition path rather than the raw CDN URL.
-		if payloadIsProgress(payload) || strings.Contains(richHTML(payload), "1280x720") {
+		if strings.Contains(richHTML(payload), "正在解析") || strings.Contains(richHTML(payload), "1280x720") {
 			return &http.Response{
 				StatusCode: http.StatusBadRequest,
 				Header:     http.Header{"content-type": []string{"application/json"}},
@@ -2366,7 +2284,7 @@ func TestDirectSendFallbackKeepsExportCardOnVideoRejection(t *testing.T) {
 		t.Fatalf("delivery: %v", err)
 	}
 	sends := rt.find("sendRichMessage")
-	// Progress placeholder rejected, card + 720p proxy rejected, card + 480p accepted.
+	// Waiting placeholder rejected, card + 720p proxy rejected, card + 480p accepted.
 	if len(sends) != 3 {
 		t.Fatalf("sendRichMessage calls = %d, want placeholder then 720p and 480p card tiers", len(sends))
 	}

@@ -16,6 +16,7 @@ import (
 
 	"xpost/internal/dependency"
 	"xpost/internal/logging"
+	"xpost/internal/progress"
 	"xpost/internal/provider"
 	"xpost/internal/trace"
 )
@@ -548,6 +549,8 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 		providerID: entry.provider.ID, providerName: entry.provider.Name,
 	}
 	explicit := false
+	clearRetry := func() {}
+	defer func() { clearRetry() }()
 	var lastErr error
 	var lastFailure attemptFailure
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -641,6 +644,8 @@ func (e *providerEngine) tryProvider(ctx context.Context, entry chainCandidate, 
 			}
 		}
 		if willRetry {
+			clearRetry()
+			clearRetry = progress.From(ctx).Begin(progress.Note{Kind: progress.NoteTranslateRetry, Attempt: attempt + 1, Max: maxAttempts})
 			e.traceAttempt(ctx, entry, attempt, maxAttempts, failure.class, failure.detail, elapsed, "failure", fallback, sanitize)
 			if delay > 0 {
 				if sleepErr := e.sleep(ctx, delay); sleepErr != nil {
@@ -710,10 +715,13 @@ func (e *providerEngine) translateSingle(ctx context.Context, value string) (str
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
+		clearFallback := func() {}
 		if index > 0 {
 			e.metrics.fallbacks.Add(1)
+			clearFallback = progress.From(ctx).Begin(progress.Note{Kind: progress.NoteTranslateFallback, Attempt: index + 1, Max: len(ordered)})
 		}
 		text, summary, err := e.tryProvider(ctx, entry, value, index > 0, index+1 < len(ordered), sanitize)
+		clearFallback()
 		runs = append(runs, summary)
 		if err == nil {
 			groupName, providerName := summary.groupName, summary.providerName

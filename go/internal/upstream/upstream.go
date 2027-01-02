@@ -19,6 +19,7 @@ import (
 	"xpost/internal/dependency"
 	"xpost/internal/metrics"
 	"xpost/internal/model"
+	"xpost/internal/progress"
 	"xpost/internal/trace"
 )
 
@@ -137,11 +138,16 @@ func (c *Client) FetchStatus(ctx context.Context, id string) (status map[string]
 	defer hedge.Stop()
 	hedgeC := hedge.C
 	var fallbackError error
+	clearSlow := func() {}
+	defer func() { clearSlow() }()
 	startVX := func(reason string) {
 		if vxStarted {
 			return
 		}
 		vxStarted = true
+		if reason == "slow_primary" {
+			clearSlow = progress.From(ctx).Begin(progress.Note{Kind: progress.NoteMirrorSlow})
+		}
 		trace.Log(opCtx, "upstream-hedge", "mirror=vx reason=%s elapsed_ms=%d operation_id=%d",
 			reason, time.Since(started).Milliseconds(), op.id)
 		vxCh = start(func() (map[string]any, error) { return c.fetchVX(tasksCtx, id) })
@@ -174,6 +180,7 @@ func (c *Client) FetchStatus(ctx context.Context, id string) (status map[string]
 			}
 			fallbackError = mergeFailure(fallbackError, result.err)
 			fallbackStarted = true
+			defer progress.From(ctx).Begin(progress.Note{Kind: progress.NoteMirrorFallback})()
 			trace.Log(opCtx, "upstream-fallback", "mirror=fx-fallback reason=primary_error elapsed_ms=%d operation_id=%d",
 				time.Since(started).Milliseconds(), op.id)
 			fallbackCh = start(func() (map[string]any, error) { return c.fetchFx(tasksCtx, c.cfg.FXFallback, "fx-fallback", id) })
@@ -705,6 +712,7 @@ func (c *Client) doWithRetry(ctx context.Context, req *http.Request, mirror, end
 	var lastErr error
 	for index := range 2 {
 		if index > 0 {
+			defer progress.From(ctx).Begin(progress.Note{Kind: progress.NoteMirrorRetry, Attempt: index + 1, Max: 2})()
 			select {
 			case <-time.After(200 * time.Millisecond):
 			case <-ctx.Done():

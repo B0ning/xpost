@@ -225,11 +225,12 @@ func botTextPlaceholder(message string) (int, bool) {
 
 // A percentage in post text or a quoted bar inside a final message is content.
 func botProgress(doc string) (int, bool) {
-	body, ok := strings.CutPrefix(doc, "<p>")
+	body, ok := strings.CutPrefix(strings.TrimPrefix(doc, placeholderFigure), "<p>")
 	if !ok || !strings.HasPrefix(body, "[") {
 		return 0, false
 	}
 	line, rest, ok := strings.Cut(body, "</p>")
+	rest = rest[len(progressStatusPattern.FindString(rest)):]
 	if !ok || (rest != "" && (!strings.HasPrefix(rest, "<footer>") || !strings.HasSuffix(rest, "</footer>") || strings.Contains(rest, "</p>"))) {
 		return 0, false
 	}

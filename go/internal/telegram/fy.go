@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"xpost/internal/logging"
+	"xpost/internal/progress"
 	"xpost/internal/rich"
 	"xpost/internal/trace"
 	"xpost/internal/translate"
@@ -347,6 +348,9 @@ func (h *Handler) handleChosenTextTranslate(ctx context.Context, chosen map[stri
 	}
 	delivered := false
 	defer func() { h.end(key, delivered) }()
+	// The session orders progress frames and the final edit of this message.
+	session := h.newSession(key)
+	defer func() { h.settle(ctx, session, delivered) }()
 
 	resolveTarget := inlineTarget{kind: "text", id: target.id, actor: updateActorKey(chosen)}
 	resolvedCtx, _, resolved, lineageReason := h.resolveTrace(ctx, target.trace, resolveTarget, "", inlineMessageID)
@@ -362,7 +366,7 @@ func (h *Handler) handleChosenTextTranslate(ctx context.Context, chosen map[stri
 	if !h.fyLimiter.Allow(updateUserKey(chosen)) {
 		trace.Log(ctx, "fy", "chosen rate limited reason=rate_limited")
 		logging.Warn(ctx, "text translate rate limited", "lane", "chosen", "reason", "rate_limited")
-		attempts, fallbackReason, editOutcome, err := h.editTextTranslateFailure(ctx, inlineMessageID, textTranslateRateLimited, traceID)
+		attempts, fallbackReason, editOutcome, err := h.editTextTranslateFailure(ctx, session, inlineMessageID, textTranslateRateLimited, traceID)
 		logTextTranslateEdit(ctx, textTranslateFailureCode(textTranslateRateLimited), err, attempts, fallbackReason, editOutcome)
 		delivered = err == nil || isNotModified(err)
 		return err
@@ -370,14 +374,15 @@ func (h *Handler) handleChosenTextTranslate(ctx context.Context, chosen map[stri
 	if h.svc == nil || h.svc.Translator() == nil {
 		trace.Log(ctx, "fy", "translator unavailable reason=translator_unavailable")
 		logging.Warn(ctx, "text translate unavailable", "lane", "chosen", "reason", "translator_unavailable")
-		attempts, fallbackReason, editOutcome, err := h.editTextTranslateFailure(ctx, inlineMessageID, textTranslateFailed, traceID)
+		attempts, fallbackReason, editOutcome, err := h.editTextTranslateFailure(ctx, session, inlineMessageID, textTranslateFailed, traceID)
 		logTextTranslateEdit(ctx, textTranslateFailureCode(textTranslateFailed), err, attempts, fallbackReason, editOutcome)
 		delivered = err == nil || isNotModified(err)
 		return err
 	}
 
-	runner := newQuietRunner(ctx)
-	runner.set(0.5)
+	ctx, runner := newProgress(ctx, styleFor(target.id), "", traceID,
+		h.progressEditor(ctx, session, deliveryTarget{inlineMessageID: inlineMessageID}))
+	progress.From(ctx).AddUnits(1)
 	trace.Log(ctx, "fy", "translate started runes=%d", len([]rune(target.textSource)))
 	translated, translateErr := func() (string, error) {
 		defer runner.stop()
@@ -387,7 +392,7 @@ func (h *Handler) handleChosenTextTranslate(ctx context.Context, chosen map[stri
 		reason, errorClass := translateFailureFields(translateErr, translated)
 		trace.Log(ctx, "fy", "translate failed reason=%s error_class=%s", reason, errorClass)
 		logging.Warn(ctx, "text translate failed", "lane", "chosen", "reason", reason, "error_class", errorClass)
-		attempts, fallbackReason, editOutcome, err := h.editTextTranslateFailure(ctx, inlineMessageID, textTranslateFailed, traceID)
+		attempts, fallbackReason, editOutcome, err := h.editTextTranslateFailure(ctx, session, inlineMessageID, textTranslateFailed, traceID)
 		logTextTranslateEdit(ctx, textTranslateFailureCode(textTranslateFailed), err, attempts, fallbackReason, editOutcome)
 		delivered = err == nil || isNotModified(err)
 		return err
@@ -399,7 +404,7 @@ func (h *Handler) handleChosenTextTranslate(ctx context.Context, chosen map[stri
 		richDocument = ""
 	}
 	plain := rich.BuildTextTranslationPlain(target.textSource, translated)
-	attempts, fallbackReason, editOutcome, editErr := h.editTextTranslateFinal(ctx, inlineMessageID, richDocument, plain)
+	attempts, fallbackReason, editOutcome, editErr := h.editTextTranslateFinal(ctx, session, inlineMessageID, richDocument, plain)
 	delivered = editErr == nil || isNotModified(editErr)
 	if editErr != nil {
 		errorClass := translateEditErrorClass(editErr)
@@ -519,23 +524,23 @@ func isTextTranslateRichFallback(err error) bool {
 // editTextTranslateFinal replaces the placeholder with the rich document or
 // falls back to plain text when Telegram rejects the rich shape. Every path
 // clears the temporary keyboard.
-func (h *Handler) editTextTranslateFinal(ctx context.Context, inlineMessageID, richDocument, plain string) (int, string, string, error) {
+func (h *Handler) editTextTranslateFinal(ctx context.Context, session *deliverySession, inlineMessageID, richDocument, plain string) (int, string, string, error) {
 	return h.editTextTranslateWith(ctx, richDocument, plain,
 		func(editCtx context.Context, html string) error {
-			return h.editInlineRich(editCtx, inlineMessageID, html)
+			return session.final(editCtx, func(callCtx context.Context) error { return h.editInlineRich(callCtx, inlineMessageID, html) })
 		},
 		func(editCtx context.Context, text string) error {
-			return h.editInlineText(editCtx, inlineMessageID, text)
+			return session.final(editCtx, func(callCtx context.Context) error { return h.editInlineText(callCtx, inlineMessageID, text) })
 		})
 }
 
-func (h *Handler) editChatTextTranslateFinal(ctx context.Context, chatID, messageID, richDocument, plain string) (int, string, string, error) {
+func (h *Handler) editChatTextTranslateFinal(ctx context.Context, session *deliverySession, chatID, messageID, richDocument, plain string) (int, string, string, error) {
 	return h.editTextTranslateWith(ctx, richDocument, plain,
 		func(editCtx context.Context, html string) error {
-			return h.editChatRich(editCtx, chatID, messageID, html)
+			return session.final(editCtx, func(callCtx context.Context) error { return h.editChatRich(callCtx, chatID, messageID, html) })
 		},
 		func(editCtx context.Context, text string) error {
-			return h.editChatText(editCtx, chatID, messageID, text)
+			return session.final(editCtx, func(callCtx context.Context) error { return h.editChatText(callCtx, chatID, messageID, text) })
 		})
 }
 
@@ -687,7 +692,7 @@ func logTextTranslateTerminal(ctx context.Context, code, notice string, attempts
 		slog.String("fallback_reason", fallbackReason), slog.String("client_result", "unknown"))
 }
 
-func (h *Handler) editTextTranslateFailure(ctx context.Context, inlineMessageID, message, traceID string) (int, string, string, error) {
+func (h *Handler) editTextTranslateFailure(ctx context.Context, session *deliverySession, inlineMessageID, message, traceID string) (int, string, string, error) {
 	timeout := h.cfg.FailureReserve
 	if timeout <= 0 {
 		timeout = failureSendTimeout
@@ -696,11 +701,11 @@ func (h *Handler) editTextTranslateFailure(ctx context.Context, inlineMessageID,
 	defer cancel()
 	richDocument := "<p>❌ " + html.EscapeString(message) + "（错误码：" + textTranslateFailureCode(message) + "）</p>" + progressFooter("", traceID)
 	plain := textTranslateFailureText(message, traceID)
-	attempts, fallbackReason, outcome, err := h.editTextTranslateFinal(failCtx, inlineMessageID, richDocument, plain)
+	attempts, fallbackReason, outcome, err := h.editTextTranslateFinal(failCtx, session, inlineMessageID, richDocument, plain)
 	return attempts, fallbackReason, outcome, err
 }
 
-func (h *Handler) editChatTextTranslateFailure(ctx context.Context, chatID, messageID, message, traceID string) (int, string, string, error) {
+func (h *Handler) editChatTextTranslateFailure(ctx context.Context, session *deliverySession, chatID, messageID, message, traceID string) (int, string, string, error) {
 	timeout := h.cfg.FailureReserve
 	if timeout <= 0 {
 		timeout = failureSendTimeout
@@ -709,7 +714,7 @@ func (h *Handler) editChatTextTranslateFailure(ctx context.Context, chatID, mess
 	defer cancel()
 	richDocument := "<p>❌ " + html.EscapeString(message) + "（错误码：" + textTranslateFailureCode(message) + "）</p>" + progressFooter("", traceID)
 	plain := textTranslateFailureText(message, traceID)
-	attempts, fallbackReason, outcome, err := h.editChatTextTranslateFinal(failCtx, chatID, messageID, richDocument, plain)
+	attempts, fallbackReason, outcome, err := h.editChatTextTranslateFinal(failCtx, session, chatID, messageID, richDocument, plain)
 	return attempts, fallbackReason, outcome, err
 }
 
@@ -781,8 +786,12 @@ func (h *Handler) handleMessageTranslate(ctx context.Context, chatID, replyTo, u
 			return errTelegramMessageIDMissing
 		}
 	}
-	runner := newQuietRunner(ctx)
-	runner.set(0.5)
+	delivered := false
+	session := h.newSession("fy:" + chatID + ":" + placeholderID)
+	defer func() { h.settle(ctx, session, delivered) }()
+	ctx, runner := newProgress(ctx, styleFor(textTranslateHash(source)), "", traceID,
+		h.progressEditor(ctx, session, deliveryTarget{chatID: chatID, messageID: placeholderID}))
+	progress.From(ctx).AddUnits(1)
 	trace.Log(ctx, "fy", "chat translate started runes=%d", len([]rune(source)))
 	translated, translateErr := func() (string, error) {
 		defer runner.stop()
@@ -792,7 +801,7 @@ func (h *Handler) handleMessageTranslate(ctx context.Context, chatID, replyTo, u
 		reason, errorClass := translateFailureFields(translateErr, translated)
 		trace.Log(ctx, "fy", "translate failed reason=%s error_class=%s", reason, errorClass)
 		logging.Warn(ctx, "text translate failed", "lane", "chat", "reason", reason, "error_class", errorClass)
-		attempts, fallbackReason, editOutcome, err := h.editChatTextTranslateFailure(ctx, chatID, placeholderID, textTranslateFailed, traceID)
+		attempts, fallbackReason, editOutcome, err := h.editChatTextTranslateFailure(ctx, session, chatID, placeholderID, textTranslateFailed, traceID)
 		logTextTranslateEdit(ctx, textTranslateFailureCode(textTranslateFailed), err, attempts, fallbackReason, editOutcome)
 		return err
 	}
@@ -802,7 +811,7 @@ func (h *Handler) handleMessageTranslate(ctx context.Context, chatID, replyTo, u
 		richDocument = ""
 	}
 	plain := rich.BuildTextTranslationPlain(source, translated)
-	attempts, fallbackReason, editOutcome, editErr := h.editChatTextTranslateFinal(ctx, chatID, placeholderID, richDocument, plain)
+	attempts, fallbackReason, editOutcome, editErr := h.editChatTextTranslateFinal(ctx, session, chatID, placeholderID, richDocument, plain)
 	if editErr != nil {
 		errorClass := translateEditErrorClass(editErr)
 		trace.Log(ctx, "fy", "edit failed reason=edit_failed error_class=%s", errorClass)
@@ -810,6 +819,7 @@ func (h *Handler) handleMessageTranslate(ctx context.Context, chatID, replyTo, u
 		logTextTranslateEdit(ctx, "TELEGRAM_DELIVERY_FAILED", editErr, attempts, fallbackReason, "")
 		return editErr
 	}
+	delivered = true
 	trace.Log(ctx, "fy", "delivered")
 	logTextTranslateTerminal(ctx, "", editOutcome, attempts, fallbackReason)
 	return nil
