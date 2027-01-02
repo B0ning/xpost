@@ -11,6 +11,7 @@ import (
 
 	"xpost/internal/metrics"
 	"xpost/internal/model"
+	"xpost/internal/progress"
 	"xpost/internal/trace"
 	"xpost/internal/translate"
 	"xpost/internal/upstream"
@@ -168,6 +169,7 @@ func (s *Service) buildThread(ctx context.Context, key fullKey, translateNodes b
 	root := *source
 	var partial atomic.Bool
 	var wg sync.WaitGroup
+	tracker := progress.From(ctx)
 	enrich := func(node, base *model.Tweet, path []string, unit translate.Unit, unitIndex int) {
 		if node.Article != nil && node.Article.ContentLimited {
 			partial.Store(true)
@@ -176,6 +178,7 @@ func (s *Service) buildThread(ctx context.Context, key fullKey, translateNodes b
 			node.Quote, node.QuoteOmitted, node.QuoteUnavailable, node.QuoteCycle = nil, 0, false, false
 			trace.Log(ctx, "parse-quotes", "outcome=skipped reason=view")
 		} else if base.Quote != nil || base.QuoteUnavailable || base.QuoteOmitted > 0 {
+			tracker.Advance(progress.StageContext)
 			wg.Go(func() {
 				if !s.enrichQuote(ctx, node, base, path) {
 					partial.Store(true)
@@ -194,7 +197,9 @@ func (s *Service) buildThread(ctx context.Context, key fullKey, translateNodes b
 			trace.Log(ctx, "parse-quotes", "outcome=skipped reason=absent")
 		}
 		if translateNodes && s.cfg.Translator != nil && !node.Tombstone && translate.ShouldTranslate(node.Text, node.Lang) {
+			tracker.AddUnits(1)
 			wg.Go(func() {
+				defer tracker.UnitDone()
 				textCtx := translate.WithUnit(ctx, unit, unitIndex)
 				text, err := s.cfg.Translator.Translate(textCtx, node.Text)
 				if err != nil {
@@ -229,6 +234,7 @@ func (s *Service) buildThread(ctx context.Context, key fullKey, translateNodes b
 	if key.noFather {
 		outcome, reason = "skipped", "view"
 	} else if target := root.ReplyingTo; target != nil && target.ID != "" {
+		tracker.Advance(progress.StageContext)
 		cursor := &root
 		for target != nil && target.ID != "" {
 			if slices.Contains(path, target.ID) {
@@ -355,7 +361,9 @@ func (s *Service) translateQuoteTree(ctx context.Context, tweet *model.Tweet) bo
 			continue
 		}
 		node, quoteDepth := cursor, depth
+		progress.From(ctx).AddUnits(1)
 		wg.Go(func() {
+			defer progress.From(ctx).UnitDone()
 			textCtx := translate.WithUnit(ctx, translate.UnitQuote, quoteDepth)
 			text, err := s.cfg.Translator.Translate(textCtx, node.Text)
 			if err != nil {

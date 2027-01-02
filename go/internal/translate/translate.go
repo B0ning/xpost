@@ -354,6 +354,7 @@ func (t *Translator) chat(parent context.Context, text string, explicit bool) (s
 	defer cancel()
 	return t.chatProvider(ctx, t.legacy, text, explicit)
 }
+
 // ValidateProviderOutput applies the same bounded, key-free output checks used
 // by production translation responses to an admin diagnostic response. It
 // performs no network request and never returns provider text in an error.

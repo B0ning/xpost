@@ -35,7 +35,7 @@ func TestChosenInlineFirstPostEditIsFinalOrProgress(t *testing.T) {
 		wantFrames int
 	}{
 		{"cached fast lookup", true, 0, 0},
-		{"slow lookup emits no progress frame", false, 3 * progressInterval / 2, 0},
+		{"slow lookup shows one frame", false, progressInterval + progressInterval/4, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, store := progressDeliveryTrace(t)
@@ -62,8 +62,8 @@ func TestChosenInlineFirstPostEditIsFinalOrProgress(t *testing.T) {
 					t.Fatalf("chosen inline sent a separate keyboard edit: %#v", keyboard)
 				}
 				calls := bot.find("editMessageText")
-				if len(calls) != 1 {
-					t.Fatalf("editMessageText calls = %d, want 1 final", len(calls))
+				if len(calls) != tc.wantFrames+1 {
+					t.Fatalf("editMessageText calls = %d, want %d frames and 1 final", len(calls), tc.wantFrames)
 				}
 				for index, call := range calls[:tc.wantFrames] {
 					progress := richHTML(call.payload)
@@ -378,7 +378,6 @@ func TestOldInlineReassertDoesNotOverwriteNewDelivery(t *testing.T) {
 }
 
 func TestChosenSlowLookupJoinsSuccessfulProgressEdit(t *testing.T) {
-	t.Skip("inline progress bar removed; placeholder stays until final")
 	ctx, store := progressDeliveryTrace(t)
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(ctx)
@@ -500,7 +499,7 @@ func newProgressDeliveryHandler(bot *roundTripFake, store *trace.Store, lookup f
 		}, nil
 	})}
 	svc := service.New(service.Config{Upstream: upstream.New(upstream.Config{
-		FXBase: base, Timeout: 10 * progressInterval, HTTPClient: client,
+		FXBase: base, Timeout: 10 * progressInterval, Budget: 30 * progressInterval, HTTPClient: client,
 	})})
 	return New(Config{Token: "test-token", PublicBase: "https://xpost.test", APIBase: "https://telegram.test", Client: &http.Client{Transport: bot}, Traces: store}, svc)
 }

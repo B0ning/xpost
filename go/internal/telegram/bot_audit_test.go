@@ -9,22 +9,33 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"xpost/internal/logging"
+	"xpost/internal/progress"
 	"xpost/internal/trace"
 )
+
+// testStatus is a representative status paragraph of a progress frame.
+var testStatus = progressStatus(progress.Snapshot{
+	Stage: progress.StageTranslate, Done: 1, Total: 3,
+	Note: progress.Note{Kind: progress.NoteTranslateRetry, Attempt: 2, Max: 2},
+}, 75*time.Second)
 
 func TestBotAuditClassifiesOnlyProgressTemplates(t *testing.T) {
 	for _, style := range progressStyles {
 		for _, pct := range []int{12, 35, 90, 100} {
-			doc := progressHTML(style, float64(pct)/100, "https://x.com/i/status/12345", "ABCD2345")
+			doc := progressHTML(style, float64(pct)/100, testStatus, "https://x.com/i/status/12345", "ABCD2345")
 			got, ok := botProgress(doc)
 			if !ok || got != pct {
 				t.Fatalf("bar %q: got %d, %v", doc, got, ok)
 			}
+			if got, ok := botProgress(placeholderFigure + doc); !ok || got != pct {
+				t.Fatalf("bar with image %q: got %d, %v", doc, got, ok)
+			}
 		}
 	}
-	bar := progressHTML(styleFor("1"), 0.35, "", "")
+	bar := progressHTML(styleFor("1"), 0.35, testStatus, "", "")
 	for _, doc := range []string{"<p>growth 90%</p>", "<p>12%</p>", "<details>" + bar + "</details>", bar + "<p>more</p>", "<p>[not a bar] 35%</p>"} {
 		_, kind, _ := botClassification("editMessageText", map[string]any{"rich_message": map[string]any{"html": doc}})
 		if kind != "final_rich" {
@@ -37,7 +48,7 @@ func TestBotAuditInlineProgressAndHints(t *testing.T) {
 	const link, traceID = "https://x.com/alice/status/123456", "ABCD2345"
 	const legacyVia = "via: https://x.com/alice/status/123456\n#ABCD2345"
 	const plainFooter = "https://x.com/alice/status/123456\n#ABCD2345"
-	placeholder := progressHTML(styleFor("123"), 0.12, link, traceID)
+	placeholder := progressHTML(styleFor("123"), 0.12, testStatus, link, traceID)
 	for _, tc := range []struct {
 		content map[string]any
 		kind    string
@@ -92,7 +103,7 @@ func TestBotAuditRequestSequence(t *testing.T) {
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{"ok":false,"description":"` + description + `"}`)), Request: req}, nil
 	}
 	h := New(Config{Token: token, Client: &http.Client{Transport: client}, Traces: store}, nil)
-	placeholder := progressHTML(styleFor("123"), 0.12, "", id)
+	placeholder := progressHTML(styleFor("123"), 0.12, testStatus, "", id)
 	if err := h.answerInline(ctx, query, []any{map[string]any{"input_message_content": map[string]any{"rich_message": map[string]any{"html": placeholder}}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +115,7 @@ func TestBotAuditRequestSequence(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg := text(sent["message_id"])
-	progress := progressHTML(styleFor("123"), .90, "", id)
+	progress := progressHTML(styleFor("123"), .90, testStatus, "", id)
 	if err := h.editChatRich(ctx, chat, msg, progress); err == nil {
 		t.Fatal("expected 429")
 	}

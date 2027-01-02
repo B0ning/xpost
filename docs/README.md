@@ -44,6 +44,7 @@ go/internal/card/         Canvas 导出卡、字体/emoji、SVG 图标、二维�
 go/internal/model/        推文/文章/媒体/视图模型
 go/internal/textutil/     CJK/Latin 空格与 UAX #14 断行
 go/internal/logging/      结构化 slog 与凭据脱敏
+go/internal/progress/     解析阶段、翻译计数与重试状态（经 context 上报，供 Telegram 进度帧使用）
 go/internal/trace/        内存 trace 事件与 Telegram 调用摘要
 go/internal/metrics/      固定 label 的 Prometheus 指纹计数器
 public/                   浏览器解析页、样式、浏览器导出与 QR 编码器

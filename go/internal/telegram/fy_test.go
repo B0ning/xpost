@@ -657,7 +657,6 @@ func TestTextTranslateFinalNotModifiedIsSuccess(t *testing.T) {
 }
 
 func TestTextTranslateProgressEditUsesProgressTimeout(t *testing.T) {
-	t.Skip("text translate progress bar removed; waiting placeholder stays until final")
 	synctest.Test(t, func(t *testing.T) {
 		providerTransport := &roundTripFake{handle: func(req *http.Request, _ string, _ map[string]any) (*http.Response, error) {
 			time.Sleep(progressInterval + time.Second)
@@ -708,6 +707,11 @@ func TestTextTranslateProgressEditUsesProgressTimeout(t *testing.T) {
 			t.Fatalf("final edit after bounded progress = %q", html)
 		}
 		assertEmptyKeyboard(t, final)
+		// The abandoned edit may still be applied, so the final one is repeated.
+		time.Sleep(time.Minute)
+		if last := richHTML(telegramTransport.last("editMessageText")); last != richHTML(final) {
+			t.Fatalf("repair edit = %q, want the same final document", last)
+		}
 	})
 }
 
