@@ -295,6 +295,15 @@ func classifyReplyTrigger(message map[string]any, plan messagePlan) messagePlan 
 	return plan
 }
 
+// sentViaThisBot reports a message that a user sent from this bot's own inline
+// results. Telegram delivers it back, but it is output: usage hints and help
+// must not be translated or answered as if the user had typed them. The bot id
+// is the public part of the token before the colon.
+func (h *Handler) sentViaThisBot(message map[string]any) bool {
+	id, _, ok := strings.Cut(h.cfg.Token, ":")
+	return ok && id != "" && botID(mapField(message["via_bot"])["id"]) == id
+}
+
 func (h *Handler) classifyMessage(ctx context.Context, message map[string]any) messagePlan {
 	chat := mapField(message["chat"])
 	plan := messagePlan{
@@ -302,7 +311,7 @@ func (h *Handler) classifyMessage(ctx context.Context, message map[string]any) m
 		messageID: botID(message["message_id"]),
 		chatType:  strings.ToLower(strings.TrimSpace(text(chat["type"]))),
 	}
-	if plan.chatID == "" || isBotMessage(message) {
+	if plan.chatID == "" || isBotMessage(message) || h.sentViaThisBot(message) {
 		return plan
 	}
 	raw := directMessageText(message)

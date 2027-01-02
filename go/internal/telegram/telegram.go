@@ -1064,6 +1064,20 @@ func helpText() string {
 	}, "\n")
 }
 
+// inlineHelpText is the /help text for a message that the user, not the bot,
+// appears to send: "@我" would then point at the user, so name the bot.
+func inlineHelpText(username string) string {
+	if username == "" {
+		username = "bot"
+	}
+	return strings.NewReplacer(
+		"/fy@bot", "/fy@"+username,
+		"@我 ", "@"+username+" ",
+		"@我发", "@"+username+" 发",
+		"@我", "@"+username,
+	).Replace(helpText())
+}
+
 // articlePermalink is the canonical article URL used by the inline teaser.
 func articlePermalink(tweet *model.Tweet, fallbackID string) string {
 	if tweet != nil && tweet.Article != nil {
