@@ -4,6 +4,7 @@ import { copyText, diagnosticPanel, reportFailure, showReference } from './diagn
 import { copyIcon, downloadIcon, h, linkIcon } from './dom.js';
 import { tweetShareUrl } from './post-data.js';
 import { openExportDialog, showViewer } from './post-dialogs.js';
+import { createParseProgress } from './parse-progress.js';
 import { renderPost } from './post-view.js';
 import { consumeRefresh, removeViewFlag, tweetRequests, TweetError, viewState } from './tweet-request.js';
 import { bindXLinkForm, fitLinkInput } from './x-link.js';
@@ -93,16 +94,19 @@ async function boot() {
   window.addEventListener('pagehide', (event) => { if (!event.persisted) lifetime.abort(); });
   const signal = lifetime.signal;
   const requests = tweetRequests(path, view, signal);
-  container.append(h('div', { class: 'loading muted', role: 'status' }, '正在解析…'));
+  const progress = createParseProgress({ label: '正在解析', detail: '正在读取原帖' });
+  container.append(h('div', { class: 'parse-stage' }, progress.element));
   let snapshot;
   try {
     snapshot = await requests.quick();
+    progress.set(92, '正在整理帖子内容');
     const requested = /\/status\/(\d+)\/?$/.exec(path)?.[1];
     if (requested && snapshot.tweet.id !== requested) {
       throw new TweetError('解析结果与请求的原帖不一致。', 'POST_MISMATCH', snapshot.reference);
     }
     consumeRefresh();
   } catch (error) {
+    progress.stop();
     if (signal.aborted) return;
     const diagnostics = diagnosticPanel();
     container.replaceChildren(h('div', { class: 'error-state' }, h('h2', {}, '解析失败'),
@@ -110,6 +114,8 @@ async function boot() {
       h('button', { class: 'btn', type: 'button', onClick: () => location.reload() }, '重试'), diagnostics));
     return;
   }
+  progress.finish();
+  progress.stop();
 
   const notice = h('div', { class: 'enrichment-status', hidden: '' });
   const content = h('div', { class: 'post-content' });
@@ -179,21 +185,33 @@ async function boot() {
   const fullDiagnostics = diagnosticPanel();
   const status = h('p', { class: 'pending muted small', role: 'status' }, '译文补全中…');
   const retry = h('button', { class: 'btn', type: 'button', onClick: complete }, '重试补全');
+  let enrichmentProgress;
+  function stopEnrichmentProgress() {
+    enrichmentProgress?.stop();
+    enrichmentProgress = null;
+  }
   function complete() {
     if (pendingFull || signal.aborted) return;
     notice.hidden = false;
     status.textContent = '译文补全中…';
-    if (!notice.contains(status)) notice.replaceChildren(status);
+    stopEnrichmentProgress();
+    enrichmentProgress = createParseProgress({ label: '译文补全', detail: '正在补全翻译', compact: true });
+    notice.replaceChildren(status, enrichmentProgress.element);
     retry.setAttribute('aria-disabled', 'true');
     pendingFull = requests.full().then((full) => {
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        stopEnrichmentProgress();
+        return;
+      }
       if (full.tweet.id !== snapshot.tweet.id || full.tweet.translationPending) {
         throw new TweetError('未收到完整的原帖结果。', 'FULL_INCOMPLETE', full.reference);
       }
+      stopEnrichmentProgress();
       const retryFocused = notice.contains(document.activeElement);
       display(full);
       if (retryFocused) archive.focus({ preventScroll: true });
     }).catch((error) => {
+      stopEnrichmentProgress();
       if (signal.aborted) return;
       const retryFocused = document.activeElement === retry;
       retry.removeAttribute('aria-disabled');

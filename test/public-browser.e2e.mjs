@@ -347,6 +347,65 @@ async function reviewCases(context, environment, mobile) {
   console.log(`${mobile ? '手机' : '桌面'}：共享链接、刷新、延迟补全/重试、错误编号及布局通过`);
 }
 
+async function progressCases(context, environment, mobile) {
+  const { base } = environment;
+  const { page, verify } = await fixturePage(context, base);
+  let releaseQuick;
+  let releaseFull;
+  const quickGate = new Promise((resolve) => { releaseQuick = resolve; });
+  const fullGate = new Promise((resolve) => { releaseFull = resolve; });
+  await page.route('**/api/tweet?**', async (route) => {
+    const quick = new URL(route.request().url()).searchParams.has('quick');
+    if (quick) {
+      await quickGate;
+      return route.fulfill({ json: rootPost('77701', { translationPending: true }),
+        headers: { 'x-trace-id': 'progress-trace', 'x-request-id': 'progress-quick', 'x-trace-continuation': 'progress-cont' } });
+    }
+    await fullGate;
+    return reply(route, rootPost('77701', { translation: '完成译文' }), 'progress-trace', 'progress-full');
+  });
+
+  await page.goto(`${base}/fixture/status/77701`);
+  await page.locator('.parse-progress').waitFor();
+  await page.waitForFunction(() => Number(document.querySelector('.parse-progress [role="progressbar"]')?.getAttribute('aria-valuenow')) > 0);
+  const loading = await page.evaluate(() => {
+    const card = document.querySelector('.parse-progress');
+    const track = card.querySelector('.parse-progress-track');
+    const fill = card.querySelector('.parse-progress-fill');
+    const box = card.getBoundingClientRect();
+    return {
+      box: { left: box.left, right: box.right, width: box.width }, viewport: innerWidth,
+      scrollWidth: document.documentElement.scrollWidth,
+      value: Number(track.getAttribute('aria-valuenow')),
+      fillWidth: fill.getBoundingClientRect().width,
+      trackWidth: track.getBoundingClientRect().width,
+    };
+  });
+  assert.ok(loading.value > 0 && loading.value < 100, `progress value = ${loading.value}`);
+  assert.ok(loading.box.left >= 0 && loading.box.right <= loading.viewport + 1, 'loading card overflows viewport');
+  assert.ok(loading.scrollWidth <= loading.viewport + 1, 'loading card causes horizontal overflow');
+  assert.ok(loading.fillWidth > 0 && loading.fillWidth < loading.trackWidth, 'progress fill is not partial');
+  if (mobile) assert.ok(loading.box.width >= loading.viewport - 28, 'mobile progress card is not near full width');
+  await page.screenshot({ path: path.join(shots, `progress-${mobile ? 'mobile' : 'desktop'}.png`) });
+
+  releaseQuick();
+  await page.locator('.card-main').waitFor();
+  await page.locator('.enrichment-status .parse-progress.is-compact').waitFor();
+  assert.equal(await page.locator('.enrichment-status .pending').textContent(), '译文补全中…');
+  const compact = await page.locator('.enrichment-status .parse-progress.is-compact').evaluate((card) => {
+    const box = card.getBoundingClientRect();
+    return { width: box.width, viewport: innerWidth, scrollWidth: document.documentElement.scrollWidth };
+  });
+  assert.ok(compact.width <= compact.viewport, 'compact progress overflows viewport');
+  assert.ok(compact.scrollWidth <= compact.viewport + 1, 'compact progress causes horizontal overflow');
+  releaseFull();
+  await page.locator('.translation-text').waitFor();
+  await page.waitForFunction(() => document.querySelector('.enrichment-status')?.hidden === true);
+  verify();
+  await page.close();
+  console.log(`${mobile ? '手机' : '桌面'}：解析进度、译文补全进度与响应式边界通过`);
+}
+
 async function dockCases(page, input) {
   await screenshot(page, 'mobile');
   await page.setViewportSize({ width: 667, height: 320 });
@@ -787,6 +846,7 @@ export async function runPublicRegressions(suite, executablePath) {
         await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: environment.base });
         if (suite === 'web') {
           await reviewCases(context, environment, mobile);
+          await progressCases(context, environment, mobile);
           if (mobile) {
             await context.addInitScript({ path: qrScript });
             await checkMobileExportSnapshot(context, environment.base);
