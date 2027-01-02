@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1405,15 +1406,22 @@ func (r *Renderer) hasRenderableGlyph(value string, size float64, weight int) bo
 	if face == nil {
 		return false
 	}
+	chain, _ := face.(*fallbackFace)
+	if chain == nil {
+		return false
+	}
 	sawGlyph := false
-	for _, char := range value {
-		if unicode.IsSpace(char) || unicode.Is(unicode.Mn, char) || unicode.Is(unicode.Cf, char) {
+	for _, char := range composed(value) {
+		if unicode.IsSpace(char) || unicode.Is(unicode.Mn, char) || invisible(char) {
 			continue
 		}
-		if _, ok := face.GlyphAdvance(char); !ok {
+		source := chain.source(char)
+		if _, missing := source.(codePointFace); missing || source == nil {
 			return false
 		}
-		sawGlyph = true
+		// Blank characters such as U+2800 exist but show nothing.
+		bounds, _, _ := source.GlyphBounds(char)
+		sawGlyph = sawGlyph || !bounds.Empty()
 	}
 	return sawGlyph
 }
@@ -2077,63 +2085,115 @@ func (r *Renderer) face(size float64, weight int) font.Face {
 	if err != nil {
 		return nil
 	}
-	if fallbacks := r.fallbackFacesLocked(size); len(fallbacks) > 0 {
-		face = fallbackFace{primary: face, fallbacks: fallbacks}
-	}
+	// Configured fonts first, then the embedded families, then the code point.
+	face = &fallbackFace{primary: &sharedFace{face: face}, fallbacks: append(r.fallbackFacesLocked(size), packFace{size: size}, codePointFace{size: size})}
 	r.faces[key] = face
 	return face
 }
 
-// fallbackFace draws glyphs missing from the primary font from an ordered
-// chain of fallback fonts (PingFang has no Korean/Arabic/Thai/emoji glyphs).
+// fallbackFace draws each character with the first font of the chain that has it.
 type fallbackFace struct {
 	primary   font.Face
 	fallbacks []font.Face
 }
 
-func (f fallbackFace) Close() error { return f.primary.Close() }
+func (f *fallbackFace) Close() error { return f.primary.Close() }
 
-func (f fallbackFace) Glyph(dot fixed.Point26_6, r rune) (image.Rectangle, image.Image, image.Point, fixed.Int26_6, bool) {
-	if bounds, mask, point, advance, ok := f.primary.Glyph(dot, r); ok {
-		return bounds, mask, point, advance, true
+// source returns the font for r, or nil. Some configured fonts map a visible
+// character to an empty glyph; the search continues past those, and ends at the
+// embedded families, whose blank glyphs are intentional.
+func (f *fallbackFace) source(r rune) font.Face {
+	if f.draws(f.primary, r) {
+		return f.primary
 	}
 	for _, face := range f.fallbacks {
-		if bounds, mask, point, advance, ok := face.Glyph(dot, r); ok {
-			return bounds, mask, point, advance, true
+		if f.draws(face, r) {
+			return face
 		}
+	}
+	return nil
+}
+
+func (f *fallbackFace) draws(face font.Face, r rune) bool {
+	if _, embedded := face.(packFace); embedded || unicode.IsSpace(r) || invisible(r) {
+		_, ok := face.GlyphAdvance(r)
+		return ok
+	}
+	bounds, _, ok := face.GlyphBounds(r)
+	return ok && !bounds.Empty()
+}
+
+func (f *fallbackFace) Glyph(dot fixed.Point26_6, r rune) (image.Rectangle, image.Image, image.Point, fixed.Int26_6, bool) {
+	if face := f.source(r); face != nil {
+		return face.Glyph(dot, r)
 	}
 	return image.Rectangle{}, nil, image.Point{}, 0, false
 }
 
-func (f fallbackFace) GlyphBounds(r rune) (fixed.Rectangle26_6, fixed.Int26_6, bool) {
-	if rect, advance, ok := f.primary.GlyphBounds(r); ok {
-		return rect, advance, true
-	}
-	for _, face := range f.fallbacks {
-		if rect, advance, ok := face.GlyphBounds(r); ok {
-			return rect, advance, true
-		}
+func (f *fallbackFace) GlyphBounds(r rune) (fixed.Rectangle26_6, fixed.Int26_6, bool) {
+	if face := f.source(r); face != nil {
+		return face.GlyphBounds(r)
 	}
 	return fixed.Rectangle26_6{}, 0, false
 }
 
-func (f fallbackFace) GlyphAdvance(r rune) (fixed.Int26_6, bool) {
-	if advance, ok := f.primary.GlyphAdvance(r); ok {
-		return advance, true
-	}
-	for _, face := range f.fallbacks {
-		if advance, ok := face.GlyphAdvance(r); ok {
-			return advance, true
-		}
+func (f *fallbackFace) GlyphAdvance(r rune) (fixed.Int26_6, bool) {
+	if face := f.source(r); face != nil {
+		return face.GlyphAdvance(r)
 	}
 	return 0, false
 }
 
-func (f fallbackFace) Kern(r0, r1 rune) fixed.Int26_6 {
+func (f *fallbackFace) Kern(r0, r1 rune) fixed.Int26_6 {
 	return f.primary.Kern(r0, r1)
 }
 
-func (f fallbackFace) Metrics() font.Metrics { return f.primary.Metrics() }
+func (f *fallbackFace) Metrics() font.Metrics { return f.primary.Metrics() }
+
+// sharedFace serializes one opentype.Face. Cards render concurrently with cached
+// faces, while opentype.Face reuses its buffers and returned mask between calls.
+type sharedFace struct {
+	mu   sync.Mutex
+	face font.Face
+}
+
+func (f *sharedFace) Close() error { return f.face.Close() }
+
+func (f *sharedFace) Glyph(dot fixed.Point26_6, r rune) (image.Rectangle, image.Image, image.Point, fixed.Int26_6, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rect, mask, at, advance, ok := f.face.Glyph(dot, r)
+	if alpha, reused := mask.(*image.Alpha); reused {
+		owned := *alpha
+		owned.Pix = slices.Clone(alpha.Pix)
+		mask = &owned
+	}
+	return rect, mask, at, advance, ok
+}
+
+func (f *sharedFace) GlyphBounds(r rune) (fixed.Rectangle26_6, fixed.Int26_6, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.face.GlyphBounds(r)
+}
+
+func (f *sharedFace) GlyphAdvance(r rune) (fixed.Int26_6, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.face.GlyphAdvance(r)
+}
+
+func (f *sharedFace) Kern(r0, r1 rune) fixed.Int26_6 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.face.Kern(r0, r1)
+}
+
+func (f *sharedFace) Metrics() font.Metrics {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.face.Metrics()
+}
 
 // fallbackFacesLocked must be called with r.mu held. Fonts that fail to load
 // are skipped, so a missing asset degrades to fewer fallbacks, not a panic.
@@ -2183,8 +2243,9 @@ func (r *Renderer) fallbackFaceLocked(path string, size float64) font.Face {
 	if err != nil {
 		return nil
 	}
-	r.faces[cacheKey] = face
-	return face
+	shared := &sharedFace{face: face}
+	r.faces[cacheKey] = shared
+	return shared
 }
 
 // fallbackWeight keeps each fallback font in its own cache slot.
@@ -2227,61 +2288,23 @@ func (r *Renderer) truncate(value string, size float64, weight int, maxWidth flo
 	return clusterPrefix(value, lo) + "…"
 }
 
-// isRTL reports whether the rune belongs to a right-to-left script.
-func isRTL(r rune) bool {
-	switch {
-	case r >= 0x0590 && r <= 0x05FF, // Hebrew
-		r >= 0x0600 && r <= 0x06FF,   // Arabic
-		r >= 0x0700 && r <= 0x074F,   // Syriac
-		r >= 0x0750 && r <= 0x077F,   // Arabic Supplement
-		r >= 0x0780 && r <= 0x07BF,   // Thaana
-		r >= 0x07C0 && r <= 0x07FF,   // NKo
-		r >= 0x0800 && r <= 0x083F,   // Samaritan
-		r >= 0x0840 && r <= 0x085F,   // Mandaic
-		r >= 0x08A0 && r <= 0x08FF,   // Arabic Extended-A
-		r >= 0xFB1D && r <= 0xFDFF,   // Hebrew/Arabic presentation forms
-		r >= 0xFE70 && r <= 0xFEFF,   // Arabic presentation forms-B
-		r >= 0x10800 && r <= 0x10FFF: // various historic RTL scripts
-		return true
-	}
-	return false
-}
-
-// reorderRTL reverses each right-to-left run so Arabic and Hebrew read in the
-// correct visual order. Letter joining needs a shaping engine and is not done.
-func reorderRTL(value string) string {
-	runes := []rune(value)
-	for start := 0; start < len(runes); {
-		if !isRTL(runes[start]) {
-			start++
-			continue
-		}
-		end := start
-		for end < len(runes) && (isRTL(runes[end]) || unicode.Is(unicode.Mn, runes[end]) || runes[end] == ' ') {
-			end++
-		}
-		// Do not swallow trailing spaces into the reversed run.
-		for end > start && runes[end-1] == ' ' {
-			end--
-		}
-		for i, j := start, end-1; i < j; i, j = i+1, j-1 {
-			runes[i], runes[j] = runes[j], runes[i]
-		}
-		start = end
-	}
-	return string(runes)
-}
-
 // wrapText lays text out with UAX #14 break opportunities and measures with the
 // card's own font chain. CJK/Latin spacing is applied first so the export reads
 // like the original post rather than a run-together string.
 func (r *Renderer) wrapText(value string, maxWidth, size float64, weight int) []string {
 	value = textutil.SpaceCJK(value)
-	lines := textutil.Wrap(value, maxWidth, func(chunk string) float64 {
-		return r.measure(chunk, size, weight)
-	})
-	for i, line := range lines {
-		lines[i] = reorderRTL(line)
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	var lines []string
+	for _, paragraph := range strings.Split(strings.ReplaceAll(strings.ReplaceAll(value, "\r\n", "\n"), "\r", "\n"), "\n") {
+		if strings.TrimSpace(paragraph) == "" {
+			lines = append(lines, "")
+			continue
+		}
+		lines = append(lines, keepDirection(paragraph, textutil.Wrap(paragraph, maxWidth, func(chunk string) float64 {
+			return r.measure(chunk, size, weight)
+		}))...)
 	}
 	return lines
 }

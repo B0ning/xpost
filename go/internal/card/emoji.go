@@ -136,19 +136,13 @@ func mayHaveEmoji(value string) bool {
 // layoutText measures and optionally paints the same runs. A color glyph has
 // one em of advance. Plain spans retain their original kerning and fallback.
 func layoutText(dc *gg.Context, face font.Face, value string, x, baseline, size float64) float64 {
-	advance := 0.0
-	plain := func(span string) {
-		if span == "" {
-			return
-		}
-		if dc != nil {
-			dc.DrawString(span, x+advance, baseline)
-		}
-		advance += float64(font.MeasureString(face, span)) / 64
+	value = composed(value)
+	if needsShaping(value) {
+		return layoutShaped(dc, face, value, x, baseline, size)
 	}
+	advance := 0.0
 	if !mayHaveEmoji(value) {
-		plain(value)
-		return advance
+		return drawPlain(dc, face, value, x, baseline)
 	}
 	matcher := emojiPackMatcher()
 	start := 0
@@ -158,25 +152,40 @@ func layoutText(dc *gg.Context, face font.Face, value string, x, baseline, size 
 			pos += runeSize
 			continue
 		}
-		plain(value[start:pos])
-		if dc != nil {
-			left, top := int(math.Round(x+advance)), int(math.Round(baseline-size*0.84))
-			side := int(math.Round(size))
-			dst := image.Rect(left, top, left+side, top+side)
-			if dst.Overlaps(dc.Image().Bounds()) {
-				if img := glyph.image(); img != nil {
-					xdraw.BiLinear.Scale(dc.Image().(*image.RGBA), dst, img, img.Bounds(), xdraw.Over, nil)
-				} else {
-					dc.DrawString(value[pos:pos+length], x+advance, baseline)
-				}
-			}
-		}
+		advance += drawPlain(dc, face, value[start:pos], x+advance, baseline)
+		drawEmoji(dc, glyph, value[pos:pos+length], x+advance, baseline, size)
 		advance += size
 		pos += length
 		start = pos
 	}
-	plain(value[start:])
-	return advance
+	return advance + drawPlain(dc, face, value[start:], x+advance, baseline)
+}
+
+func drawPlain(dc *gg.Context, face font.Face, span string, x, baseline float64) float64 {
+	if span == "" {
+		return 0
+	}
+	if dc != nil {
+		dc.DrawString(span, x, baseline)
+	}
+	return float64(font.MeasureString(face, span)) / 64
+}
+
+func drawEmoji(dc *gg.Context, glyph glyphLocation, span string, x, baseline, size float64) {
+	if dc == nil {
+		return
+	}
+	left, top := int(math.Round(x)), int(math.Round(baseline-size*0.84))
+	side := int(math.Round(size))
+	dst := image.Rect(left, top, left+side, top+side)
+	if !dst.Overlaps(dc.Image().Bounds()) {
+		return
+	}
+	if img := glyph.image(); img != nil {
+		xdraw.BiLinear.Scale(dc.Image().(*image.RGBA), dst, img, img.Bounds(), xdraw.Over, nil)
+	} else {
+		dc.DrawString(span, x, baseline)
+	}
 }
 
 // clusterPrefix takes at most limit runes without splitting joined emoji.
@@ -190,7 +199,7 @@ func clusterPrefix(value string, limit int) string {
 	if limit >= len(runes) {
 		return value
 	}
-	if !mayHaveEmoji(value) {
+	if !mayHaveEmoji(value) && !needsShaping(value) {
 		return string(runes[:limit])
 	}
 	matcher := emojiPackMatcher()

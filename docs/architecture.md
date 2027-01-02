@@ -86,7 +86,7 @@ flowchart LR
 ## 导出卡
 
 - 浏览器导出：`public/tweet.js` Canvas 输出 PNG/JPEG 并本地下载，导出预览提供“无图模式”开关并实时重绘；网页/OG 预览统一由服务端 `/api/card/:id` 渲染，`POST /api/card/:id` 已关闭（`404`），避免未鉴权客户端写入共享缓存。
-- 服务端兜底：`internal/card` 输出 1080px 宽、动态高度（≤6000px），PingFang Medium/Semibold + 多语言 fallback，支持 RTL、X 矢量尾注图标、透明反色二维码、链接/文章面板；PNG 超过 1.5MB 或高度超限时整体缩放保留比例。独立纯图帖（无附加块且媒体 ≤3）等比横排原图；独立帖媒体总数 >3 时不画媒体，按类型提示查看折叠回复/原帖；带父帖/引用的多图不在卡片重复展示。
+- 服务端兜底：`internal/card` 输出 1080px 宽、动态高度（≤6000px），PingFang Medium/Semibold + 配置的 fallback + 内嵌全 Unicode 字体包 + 码位方框，复杂文字与 RTL 走 HarfBuzz 排版，支持X 矢量尾注图标、透明反色二维码、链接/文章面板；PNG 超过 1.5MB 或高度超限时整体缩放保留比例。独立纯图帖（无附加块且媒体 ≤3）等比横排原图；独立帖媒体总数 >3 时不画媒体，按类型提示查看折叠回复/原帖；带父帖/引用的多图不在卡片重复展示。
 - `/api/card/:id` 支持 `?cover=1`（顶部 1080×566 封面，底部渐隐）、`?telegram=album`、`?noFold=1`、`?panel=link&root=` 与视图 flags；卡片专用 `?noMedia=1`（或 `n=1` / `flags` 含 `n`）不下载或绘制帖子媒体、外链卡封面与文章封面，保留文字、外链/文章文字面板、头像和二维码；各策略独立缓存键。
 
 ## 可观测性

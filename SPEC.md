@@ -84,7 +84,7 @@ Tweet 数据要求：
 
 - 时间线顺序从上到下：最深引用 → 外层引用 → 主帖；默认深色背景。
 - 尺寸：宽 1080px，高度动态 ≤6000px；主帖头像 `128px` 与二维码同尺寸且底边对齐，子帖头像 `72px`；所有头像圆心共享竖轴 `x=100`（主帖 `x=36` 起，子帖 `x=64` 起）。引用/父帖用户名与正文对齐到主帖用户名列 `x=184`，主帖正文保持 `x=36`、宽 `1008px`。二维码在主帖右上 `x=916`。
-- 字体：PingFang SC Medium（正文/handle/尾注）与 PingFang SC Semibold（姓名/标题），多语言 fallback 链（Noto SC/KR/Arabic/Thai/Devanagari/Kannada/Emoji）；**不使用 Noto Sans SC 作为默认卡片字体**；分发前确认 PingFang 许可。直接使用真实字重，禁止横向压缩或 synth 描边代替。
+- 字体：PingFang SC Medium（正文/handle/尾注）与 PingFang SC Semibold（姓名/标题），多语言 fallback 链（Noto SC/KR/Arabic/Thai/Devanagari/Kannada/Emoji），其后是编译进二进制的全 Unicode Noto 字体包（`go/internal/card/fonts.bin`，由 `scripts/build-card-fonts.py` 生成），最后是码位方框：可见字符不得静默丢弃；从右到左、连写、合字与组合附加符用 HarfBuzz（go-text）排版，行内按 Unicode 双向算法定序；**不使用 Noto Sans SC 作为默认卡片字体**；分发前确认 PingFang 许可。直接使用真实字重，禁止横向压缩或 synth 描边代替。
 - 尾注：X 原始 SVG 矢量图标（heart/retweet/reply/views/bookmark）+ 数字；K/M/B 英文单位；时间 UTC+8，格式 `YYYY/MM/DD HH:mm:ss`，时间右对齐；图标/日期使用灰色小字。
 - 二维码：128px，透明反色（深底浅模块），无白底、无边框、无 quiet-zone 矩形，需保证可扫描。
 - 媒体：

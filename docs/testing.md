@@ -48,7 +48,7 @@ node test/admin-providers.e2e.mjs # AI Provider 管理页 E2E：Go 服务 + 临�
 | `internal/upstream` | FxTwitter/vxTwitter/备用域、hedge/fallback、超时/重试/404、文章镜像候选、attempts 计数与 trace 脱敏 |
 | `internal/telegram` | inline/chosen/callback/私聊、混合文本翻译（inline 零关键字优先 X 解析/`fy` 兼容/占位/异步翻译/hash 校验/256 提示、私聊文本/转发/媒体 caption 自动翻译与 rich 占位→编辑/plain 降级/限流/失败脱敏/去重、群组回复 `/fy` 与 `/fy@bot` text/caption 翻译/空回复提示/非回复忽略）、回复 @BOT 触发矩阵（getMe 缓存/mention/text_mention/bot_command/UTF-16 实体/受支持链接/媒体·caption·相册·转发·频道·服务·机器人富文本拒绝/无业务 trace 与无 Service·Upstream·Translator 调用/媒体组去重）、Guest Mode（`guest_message` 触发/拒绝矩阵、`answerGuestQuery` 单次占位/固定错误/失败不重试、no-chat-send、共享去重、`EnableGuestQueries` 幂等与日志脱敏、独立 `getMe.supports_guest_queries` 核对与 `GuestErrorSummary` 脱敏摘要、`TELEGRAM_GUEST_QUERIES` opt-out 忽略更新与 Go 启动 `SetWebhook` 的 `allowed_updates` 省略 `guest_message`）、进度与交付时序、降级变体、去重、bot audit 摘要 |
 | `internal/rich` | Rich HTML 语法、引用层级、文章 teaser/预算、媒体与链接卡、转义、文本翻译折叠与截断/纯文本降级 |
-| `internal/card` | Canvas 导出卡、字体/emoji/回退链、嵌套引用、媒体规则、封面裁剪、6000px/PNG 上限缩放、媒体失败冷却 |
+| `internal/card` | Canvas 导出卡、字体/emoji/回退链、全部可见 Unicode 字符必须留下墨迹、复杂文字排版与参考 HarfBuzz 逐字形一致、并发渲染、嵌套引用、媒体规则、封面裁剪、6000px/PNG 上限缩放、媒体失败冷却 |
 | `internal/translate` | 翻译请求、超时/校验失败重试、缓存/单飞、回显/非中文检测、提示词注入边界、领域术语原文校验、取消语义、Provider 分组回退/冷却/重试/errorClass/revision 隔离、ChainTest 与 legacy `TRANSLATE_*` 兼容 |
 | `internal/textutil` | CJK/Latin 空格、UAX #14 断行、链接 URL 处理 |
 | `internal/trace` | 环形容量、事件顺序、Bot 调用摘要、保留/淘汰边界与私有诊断脱敏 |
