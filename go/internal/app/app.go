@@ -34,6 +34,7 @@ import (
 	"xpost/internal/provider"
 	"xpost/internal/service"
 	"xpost/internal/telegram"
+	"xpost/internal/textutil"
 	"xpost/internal/trace"
 	"xpost/internal/translate"
 	"xpost/internal/upstream"
@@ -1286,6 +1287,17 @@ func cardViewField(view model.View) slog.Attr {
 	return slog.String("view", viewLabel(view))
 }
 
+// cardQRURL keeps the QR destination canonical: X post/article URLs lose their
+// query and fragment, and non-X payloads use this deployment's result path.
+func cardQRURL(tweet *model.Tweet, id, publicBase string) string {
+	if tweet != nil {
+		if canonical := textutil.CanonicalXURL(tweet.URL); canonical != "" {
+			return canonical
+		}
+	}
+	return strings.TrimRight(publicBase, "/") + "/status/" + id
+}
+
 func (s *server) renderCard(ctx context.Context, id string, view model.View, policy cardPolicy) (*cardEntry, error) {
 	started := time.Now()
 	if err := ctx.Err(); err != nil {
@@ -1343,10 +1355,7 @@ func (s *server) renderCard(ctx context.Context, id string, view model.View, pol
 		}
 	}
 	tweet = s.cfg.Tweets.Present(tweet, view)
-	qrURL := tweet.URL
-	if qrURL == "" {
-		qrURL = strings.TrimRight(s.cfg.PublicBase, "/") + "/status/" + id
-	}
+	qrURL := cardQRURL(tweet, id, s.cfg.PublicBase)
 	drawStarted := time.Now()
 	imageBytes, err := s.cfg.Cards.RenderWithOptions(ctx, tweet, qrURL, card.RenderOptions{
 		Standalone:    tweet.Standalone,

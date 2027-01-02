@@ -36,6 +36,20 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestCardQRURLUsesCanonicalXStatus(t *testing.T) {
+	tweet := &model.Tweet{ID: "123", URL: "https://mobile.twitter.com/alice/status/123?s=20&t=abc#media"}
+	if got := cardQRURL(tweet, "123", "https://xpost.test"); got != "https://x.com/alice/status/123" {
+		t.Fatalf("card QR URL = %q", got)
+	}
+	tweet.URL = "https://evil.example/alice/status/123?utm_source=x"
+	if got := cardQRURL(tweet, "123", "https://xpost.test/"); got != "https://xpost.test/status/123" {
+		t.Fatalf("fallback QR URL = %q", got)
+	}
+	if got := cardQRURL(nil, "123", "https://xpost.test/"); got != "https://xpost.test/status/123" {
+		t.Fatalf("nil QR URL = %q", got)
+	}
+}
+
 func TestHealth(t *testing.T) {
 	srv := httptest.NewServer(New(ConfigFromEnv()))
 	defer srv.Close()
