@@ -109,6 +109,55 @@ func TestBuildEscapesAndSanitizesSource(t *testing.T) {
 	}
 }
 
+func TestBuildSourceFooterStripsTrackingQuery(t *testing.T) {
+	tweet := sampleTweet()
+	tweet.URL = "https://x.com/alice/status/123?s=20&t=abc#media"
+	html := Build(tweet, "", "")
+	if strings.Contains(html, "?s=20") || strings.Contains(html, "?t=") {
+		t.Fatalf("source footer leaked tracking query: %s", html)
+	}
+	if !strings.Contains(html, `<footer><a href="https://x.com/alice/status/123">https://x.com/alice/status/123</a>`) {
+		t.Fatalf("source footer did not use canonical URL: %s", html)
+	}
+}
+
+func TestArticleFooterStripsTrackingQuery(t *testing.T) {
+	tweet := sampleTweet()
+	tweet.Article.URL = "https://x.com/i/article/456?s=20&t=abc#media"
+	got := articleFooterHTML(tweet, "ABCD1234")
+	if strings.Contains(got, "?s=20") || strings.Contains(got, "?t=") {
+		t.Fatalf("article footer leaked tracking query: %s", got)
+	}
+	if !strings.Contains(got, `href="https://x.com/i/article/456"`) {
+		t.Fatalf("article footer did not use canonical URL: %s", got)
+	}
+}
+
+func TestLinkCardHTTPURLStripsTrackingParameters(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"https://note.com/a?utm_source=x&v=1", "https://note.com/a?v=1"},
+		{"https://note.com/a?sub_rt=share_pw&v=1", "https://note.com/a?v=1"},
+		{"https://x.com/a/status/1?s=20&foo=bar", "https://x.com/a/status/1"},
+		{"https://youtube.com/watch?v=a%2Bb&utm_campaign=x&v=2#chapter", "https://youtube.com/watch?v=a%2Bb&v=2#chapter"},
+		{`https://note.com/a%2fb?foo=A%2bB&foo="quoted"&empty=&sort=off`, `https://note.com/a%2fb?foo=A%2bB&foo="quoted"&empty=&sort=off`},
+	} {
+		if got := linkCardHTTPURL(tc.raw); got != tc.want {
+			t.Errorf("linkCardHTTPURL(%q) = %q; want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestBuildArticleTelegraphStripsTrackingQuery(t *testing.T) {
+	tweet := sampleTweet()
+	html := BuildArticleTelegraph(tweet, "https://x.com/i/article/456?s=20&t=abc", Options{})
+	if strings.Contains(html, "?s=20") || strings.Contains(html, "?t=") {
+		t.Fatalf("article telegraph link leaked query: %s", html)
+	}
+	if !strings.Contains(html, `href="https://x.com/i/article/456"`) {
+		t.Fatalf("article telegraph link did not use canonical URL: %s", html)
+	}
+}
+
 func TestBuildNil(t *testing.T) {
 	if Build(nil, "", "") != "" {
 		t.Fatal("nil tweet should produce empty html")
@@ -1055,6 +1104,8 @@ func TestNoStatsFooterArticle(t *testing.T) {
 	}
 }
 
+const linkCardHref = "https://note.com/hibiki/n/nfa0a46d09e0b"
+
 func linkCardTweet() *model.Tweet {
 	return &model.Tweet{
 		ID: "1", URL: "https://x.com/a/status/1",
@@ -1075,7 +1126,7 @@ func TestRichLinkCardHTML(t *testing.T) {
 	tweet := linkCardTweet()
 	html := BuildWith(tweet, Options{VideoBase: "https://x.test/", IncludeMedia: true})
 	want := `<figure><img src="https://x.test/api/card/1?panel=link"/>` +
-		`<figcaption><a href="` + tweet.LinkCard.URL + `">外链卡标题</a></figcaption></figure>`
+		`<figcaption><a href="` + linkCardHref + `">外链卡标题</a></figcaption></figure>`
 	if !strings.Contains(html, want) || !strings.Contains(html, `<p>考察・注意点</p>`) {
 		t.Fatalf("panel or post text missing: %s", html)
 	}
@@ -1087,7 +1138,7 @@ func TestRichLinkCardHTML(t *testing.T) {
 
 	tweet.LinkCard.Title = " \t"
 	html = BuildWith(tweet, Options{VideoBase: "https://x.test", IncludeMedia: true})
-	if !strings.Contains(html, `<figcaption><a href="`+tweet.LinkCard.URL+`">开启原链接</a></figcaption>`) {
+	if !strings.Contains(html, `<figcaption><a href="`+linkCardHref+`">开启原链接</a></figcaption>`) {
 		t.Fatalf("untitled panel has no accessible link: %s", html)
 	}
 }
@@ -1140,7 +1191,7 @@ func TestRichLinkCardMediaBudget(t *testing.T) {
 			if hasPanel := strings.Contains(html, "?panel=link"); hasPanel != (count == 49) {
 				t.Fatalf("wrong layout for %d originals: %s", count, html)
 			}
-			if !strings.Contains(html, `<a href="`+tweet.LinkCard.URL+`">外链卡标题</a>`) {
+			if !strings.Contains(html, `<a href="`+linkCardHref+`">外链卡标题</a>`) {
 				t.Fatalf("the card link disappeared: %s", html)
 			}
 		})
@@ -1176,7 +1227,7 @@ func TestRichLinkCardWithoutMedia(t *testing.T) {
 	if strings.Contains(html, "▶") || strings.Contains(html, "视频") || strings.Contains(html, "<figcaption>") {
 		t.Fatalf("player card kept a caption or label: %s", html)
 	}
-	const href = "https://note.com/hibiki/n/nfa0a46d09e0b?sub_rt=share_pw"
+	const href = linkCardHref
 	if !strings.Contains(html, `<p><a href="`+href+`">外链卡标题</a></p>`) {
 		t.Fatalf("linked player title missing: %s", html)
 	}
@@ -1269,7 +1320,7 @@ func TestRichLinkCardFallback(t *testing.T) {
 			}
 			for _, want := range []string{
 				`<p><i>note.com</i></p>`,
-				`<p><b><a href="` + owner.LinkCard.URL + `">外链卡标题</a></b></p>`,
+				`<p><b><a href="` + linkCardHref + `">外链卡标题</a></b></p>`,
 				`こちらは記事の要約です。`,
 			} {
 				if !strings.Contains(html, want) {
@@ -1286,7 +1337,7 @@ func TestRichLinkCardFallback(t *testing.T) {
 	tweet.LinkCard.Title, tweet.LinkCard.Domain, tweet.LinkCard.Image = "", "", ""
 	options := Options{VideoBase: "https://x.test", IncludeMedia: true}
 	html := BuildWith(tweet, options)
-	if !strings.Contains(html, `<a href="`+tweet.LinkCard.URL+`">note.com</a>`) {
+	if !strings.Contains(html, `<a href="`+linkCardHref+`">note.com</a>`) {
 		t.Fatalf("untitled text preview did not link the domain: %s", html)
 	}
 

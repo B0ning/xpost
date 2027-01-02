@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 修复 X 链接追踪参数泄露：Telegram 折叠回复 footer、文章/外链卡链接和导出卡二维码统一移除 X 帖子/文章 URL 的 query 与 fragment；其他站点仅移除已知追踪参数并保留功能参数。网页导出卡二维码与 Telegram 使用同一 canonical 原帖地址。
 - 统一移除 Telegram 旧 ASCII 进度条过渡：inline、私聊和文本翻译只保留轻量等待占位，解析完成后直接替换为最终卡片；inline 已上传的 A2 占位卡在最终卡出现前保持可见，不再被进度条动画覆盖。
 - 修复 Telegram inline 菜单不弹起：首次解析时将 A2 占位图上传到 Telegram 一次并缓存 `file_id`，inline rich message 用 `tg://photo?id=placeholder` 引用该固定图并保留“正在解析”+ footer；选中后同一消息进入进度过渡并替换为最终卡片，上传失败自动回退无图占位。
 - 略微加粗并提亮 Telegram 卡片与网页导出卡的帖子数据分隔线（1080 卡片 1.5px / 540 导出 0.75px，颜色 #4A5058）。

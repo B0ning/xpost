@@ -42,6 +42,88 @@ func LinkKey(raw string) string {
 	return key
 }
 
+// CleanURL removes tracking parameters from an HTTP(S) URL. X post/article
+// URLs drop the whole query and fragment because the path is the destination;
+// other links keep functional parameters and fragments and lose only the
+// tracking names shared with LinkKey. Invalid input is returned unchanged.
+func CleanURL(raw string) string {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return value
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return value
+	}
+	if isXStatusOrArticle(parsed) {
+		if cut := firstQueryOrFragment(value); cut >= 0 {
+			return value[:cut]
+		}
+		return value
+	}
+	if parsed.RawQuery == "" {
+		return value
+	}
+	query, hasQuery := stripTrackingQuery(parsed.RawQuery, strings.ToLower(parsed.Hostname()), parsed.Path)
+	if hasQuery && query == parsed.RawQuery {
+		return value
+	}
+	question := strings.IndexByte(value, '?')
+	if question < 0 {
+		return value
+	}
+	end := question + 1 + len(parsed.RawQuery)
+	if end > len(value) {
+		return value
+	}
+	if !hasQuery {
+		return value[:question] + value[end:]
+	}
+	return value[:question+1] + query + value[end:]
+}
+
+// CanonicalXURL returns the canonical x.com form of an X post/article URL with
+// its query and fragment removed. It returns "" for any other host or a URL
+// without a path, so callers can safely fall back to their own canonical link.
+func CanonicalXURL(raw string) string {
+	value := strings.TrimSpace(raw)
+	parsed, err := url.Parse(value)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return ""
+	}
+	switch strings.ToLower(parsed.Hostname()) {
+	case "x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com":
+	default:
+		return ""
+	}
+	path := parsed.EscapedPath()
+	if path == "" {
+		return ""
+	}
+	return "https://x.com" + path
+}
+
+func isXStatusOrArticle(parsed *url.URL) bool {
+	switch strings.ToLower(parsed.Hostname()) {
+	case "x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com":
+	default:
+		return false
+	}
+	path := parsed.Path
+	return strings.Contains(path, "/status/") || strings.HasPrefix(path, "/i/article/")
+}
+
+func firstQueryOrFragment(value string) int {
+	sep := strings.Index(value, "://")
+	if sep < 0 {
+		return -1
+	}
+	if cut := strings.IndexAny(value[sep+3:], "?#"); cut >= 0 {
+		return sep + 3 + cut
+	}
+	return -1
+}
+
 func stripTrackingQuery(query, host, path string) (string, bool) {
 	var kept strings.Builder
 	found, hasQuery := false, false

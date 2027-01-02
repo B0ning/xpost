@@ -179,6 +179,39 @@ func TestReplaceLinkCardURLCJKPunctuation(t *testing.T) {
 	}
 }
 
+func TestCleanURL(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"https://x.com/a/status/1?s=20&t=abc#media", "https://x.com/a/status/1"},
+		{"https://x.com/a/status/1?ref_src=twsrc%5Etfw&foo=bar#frag", "https://x.com/a/status/1"},
+		{"https://x.com/i/article/1?utm_source=x&t=abc", "https://x.com/i/article/1"},
+		{"https://note.com/a?utm_source=x&v=1#part", "https://note.com/a?v=1#part"},
+		{"https://note.com/a?sub_rt=share_pw#part", "https://note.com/a#part"},
+		{"https://note.com/a?v=2&sub_rt=share_pw", "https://note.com/a?v=2"},
+		{"https://youtube.com/watch?v=a%2Bb&utm_campaign=x&v=2#chapter", "https://youtube.com/watch?v=a%2Bb&v=2#chapter"},
+		{"https://example.com/a?foo=bar", "https://example.com/a?foo=bar"},
+		{"javascript:alert(1)", "javascript:alert(1)"},
+		{"not a url", "not a url"},
+	} {
+		if got := CleanURL(tc.raw); got != tc.want {
+			t.Errorf("CleanURL(%q) = %q; want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestCanonicalXURL(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"https://mobile.twitter.com/a/status/123?s=20&t=abc#media", "https://x.com/a/status/123"},
+		{"https://x.com/i/article/123?foo=bar#frag", "https://x.com/i/article/123"},
+		{"https://www.x.com/a/status/123/", "https://x.com/a/status/123/"},
+		{"https://example.com/a/status/123", ""},
+		{"https://x.com", ""},
+	} {
+		if got := CanonicalXURL(tc.raw); got != tc.want {
+			t.Errorf("CanonicalXURL(%q) = %q; want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
 func TestLinkKeyIdentity(t *testing.T) {
 	for _, tc := range []struct{ raw, want string }{
 		{"https://NOTE.com/x/?sub_rt=share_pw&utm_source=x", "https://note.com/x"},

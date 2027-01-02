@@ -245,12 +245,8 @@ func writeQuoteBlock(out *strings.Builder, tweet *model.Tweet, level int, option
 }
 
 func sourceURL(tweet *model.Tweet) string {
-	candidate := strings.TrimSpace(tweet.URL)
-	if parsed, err := url.Parse(candidate); err == nil {
-		switch strings.ToLower(parsed.Hostname()) {
-		case "x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com":
-			return "https://x.com" + parsed.Path + parsed.RawQuery
-		}
+	if canonical := textutil.CanonicalXURL(tweet.URL); canonical != "" {
+		return canonical
 	}
 	screen := tweet.Author.ScreenName
 	if screen == "" {
@@ -667,7 +663,7 @@ func linkCardHTTPURL(value string) string {
 	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return ""
 	}
-	return value
+	return textutil.CleanURL(value)
 }
 
 // writePlayerCard renders the video panel: the cover with the title as its
@@ -803,14 +799,15 @@ func linkCardDomain(card *model.LinkCard) string {
 // httpLink keeps only http(s) URLs in an href; any other scheme must never
 // become a clickable link in the message.
 func httpLink(value string) string {
-	parsed, err := url.Parse(strings.TrimSpace(value))
+	value = strings.TrimSpace(value)
+	parsed, err := url.Parse(value)
 	if err != nil || parsed.Host == "" {
 		return ""
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return ""
 	}
-	return parsed.String()
+	return textutil.CleanURL(value)
 }
 
 func formattedLines(text string) string {
@@ -1932,7 +1929,7 @@ func BuildArticleTelegraph(tweet *model.Tweet, articleURL string, options Option
 		out.WriteString(teaser.String())
 		out.WriteString(articleBlockSeparator)
 	}
-	if link := strings.TrimSpace(articleURL); link != "" {
+	if link := httpLink(articleURL); link != "" {
 		linkText := link
 		if parsed, err := url.Parse(link); err == nil && strings.EqualFold(parsed.Hostname(), "telegra.ph") {
 			linkText = parsed.Hostname()
