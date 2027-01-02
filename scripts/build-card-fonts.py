@@ -16,7 +16,8 @@ Output (go/internal/card/fonts.bin) is a ZIP archive with a fixed timestamp:
   <name>.ttf     subset without hinting; layout tables are kept for shaping
   OFL/<name>.txt license
 
-It also writes go/internal/card/testdata/shaping.json: reference HarfBuzz results
+It also trims assets/fonts/NotoSansSC-Medium.ttf, in place, to what PingFang SC
+cannot draw (see trim_secondary), and writes go/internal/card/testdata/shaping.json: reference HarfBuzz results
 for SAMPLES, which the Go shaping layer must reproduce glyph for glyph.
 """
 import io
@@ -159,6 +160,40 @@ def families():
     return {name: found[name] for name in WHOLE_FIRST + middle + SPARSE_LAST}
 
 
+def trim_secondary():
+    """Drop the Noto Sans SC glyphs that PingFang SC always shadows.
+
+    PingFang comes first in every chain, so the other 29,000 outlines were never
+    drawn but took 6 MB of a deployment package that the platform limits. The
+    glyphs that remain are unchanged; running this again changes nothing.
+    """
+    drawn = None
+    for name in ('PingFangSC-Medium.ttf', 'PingFangSC-Semibold.ttf'):
+        font = TTFont(ROOT / 'assets/fonts' / name)
+        glyphs, outlines = font.getBestCmap(), font['glyf']
+
+        def inked_glyph(name):
+            box = outlines[name]
+            return box.numberOfContours != 0 and box.xMax > box.xMin and box.yMax > box.yMin
+        # Noto must keep characters whose glyph there is empty or, like U+25E4,
+        # collapsed to a point.
+        inked = {c for c, glyph in glyphs.items() if inked_glyph(glyph)}
+        drawn = inked if drawn is None else drawn & inked
+    path = ROOT / 'assets/fonts/NotoSansSC-Medium.ttf'
+    font = TTFont(path, recalcTimestamp=False)
+    keep = set(font.getBestCmap()) - drawn
+    options = subset.Options()
+    options.layout_features = []
+    options.name_IDs = ['*']
+    options.drop_tables += ['GSUB', 'GPOS', 'GDEF', 'BASE', 'vhea', 'vmtx', 'VORG', 'STAT', 'DSIG']
+    options.recalc_timestamp = False
+    tool = subset.Subsetter(options)
+    tool.populate(unicodes=keep)
+    tool.subset(font)
+    font.save(path)
+    print(f'NotoSansSC-Medium.ttf keeps {len(keep)} characters, {path.stat().st_size / 1024:.0f} KiB', file=sys.stderr)
+
+
 def coverage(path):
     return set(TTFont(path, lazy=True).getBestCmap())
 
@@ -221,6 +256,7 @@ def build(name, path, keep):
 
 def main():
     prepare()
+    trim_secondary()
     primary = set()
     for name in ('PingFangSC-Medium.ttf', 'NotoSansSC-Medium.ttf'):
         primary |= coverage(ROOT / 'assets/fonts' / name)

@@ -465,7 +465,9 @@ async function executeRelease(ctx) {
   const domains = action === 'recreate' ? await getList('/domains', 'domains', '读取域名') : [];
   if (domains.some(item => typeof item.host !== 'string' || !/^[a-z0-9.-]{1,253}$/i.test(item.host))) throw new Error('现有域名无法安全恢复');
   const zip = action === 'git-redeploy' ? null : zipSync(files, { level: 6, mtime: new Date(1980, 0, 1) });
-  if (zip?.length > 48 * 1024 * 1024) throw new Error('压缩部署包超出平台大小上限');
+  // The platform publishes no limit: 40.7 MiB was refused with HTTP 413 after
+  // preflight had passed. Stop here instead, before anything is written.
+  if (zip?.length > 39 * 1024 * 1024) throw new Error('压缩部署包超出平台大小上限');
   const generated = generatedEnvironment({ port, providerPath: migration.storePath, build, runID });
   const values = Object.assign(Object.create(null), generated);
   const secretKeys = [];

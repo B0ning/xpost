@@ -97,7 +97,7 @@ func TestGlyphCoverageTable(t *testing.T) {
 	}{
 		{"PingFangSC-Medium.ttf", "「」『』…—–①→↑"},
 		{"PingFangSC-Semibold.ttf", "「」『』…—–①→↑"},
-		{"NotoSansSC-Medium.ttf", "・〜「」『』…—–①→↑"},
+		{"NotoSansSC-Medium.ttf", "・〜"},
 		{"NotoSansKR-Regular.ttf", "…—–↑"},
 		{"NotoSansArabic-Regular.ttf", "…—–"},
 		{"NotoSansThai-Regular.ttf", ""},
@@ -144,7 +144,7 @@ func TestFallbackOrderPrefersNotoSansSC(t *testing.T) {
 		t.Fatal("fallback faces did not load")
 	}
 	chain := fallbackFace{primary: emoji, fallbacks: []font.Face{sc, kr}}
-	const probe = '@' // NotoEmoji does not map ASCII; SC and KR advances differ.
+	const probe = '\u00a0' // SC and KR both map it, with different advances.
 	got, ok := chain.GlyphAdvance(probe)
 	scAdvance, scOK := sc.GlyphAdvance(probe)
 	krAdvance, krOK := kr.GlyphAdvance(probe)
