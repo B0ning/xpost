@@ -428,7 +428,7 @@ blockquote { margin: 0; }
 .stat { display: inline-flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; }
 .stat-icon { width: 14px; height: 14px; flex: none; opacity: 0.85; color: var(--text-dim); }
 .stat-date { margin-left: auto; color: var(--text-dim); font-size: 12px; }
-.loading, .error-state { padding: 60px 0; text-align: center; }
+.error-state { padding: 60px 0; text-align: center; }
 .error-state h2 { margin: 0 0 8px; }
 
 /* 解析进度：参考 Progress bar explorations 的深色浮层卡片与分段流光。 */

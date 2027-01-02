@@ -192,10 +192,11 @@ async function boot() {
   }
   function complete() {
     if (pendingFull || signal.aborted) return;
+    const retryFocused = document.activeElement === retry;
     notice.hidden = false;
     status.textContent = '译文补全中…';
     stopEnrichmentProgress();
-    enrichmentProgress = createParseProgress({ label: '译文补全', detail: '正在补全翻译', compact: true });
+    enrichmentProgress = createParseProgress({ label: '译文补全', compact: true });
     notice.replaceChildren(status, enrichmentProgress.element);
     retry.setAttribute('aria-disabled', 'true');
     pendingFull = requests.full().then((full) => {
@@ -207,13 +208,11 @@ async function boot() {
         throw new TweetError('未收到完整的原帖结果。', 'FULL_INCOMPLETE', full.reference);
       }
       stopEnrichmentProgress();
-      const retryFocused = notice.contains(document.activeElement);
       display(full);
       if (retryFocused) archive.focus({ preventScroll: true });
     }).catch((error) => {
       stopEnrichmentProgress();
       if (signal.aborted) return;
-      const retryFocused = document.activeElement === retry;
       retry.removeAttribute('aria-disabled');
       status.textContent = '补全失败，仍可导出当前结果。';
       fullDiagnostics.hidden = true;

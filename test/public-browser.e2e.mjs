@@ -325,6 +325,8 @@ async function reviewCases(context, environment, mobile) {
   await page.keyboard.press('Escape');
   await retry.click();
   await page.getByText('Retry translation', { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('js-export')), true,
+    'enrichment retry did not restore focus to the export action');
   assert.equal(monitored.filter((r) => r.id === '30303' && !r.quick).length, 2);
   assert.ok(monitored.filter((r) => r.id === '30303').every((r) => r.continuation === undefined && r.trace === undefined));
   assert.equal(await page.locator('.side-actions .reference-value').textContent(), '#post-30303');

@@ -18,14 +18,14 @@ export function createParseProgress({ label = '正在解析', detail = '正在�
     'aria-valuemax': '100',
     'aria-valuenow': '2',
   }, fill, head);
-  const detailNode = h('span', { class: 'parse-progress-detail' }, detail);
+  const detailNode = compact ? null : h('span', { class: 'parse-progress-detail' }, detail);
   const element = h('section', { class: `parse-progress${compact ? ' is-compact' : ''}`, 'aria-label': label },
     h('div', { class: 'parse-progress-head' },
       h('span', { class: 'parse-progress-title' }, label),
       valueNode,
     ),
     track,
-    h('div', { class: 'parse-progress-foot' },
+    compact ? null : h('div', { class: 'parse-progress-foot' },
       detailNode,
       h('span', { class: 'parse-progress-brand', 'aria-hidden': 'true' }, 'XPost'),
     ),
@@ -68,7 +68,7 @@ export function createParseProgress({ label = '正在解析', detail = '正在�
     if (stopped) return;
     current = Math.max(current, clamp(value));
     target = Math.max(target, current);
-    if (nextDetail) detailNode.textContent = nextDetail;
+    if (nextDetail && detailNode) detailNode.textContent = nextDetail;
     paint();
     if (current >= 100) stop();
   };
