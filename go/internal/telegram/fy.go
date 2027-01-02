@@ -36,6 +36,10 @@ const (
 	textTranslateInputTooLong  = "文本过长，无法翻译。"
 	textTranslateChatWait      = "翻译中…"
 
+	inlineHelpID          = "xpost-help"
+	inlineHelpTitle       = "XPost · 使用说明"
+	inlineHelpDescription = "发送一条完整的机器人使用说明"
+
 	maxTextTranslateSourceRunes    = 4096
 	maxCaptionTranslateSourceRunes = 1024
 )
@@ -292,9 +296,16 @@ func (h *Handler) answerTextTranslateInline(ctx context.Context, inline map[stri
 		})
 	}
 	if source == "" {
-		return h.answerInline(ctx, queryID, []any{
+		results := []any{
 			textTranslateHintResult("xpost-t-usage", textTranslateUsage, textTranslateDescription, textTranslateUsage),
-		})
+		}
+		// Only a completely empty query is a menu; a bare `fy` already asks to
+		// translate.
+		if strings.TrimSpace(rawQuery) == "" {
+			results = append(results, textTranslateHintResult(inlineHelpID, inlineHelpTitle, inlineHelpDescription,
+				inlineHelpText(h.botUsernameForMention(ctx))))
+		}
+		return h.answerInline(ctx, queryID, results)
 	}
 	if !h.fyLimiter.Allowed(updateUserKey(inline)) {
 		trace.Log(ctx, "fy", "inline rate limited reason=rate_limited")

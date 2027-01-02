@@ -224,7 +224,7 @@ func (h *Handler) classifyGuestMessage(ctx context.Context, message map[string]a
 
 func (h *Handler) handleGuestUpdate(ctx context.Context, message map[string]any) error {
 	queryID := strings.TrimSpace(text(message["guest_query_id"]))
-	if queryID == "" || isBotMessage(message) {
+	if queryID == "" || isBotMessage(message) || h.sentViaThisBot(message) {
 		return ErrUpdateIgnored
 	}
 	keys := guestTriggerKeys(message, queryID)
